@@ -9,7 +9,10 @@ sources:
   - Engine/Source/Runtime/AssetFormats/Public/AssetFormats/LightmapAtlasPacker.h
   - Engine/Source/Runtime/SceneTypes/Public/Renderer/SceneEnvironment.h
   - Engine/Source/Runtime/AssetFormats/Public/AssetFormats/LightmapBakeTypes.h
-verifiedAt: 1dfcae5e8
+  - Engine/Source/Runtime/SceneRenderer/Public/Renderer/BakedProbeVolumeScene.h
+  - Engine/Plugins/LightmapBaker/Public/LightmapBaker/BakedProbeVolumeComponent.h
+  - Engine/Source/Runtime/AssetFormats/Public/AssetFormats/BakedProbeVolumeFormat.h
+verifiedAt: 94fe13378
 ---
 
 The Low quality tier runs no [Global Illumination](/docs/rendering/global-illumination/). Baked lighting gives its static meshes the indirect light they would otherwise lose: the editor path-traces the level once, stores the result in lightmap atlases, and the renderer adds it to the lit image where Global Illumination is off.
@@ -40,6 +43,7 @@ Place a **Lightmap Bake Settings** component on any actor in the level to choose
 
 | Property | Effect |
 |---|---|
+| Quality Preset | `0` Custom uses the values below. `1` Preview, `2` Medium, `3` High and `4` Production set the samples per texel, the bounces and the lightmap density together (Preview 16 samples, 1 bounce, half density; Production 1024 samples, 4 bounces, double density), and the rays of every Baked Probe Volume. |
 | Samples Per Texel | Path samples per texel. |
 | Indirect Bounces | Bounces after the first hit. |
 | Denoise | Edge-aware denoise of each tile. |
@@ -50,9 +54,11 @@ Place a **Lightmap Bake Settings** component on any actor in the level to choose
 
 Each mesh's Details panel shows its **Lightmap Status** and tile density in the Lighting section.
 
+A mesh asset's **Lightmap Density** (its sidecar, or the Lightmap Density column of the property matrix on a Content Browser selection) is the density every instance of the mesh takes when the instance's own **Lightmap Density** is `0`. The sidecar's **GI Card Resolution** is a different setting: it caps the surface-cache cards of dynamic Global Illumination and has no effect on a bake.
+
 ## Bake the level
 
-Choose **Build > Bake Lighting**, or press the sun button on the level toolbar. Progress and **Cancel** are in the **Lightmap Baker** panel under **Window > Plugins**; **Build > Cancel Lighting Bake** does the same.
+Choose **Build > Build Lighting**, or press the sun button on the level toolbar. Progress, **Cancel** and a quality choice for the next build (the level's own settings, or Preview, Medium, High or Production) are in the **Lightmap Baker** panel under **Window > Plugins**; **Build > Cancel Lighting Bake** does the same.
 
 The bake:
 
@@ -85,11 +91,11 @@ What a bake stores follows the mode, so the renderer never adds a light twice:
 
 Each Stationary light is given one channel (R, G, B or A) of a shadow mask for its static shadows, and at most four lights that can reach the same texel share the four channels. When more than four overlap, the bake logs a warning naming how many lights got no channel, and those lights keep their dynamic shadows.
 
-The bake writes the mask as an extra RGBA8 atlas beside each lightmap atlas (`.maskN`), one visibility value per Stationary light per texel, and records which light owns which channel in the `.lightmap`. At runtime a Stationary sun multiplies its light by the mask on every lightmapped pixel, on top of the dynamic shadows, so a baked wall shadow stays sharp and reaches past the shadow cascades while a movable object's shadow still comes from the cascades. Only the directional light uses the mask today; a Stationary point or spot light keeps its dynamic shadows.
+The bake writes the mask as an extra RGBA8 atlas beside each lightmap atlas (`.maskN`), one visibility value per Stationary light per texel, and records which light owns which channel in the `.lightmap`. At runtime a Stationary sun multiplies its light by the mask on every lightmapped pixel, on top of the dynamic shadows, so a baked wall shadow stays sharp and reaches past the shadow cascades while a movable object's shadow still comes from the cascades. A Stationary point or spot light reads its channel the same way: its light is multiplied by the mask on lightmapped pixels, on top of its dynamic shadows.
 
 The `.lightmap` file records the mode it was baked for, and changing a light's mobility or the level's mode marks the bake out of date. Rebake after switching modes. Baked lighting is dimmer than it used to be on the Low tier in a Dynamic GI level: earlier bakes stored each light's direct light as well, which the renderer then added a second time.
 
-A level saved without the setting is Dynamic GI. There is no mode that mixes baked lighting with Global Illumination on the same pixels: two indirect terms would count the same bounce twice. In a Baked level, a Static light lights only the baked meshes; a Movable mesh gets no light from it until baked probe volumes land.
+A level saved without the setting is Dynamic GI. There is no mode that mixes baked lighting with Global Illumination on the same pixels: two indirect terms would count the same bounce twice. In a Baked level, a Static light lights only the baked meshes; a Movable mesh gets that light only from a [baked probe volume](#baked-probe-volumes).
 
 ## When the baked light is used
 
@@ -107,8 +113,8 @@ In a Dynamic GI level, `r.Lightmap.Mode` decides:
 
 | Value | Behaviour |
 |---|---|
-| `1` (default) | A pass after lighting redraws each baked mesh's proxy geometry and adds the light, with a depth match against the G-Buffer. |
-| `0` | The G-Buffer fill samples the atlas itself, at the mesh's own second UV set. The light is added as emissive (`albedo * (1 - metallic) * baked`), so it works with alpha-tested materials and level-of-detail changes and costs no second geometry pass. |
+| `1` | A pass after lighting redraws each baked mesh's proxy geometry and adds the light, with a depth match against the G-Buffer. |
+| `0` (default) | The G-Buffer fill samples the atlas itself, at the mesh's own second UV set. The light is added as emissive (`albedo * (1 - metallic) * baked`), so it works with alpha-tested materials and level-of-detail changes and costs no second geometry pass. |
 
 With `0`, the pixels of a lightmapped, uncoated Default Lit surface also lose their own diffuse sky ambient, because the bake already holds the sky. Classic and auto-instanced draws of the standard material take this path, on devices with a bindless texture table. Skinned meshes, foliage, terrain, graph materials, meshlet draws, directional or spherical-harmonic sets and every device without the table keep the proxy pass; a mesh with a lightmap is drawn by the ordinary triangle path rather than meshlets. One clear-coat value is reserved as the marker: a Default Lit material with a clear-coat roughness of exactly 1/255 and no clear coat reads as lightmapped to the lighting pass.
 
@@ -116,9 +122,19 @@ The mobile forward path always samples in the shading pass whatever `r.Lightmap.
 
 `r.Lightmap.Intensity` scales the baked light. The pass runs after direct lighting and before the sky, and a baked pixel multiplies the baked value by the surface's own albedo, so the lightmap follows material changes without a re-bake.
 
+## Baked probe volumes
+
+Lightmaps light static meshes. A Movable mesh, a particle or anything else without a lightmap would otherwise get none of the baked bounce, so the bake can also fill **Baked Probe Volume** boxes: place a Baked Probe Volume component on an actor, size it to cover the area movable objects walk through, and choose its **Probe Spacing** (smaller follows walls and corners more closely and costs more probes, and a volume past 65,536 probes is skipped with a warning) and **Rays Per Probe**. Each probe stores the light arriving from every direction and the distance to the nearest surface, so a surface sampling it ignores probes on the far side of a wall.
+
+The volumes are saved in the `.lightmap` file. At runtime a pass after lighting adds the volume's light to every pixel inside it that no lightmap already lights, multiplied by the surface's albedo, and fades out over one probe spacing outside the box. A pixel that a lightmap lights through the G-Buffer fill (`r.Lightmap.ProxyPass 0`, the default) is left alone, so a lightmapped mesh is never lit twice.
+
+## Quality presets and the command line
+
+The **Quality Preset** on the Lightmap Bake Settings component sets the samples, bounces and density in one choice. To build lighting without opening the editor, run `mbt bake-lighting --level Content/Maps/Main.mmap --quality high`. It starts the editor headless on the project, builds the level's lighting at that preset (overriding the preset on the level's component), saves the level and exits; `mbt` returns 0 only when the bake and the save succeeded. The Lightmap Baker plugin must be enabled in the project, and the editor of the chosen configuration (`-c`, default dev) must be built.
+
 ## Keeping the bake current
 
-Each baked entry remembers the transform, density and mesh it was baked against. When a baked mesh moves, or its density changes, the entry no longer matches: the renderer stops drawing it, so a stale layout never lights the wrong place, and the **Lightmap Baker** panel reports how many objects need a rebuild. Bake again to bring them back. The bake also remembers the sky, every enabled light, and each Static mesh's placement, density and material colours. When any of them changes, the level is out of date: baked meshes are outlined in orange in the viewport, the **Lightmap Baker** panel says so, the toolbar button highlights and a warning is logged. Bake again to clear it.
+Each baked entry remembers the transform, density and mesh it was baked against. When a baked mesh moves, or its density changes, the entry no longer matches: the renderer stops drawing it, so a stale layout never lights the wrong place, and the **Lightmap Baker** panel reports how many objects need a rebuild. Bake again to bring them back. The bake also remembers the sky, every enabled light, and each Static mesh's placement, density and material colours. When any of them changes, the level is out of date: a chip in the corner of the viewport says "Lighting needs a rebuild" (with the count of baked objects that moved); baked meshes are outlined in orange in the viewport, the **Lightmap Baker** panel says so, the toolbar button highlights and a warning is logged. Bake again to clear it.
 
 ## Streaming worlds
 
@@ -132,7 +148,7 @@ The atlases kept resident across all cells are capped by `r.Lightmap.StreamingBu
 |---|---|---|
 | `r.Lightmap.Mode` | 1 | Whether baked lighting is drawn. |
 | `r.Lightmap.Intensity` | 1 | Scale of the baked light. |
-| `r.Lightmap.ProxyPass` | 1 | 1 adds baked light with the proxy pass, 0 samples it in the G-Buffer fill. |
+| `r.Lightmap.ProxyPass` | 0 | 0 samples baked light in the G-Buffer fill, 1 adds it with the proxy pass. |
 | `r.Lightmap.DefaultDensity` | 4 | Texels per meter for a mesh whose density is 0. |
 | `r.Lightmap.StreamingBudgetMB` | 512 | Most megabytes of lightmap atlases kept resident across streamed cells, 0 for no limit. |
 | `r.Lightmap.Bake.SamplesPerTexel` | 128 | Path samples per texel. |
