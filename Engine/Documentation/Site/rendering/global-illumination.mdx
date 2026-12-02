@@ -6,7 +6,7 @@ sources:
   - Engine/Source/Runtime/SceneRenderer/Public/Renderer/ScalabilityTiers.h
   - Engine/Source/Runtime/RHI/Public/RHI/ProjectRenderFeatures.h
   - Engine/Source/Runtime/Renderer/Public/Renderer/DdgiBake.h
-verifiedAt: 2a3912e5d
+verifiedAt: 24e857a9a
 ---
 
 Global Illumination is Mowo's real-time indirect lighting. It combines a camera-centred signed distance field, a grid of irradiance probes, a radiance cache, a mesh-card surface cache and a screen-space probe gather, with temporal denoising on top. At Epic it can also trace its gather rays through the hardware ray-tracing scene. Nothing has to be baked for it to work; a baked field is only a fallback for tiers that turn the live system off.
@@ -22,6 +22,16 @@ The switch covers everything that traces the Global Illumination distance field:
 <Flow steps={["SDF build", "Radiance cascades", "Probe update", "…shadows, G-Buffer, lighting…", "Final gather", "Denoise", "Composite onto HDR"]} highlight={[4, 5, 6]} caption="The distance field, cascades and probes are built before the shadow pass; the gather and composite run after deferred lighting." />
 
 The world-space builds run first, and on D3D12, Vulkan and Metal they can run on the async-compute queue while graphics draws shadows and the G-Buffer (`r.GI.AsyncCompute`, default 1). Lighting waits for them. After lighting, the gather computes indirect diffuse per pixel, denoises it and adds it to the lit image.
+
+The lane pays when the GPU is the bottleneck and costs a little when it is not. The Epic tier on the street test scene, median GPU time over 150 frames with the lane against `r.GI.AsyncCompute 0` (an RTX 5070, `-c dev`):
+
+| Render size | D3D12 lane | D3D12 inline | Vulkan lane | Vulkan inline |
+|---|---|---|---|---|
+| 2560 x 1440 | 5.47 ms | 5.60 ms | 6.72 ms | 6.87 ms |
+| 3840 x 2160 | 12.60 ms | 12.78 ms | 14.05 ms | 14.37 ms |
+| 1280 x 720 | 2.21 ms | 1.76 ms | 2.13 ms | 2.36 ms |
+
+The lane is 1.5 to 2.2 percent faster whenever the frame is GPU-bound, on both backends, so it stays on by default. At 1280 x 720 the whole Epic frame is under 2.5 ms and the CPU records it slower than the GPU runs it. D3D12 submits the first part of the frame at the wait that joins the lane, so the graphics queue then idles until the CPU submits the rest. That bubble is 0.3 ms of the 0.45 ms the table shows; the other 0.15 ms is the update itself running slower beside graphics work than alone (0.3 ms against 0.19 ms) with only about 0.1 ms of shadow and G-Buffer work to hide behind. A frame that short is CPU-bound, so the idle time does not lower the frame rate. Set `r.GI.AsyncCompute 0` to trade the overlap for the single submit.
 
 ## The parts
 
@@ -61,6 +71,8 @@ How each pixel collects indirect light is set by `r.GI.FinalGather`:
 ### Hardware ray-traced gather
 
 At Epic and Cinematic, screen-probe rays trace the ray-tracing scene with inline ray query instead of marching the distance field, which removes the field's blockiness from nearby indirect light (`r.GI.HWRTGather`). Only the trace changes: hits shade from the radiance cache, and a ray ends where the cascade window ends, so what lies past it reads as sky exactly as in the field trace (ambient-only shading of those hits made the covered floor of the test hall read 12 to 15% darker than a path trace). A hit the cache does not cover takes its emissive and sky irradiance but no sun, because there is no shadow ray to tell whether the sun reaches it. Without ray query it falls back to the field trace and logs why once. See [Ray tracing](/docs/rendering/ray-tracing/).
+
+Measured against the path tracer on the test hall's covered floor, which is lit only by bounce and sky, High reads 0.90 of it, Epic 0.97 and Cinematic 0.96 (D3D12 and Vulkan agree to 0.01). The sky term dominates there (`r.GI.SkyScale 1.5` lifts every tier by 10 to 15%), and the screen-space trace leg holds the floor down (`r.GI.ScreenTraces 0` makes it read 1.10 to 1.16). The High gap is not the trace backend: High with the ray-traced gather forced on (`r.GI.HWRTGather 1`) still reads 0.903, and so does High with more rays, 16 px tiles, more march steps, no cache termination, a 2048 card atlas, the fine near cascade, GTAO or the AO weight off, ray-traced AO or shadows, virtual shadow maps, or a sharper sky capture. A larger far cascade (`r.GI.FarCascadeScale 8`) adds 0.4 points and a smaller one (2) removes 2 to 9. The bounds in the test are unchanged at 0.85 to 1.15, and High is the tier that keeps its gap.
 
 ### Denoising
 
