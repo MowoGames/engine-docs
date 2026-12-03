@@ -50,8 +50,8 @@ with those names.
 ## Names
 
 Use the public names in prose, titles and headings: **Global Illumination**,
-**Visual Scripting** and **AIGG (Arc In-Game Graphics)**; no internal codenames. Spell AIGG
-out on a page's first mention and say AIGG after that. Code identifiers stay literal and in
+**Visual Scripting** and **MiriGraphics**; no internal codenames. Write MiriGraphics
+with those capitals on every mention. Code identifiers stay literal and in
 backticks where the reader has to type or search them: the `MowoEngine.VisualScripting`
 module, `.vscript` files, class names, console variables such as `r.GI.BakedSdf`.
 

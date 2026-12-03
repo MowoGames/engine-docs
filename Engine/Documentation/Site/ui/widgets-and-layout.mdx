@@ -1,0 +1,230 @@
+---
+title: Widgets and layout
+sidebarTitle: Widgets and layout
+description: The Miri widget set, how a frame is measured, arranged and painted, and how focus, keyboard shortcuts and gamepad navigation are routed.
+order: 1
+sources:
+  - Engine/Source/Runtime/Miri/Public/Miri/Framework/MWidget.h
+  - Engine/Source/Runtime/Miri/Public/Miri/Framework/MiriDeclarativeSyntax.h
+  - Engine/Source/Runtime/Miri/Public/Miri/Core/CSlot.h
+  - Engine/Source/Runtime/Miri/Public/Miri/Core/MiriTypes.h
+  - Engine/Source/Runtime/Miri/Public/Miri/Core/MiriDelegate.h
+  - Engine/Source/Runtime/Miri/Public/Miri/Widgets/MBoxPanel.h
+  - Engine/Source/Runtime/Miri/Public/Miri/Widgets/MButton.h
+  - Engine/Source/Runtime/Miri/Public/Miri/Widgets/MTextBlock.h
+  - Engine/Source/Runtime/Miri/Public/Miri/Widgets/MComboBox.h
+  - Engine/Source/Runtime/Miri/Public/Miri/Framework/CMiriFocusScope.h
+  - Engine/Source/Runtime/Miri/Public/Miri/Commands/CMiriCommandSystem.h
+  - Engine/Source/Runtime/Miri/Public/Miri/Input/CMiriInputProcessor.h
+  - Engine/Source/Runtime/MiriGraphics/Public/MiriGraphics/CMiriGraphicsScreenStack.h
+  - Engine/Source/Runtime/Miri/Public/Miri/Widgets/MEditableTextBox.h
+  - Engine/Source/Runtime/Miri/Public/Miri/Text/CMiriTextEditing.h
+  - Engine/Source/Runtime/Miri/Public/Miri/Widgets/CMiriCaretBlink.h
+verifiedAt: d023a06f3
+---
+
+Miri is a retained-mode widget framework in the `Miri` namespace. Widgets are C++ classes prefixed with `M`, built with a declarative `MiriNew(...)` syntax, and laid out in slots. This page lists the widget set, explains the three layout passes, and shows how focus decides where keyboard shortcuts and gamepad input go.
+
+## The widget set
+
+Every widget derives from `MWidget` <Source symbol="MWidget" />. The shipped widgets live under `Miri/Widgets/`, plus a few framework and docking widgets.
+
+| Group | Widgets |
+| --- | --- |
+| Panels | `MHorizontalBox`, `MVerticalBox` (both `MBoxPanel`), `MOverlay`, `MGridPanel`, `MUniformGridPanel`, `MWrapPanel`, `MFlexBox`, `MScrollBox`, `MSplitter`, `MSplitBox`, `MBox`, `MBorder`, `MClipBox`, `MScaleBox`, `MDPIScaler`, `MWidgetSwitcher`, `MRetainerBox`, `MExpandableArea`, `MDrawer`, `MCard` |
+| Text | `MTextBlock`, `MRichTextBlock`, `MEditableTextBox`, `MMultiLineEditableTextBox`, `MSearchBox`, `MNumericField`, `MHyperlink` |
+| Input | `MButton`, `MCheckBox`, `MRadioButton`, `MToggleSwitch`, `MSlider`, `MComboBox`, `MSegmentedControl`, `MColorPicker`, `MKeyCap`, `MKeyCaptureField` |
+| Data | `MListView`, `MTreeView`, `MTileView`, `MTableView` with `MTableHeader`, `MLevelTable`, `MDetailsView` |
+| Display | `MImage`, `MIconGlyph`, `MProgressBar`, `MSpinner`, `MSkeleton`, `MBadge`, `MChip`, `MAvatar`, `MBanner`, `MEmptyState`, `MSpacer`, `MSeparator`, `MPerformanceOverlay` |
+| Navigation and chrome | `MBreadcrumb`, `MMenu`, `MMenuBar`, `MTabBar`, `MToolbar`, `MPopover`, `MWindowFrame` |
+| Editor-grade | `MGraphEditor`, `MCurveEditor`, `MCurvePreview`, `MTimeline`, `MAssetPicker`, `MViewport` |
+
+Two rules for fixed-size art: draw an icon glyph in a box with `MIconGlyph`, which centres the glyph's ink, not a text block with the icon font, which centres the line box and lands the glyph off-centre.
+
+The full list with every member is in the [Miri API reference](/docs/api/miri/). Game screens reach a subset of these through the MiriGraphics factory; see [Game screens](/docs/ui/game-screens/#widget-types).
+
+## Building a widget tree in C++
+
+`MiriNew(T)` expands to a builder that takes named arguments and returns a shared pointer <Source path="Engine/Source/Runtime/Miri/Public/Miri/Framework/MiriDeclarativeSyntax.h" />. Container widgets take children through slots: `+ MVerticalBox::Slot()...[ child ]`. A box slot is either auto-sized to the child's desired size or fills a share of the remaining space, and every slot carries padding and horizontal and vertical alignment <Source path="Engine/Source/Runtime/Miri/Public/Miri/Core/CSlot.h" />. `MBox` takes the same alignment arguments: with anything but Fill the child is sized to its desired size and placed inside the padded rect, and `MImage` honours its `Sizing` (Stretch, Fit, Fill, Original).
+
+```cpp title="MainMenu.cpp" wrap
+#include <Miri/Widgets/MBoxPanel.h>
+#include <Miri/Widgets/MButton.h>
+#include <Miri/Widgets/MTextBlock.h>
+#include <Miri/Mowo/MiriMowoStyle.gen.h>
+
+Miri::COnClicked onPlay;
+onPlay.Bind([]() {});
+
+Miri::TSharedPtr<Miri::MWidget> title = MiriNew(Miri::MTextBlock).Text(Miri::CText::FromString("Main menu")).ColorAndOpacity(Miri::Mowo::MowoColors::TextBright);
+Miri::TSharedPtr<Miri::MWidget> play = MiriNew(Miri::MButton).OnClicked(onPlay).CornerRadius(3.0f);
+
+Miri::TSharedPtr<Miri::MWidget> menu = MiriNew(Miri::MVerticalBox)
+	+ Miri::MVerticalBox::Slot().AutoHeight().Padding(16.0f)[title]
+	+ Miri::MVerticalBox::Slot().AutoHeight().Padding(16.0f, 4.0f)[play];
+```
+
+Widget arguments come in three kinds, declared in each widget's `MIRI_WIDGET_ARGS` block: `MIRI_ATTR` for attributes that can hold a value or a bound getter, `MIRI_ARG` for plain values, and `MIRI_EVENT` for delegates <Source symbol="MTextBlock" /> <Source path="Engine/Source/Runtime/Miri/Public/Miri/Widgets/MButton.h" />.
+
+### Visibility
+
+`EVisibility` has five values <Source symbol="EVisibility" />:
+
+| Value | Painted | Takes space | Hit-testable |
+| --- | --- | --- | --- |
+| `Visible` | yes | yes | yes |
+| `Hidden` | no | yes | no |
+| `Collapsed` | no | no | no |
+| `HitTestInvisible` | yes | yes | no, and nor are its children |
+| `SelfHitTestInvisible` | yes | yes | children only |
+
+## How layout works
+
+Miri lays out a frame in three passes, the same shape Slate uses.
+
+<Flow steps={["Measure (bottom-up)", "Arrange (top-down)", "Paint (top-down)"]} caption="Each pass has its own cache, so an unchanged tree measures and arranges nothing." />
+
+1. **Measure.** Each widget reports its desired size from `ComputeDesiredSize`. Leaves measure their content; containers add up their children <Source symbol="MWidget" />.
+2. **Arrange.** Each parent gives every child a rect in `ArrangeChildren` <Source symbol="MWidget" />.
+3. **Paint.** `OnPaint` draws from the arranged geometry <Source symbol="MWidget" />.
+
+### The desired-size cache
+
+Measure always runs through `CacheDesiredSize(scale)`, which decides whether measuring is needed at all <Source symbol="MWidget" />. When you write a container, read child sizes through the cache:
+
+```cpp nocompile
+child->CacheDesiredSize(geo.GetScale());
+const Miri::MiriVec2 size = child->GetDesiredSize();
+```
+
+Calling `ComputeDesiredSize` on a child by hand re-measures that child's whole subtree every time. Pass the geometry's scale, not `1.0f`: a different scale counts as a scale change and forces a re-measure.
+
+A widget opts into the cache by returning `true` from `CanCacheDesiredSize()`. The default is `false` <Source symbol="MWidget" />. The rule for opting in: the desired size must depend only on the widget's own attributes and its children's cached sizes, and every input that can change must call `Invalidate()` <Source symbol="MWidget" />. Things that disqualify a widget:
+
+- a bound attribute the widget does not poll, because a getter can change without a write;
+- measure that depends on arrange, like text that elides against its arranged width;
+- children generated during arrange;
+- external state such as a font atlas or a texture that can change under the widget.
+
+A widget whose size never depends on its children (scroll boxes, list, tree and table views, viewports) can also return `false` from `DesiredSizeDependsOnChildren()`, which stops the measure pass from walking below it <Source symbol="MWidget" />.
+
+Change only what is painted (hover, check state, a swatch color) without calling `Invalidate()`. That split is what keeps hover effects from re-running layout.
+
+`MWidget::InvalidateAllWidgets()` drops every cached size at once. It is used for changes no single widget can see, such as a style-set swap or an application scale change <Source symbol="MWidget" />.
+
+### The arrange skip
+
+Arrange has its own cache. A widget opts in with `CanSkipArrange()`. The default is "skippable only when it has no children", so any widget that overrides `ArrangeChildren` must answer for itself <Source symbol="MWidget" />. A skip is safe only when the arrange is a pure function of the allotted geometry, the widget's attributes and its children's cached sizes. Scroll offsets, animation clocks and virtualized row windows disqualify a widget.
+
+If you suspect a stale-layout bug, `MWidget::SetArrangeSkipEnabled(false)` turns the arrange skip off in-process <Source symbol="MWidget" />.
+
+### Skipping unchanged windows
+
+A window whose widgets raised no invalidation, received no input and drew the same picture on its last two paints skips its layout, paint and upload, and shows its last batch again (`miri.SkipUnchangedWindows`). Every few skipped frames it paints anyway and compares; a difference makes it paint every frame for a while.
+
+A widget whose picture changes with the clock, with nothing written that the window could see, has to tell the window:
+
+| Call | When | Effect |
+| --- | --- | --- |
+| `MWidget::NoteLivePaint()` | The picture changes on every frame (a fade, a scroll animation) | The window paints every frame while the widget keeps calling it |
+| `MWidget::NoteRepaintIn(seconds)` | The picture changes at one known moment (a caret's next blink, the end of a scroll bar's hide delay) | The window may skip until then and paints again at that moment |
+
+Prefer `NoteRepaintIn` whenever the change is a single step: a focused text field and a scroll bar waiting to hide used to repaint the whole window on every frame of the wait <Source symbol="MWidget" />. A widget that advances its own timer from the paint's frame delta must measure real elapsed time instead, because the frames in between may have been skipped.
+
+
+
+### Flex layout
+
+`MFlexBox` lays children out along one axis the way CSS flexbox does <Source path="Engine/Source/Runtime/Miri/Public/Miri/Widgets/MFlexBox.h" />. Use it when children should share leftover space by weight, shrink together when the row is too narrow, or wrap onto further lines. Set the container's `SetDirection` (row, row-reverse, column, column-reverse), `SetJustify` (how leftover main-axis space is spread: start, end, center, space-between, space-around, space-evenly), `SetAlignItems` (placement on the cross axis; stretch by default), `SetWrap`, `SetAlignContent` (how wrapped lines share the cross axis) and the `SetGap` and `SetCrossGap` spacing. `SetFlowDirection(EFlowDirection::RightToLeft)` mirrors a row, as it does for `MBoxPanel`.
+
+Each child's `CFlexSlot` carries `Grow` (default 0), `Shrink` (default 1), `Basis` (-1 uses the child's desired size), minimum and maximum width and height, `AspectRatio` (width over height; the cross size follows the main size) and `AlignSelf`. Free space is shared by the grow weights, or removed by the shrink weights scaled by each child's basis; a child that hits its minimum or maximum is frozen at that size and the rest share what is left. The slot padding is the child's margin. A collapsed child takes no space; a hidden one keeps its space, and switching between the two re-lays the box out.
+
+`SetAlignContent` accepts start, end, center, stretch, space-between, space-around and space-evenly; with a single line (no wrap) the line fills the cross axis.
+
+**Free space.** When the children are larger than the container (shrink 0, or minimums that stop them shrinking) the leftover is negative and follows CSS: `end` overflows toward the start, `center` overflows equally on both sides, `start` overflows toward the end, and space-between falls back to start while space-around and space-evenly fall back to center. The same applies to the lines of a wrapped box under `SetAlignContent`; stretch adds nothing when the lines already overflow.
+
+**Where this differs from CSS.** These are deliberate.
+
+- There is no automatic minimum size: an item with no minimum width or height can shrink below its content, so a single item wider than a line shrinks to the line instead of overflowing it. Set a minimum on the slot to stop that.
+- `SetAlignContent` defaults to start, not stretch, so wrapped lines pack at the start of the cross axis unless you ask otherwise. Existing screens rely on this, so the default stays.
+- Slot padding is logical: in a right-to-left flow the start side of the padding is the right side, matching `MBoxPanel`.
+- When a wrapping box changes the width it wraps at, it asks for a new layout, and an auto-height parent follows within a frame or two.
+
+Properties of the box: `Direction`, `Justify`, `AlignItems`, `AlignContent`, `Wrap`, `Gap`, `CrossGap` and `FlowDirection`, each with a setter and getter. `AddSlot` appends a `CFlexSlot` and `ClearSlots` removes them all. The slot fields are `Grow`, `Shrink`, `Basis`, `MinWidth`, `MaxWidth`, `MinHeight`, `MaxHeight` (0 means no maximum), `AspectRatio` and `AlignSelf` (auto uses the box's align-items), each with a chained setter.
+
+A wrapping box measures against the width it was last arranged in, so it does not cache its desired size; a single-line box does.
+
+## Focus and keyboard routing
+
+A widget that can take keyboard focus returns `true` from `IsFocusable()` <Source symbol="MWidget" />. Focus moves with a click, with `CReply::SetUserFocus`, or with Tab: the input processor's `FocusAdjacentWidget` focuses the next or previous focusable widget in paint order <Source path="Engine/Source/Runtime/Miri/Public/Miri/Input/CMiriInputProcessor.h" />.
+
+Key events walk the focus path first. A widget that handles a key in its own `OnKeyDown` wins outright. Only when every widget on the path declines does the key reach the command system.
+
+### Focus scopes
+
+The same shortcut can mean different things in different panels. `Ctrl+D` duplicates an actor in the Outliner and an array element in the Details panel. Miri decides by focus, not by where the mouse is.
+
+A subtree becomes a **focus scope** by stamping its root with a scope id. Each `CMiriFocusScope` owns its own command list <Source symbol="CMiriFocusScope" />:
+
+```cpp title="MyPanel.cpp" nocompile
+m_focusScope.SetId(Miri::CName("mygame.inventory"));
+m_focusScope.AddRootWidget(m_root);
+m_focusScope.GetCommandList().MapAction(Miri::CName("inventory.drop"), [this]() { DropSelected(); }, [this]() { return HasSelection(); });
+```
+
+When a command fires, `CMiriCommandSystem::ExecuteCommand` tries, in order:
+
+<Steps>
+<Step title="The focus path">
+Scopes on the path from the focused widget to the root, innermost first.
+</Step>
+<Step title="Pushed command lists">
+Lists added with `PushCommandList`, most recent first.
+</Step>
+<Step title="The global command list">
+The fallback for application-wide shortcuts.
+</Step>
+</Steps>
+
+A scope that binds a command but whose `canExecute` callback returns `false` falls through like an unbound one, so coarser contexts still get their turn <Source symbol="CMiriCommandSystem" />.
+
+`OwnsInput(pointerFallback)` is the guard editor panels use: focus decides whenever any scope owns it, and the pointer-hover answer is used only when nothing is focused <Source symbol="CMiriFocusScope" />. That keeps shortcuts working for a user who never clicked into a panel.
+
+### Dropdowns own the keyboard
+
+While an `MComboBox` popup is open, it counts as text input, so plain letters go to the dropdown instead of the panel's shortcuts. A list at or above `SearchThreshold` entries grows a filter field; shorter lists use type-ahead. `MaxVisibleItems` caps the popup height <Source symbol="MComboBox" />.
+
+## Gamepad navigation in game screens
+
+Game screens add directional navigation on top of Miri focus. `CMiriGraphicsScreenStack` provides <Source symbol="CMiriGraphicsScreenStack" />:
+
+| Call | What it does |
+| --- | --- |
+| `HandleDirectional(dx, dy)` | Picks the nearest focusable widget in the pressed direction. Falls back to a linear cycle only when the tree has no geometry (headless). |
+| `HandleAccept()` | Activates the focused widget directly: click, toggle or open. It does not synthesize mouse events. |
+| `HandleBack()` | Runs the back handler set with `SetBackHandler`, then pops the top code-pushed screen. |
+| `NotifyInputDevice(device)` | Switching to `Gamepad` shows the focus highlight; switching to `MouseKeyboard` hides it. |
+
+A modal screen keeps focus inside itself until it is popped. See [Game screens](/docs/ui/game-screens/#the-screen-stack).
+
+<Screenshot id="ui-gamepad-focus-highlight" alt="A packaged game or PIE session with the test project's MainMenu.ui open, after pressing a gamepad D-pad direction, so one menu button shows the gamepad focus ring" caption="The focus highlight appears only after gamepad input." />
+
+### Navigation rules in .ui assets
+
+Each `.ui` node can override directional navigation with `nav_up`, `nav_down`, `nav_left` and `nav_right`: `inherit`, `escape`, `stop`, `wrap` or `explicit`, with `nav_<dir>_target` naming the widget an `explicit` rule goes to. Rules inherit down the tree. `clip_to_bounds` clips a container's paint and hit test, and `flow_direction` (`inherit`, `ltr`, `rtl`) mirrors the horizontal layout of a container and everything in it. A stack created under a right-to-left culture starts mirrored.
+
+## Text input
+
+`MEditableTextBox` (single line), `MMultiLineEditableTextBox`, `MSearchBox` and `MNumericField` share one editing core, `CMiriTextEditing` <Source symbol="CMiriTextEditing" />:
+
+- The caret, Backspace and Delete move by grapheme cluster, so an emoji sequence, a flag or a letter with combining accents is one step.
+- <Kbd>Ctrl</Kbd>+arrow keys and <Kbd>Ctrl+Backspace</Kbd> move by word. By default a full stop between letters is a word boundary, so `foo.bar/baz` stops at the dot and the slash; pass `EMiriWordTailoring::Unicode` for plain Unicode words. A double-click selects the word under the pointer.
+- A single-line field scrolls to keep the caret in view, and a paste turns every line break into a space.
+- Copy and cut with nothing selected do nothing.
+- `IsReadOnly(true)` allows selecting and copying only, and declines editing keys so a panel's own shortcuts still receive them. `IsPassword(true)` masks the text <Source symbol="MEditableTextBox" />.
+- The caret blinks at the operating system's rate, and stays solid when blinking is turned off in the OS.
+
+## Related
+
+- [Styling](/docs/ui/styling/) for colors, fonts and per-widget state styles.
+- API pages: [MWidget](/docs/api/miri/mwidget/), [MVerticalBox](/docs/api/miri/mverticalbox/), [CMiriFocusScope](/docs/api/miri/cmirifocusscope/), [CMiriCommandSystem](/docs/api/miri/cmiricommandsystem/), [CMiriGraphicsScreenStack](/docs/api/mirigraphics/cmirigraphicsscreenstack/).

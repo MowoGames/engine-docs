@@ -1,0 +1,150 @@
+---
+title: Styling
+sidebarTitle: Styling
+description: How game screens resolve colors, fonts and metrics through .theme themes, and how the editor's themes, density and motion settings apply to Miri widgets.
+order: 2
+sources:
+  - Engine/Source/Runtime/Miri/Public/Miri/Mowo/MiriMowoStyle.gen.h
+  - Engine/Source/Runtime/Miri/Public/Miri/Style/CMiriStyle.h
+  - Engine/Source/Runtime/MiriGraphics/Public/MiriGraphics/FMiriGraphicsTheme.h
+  - Engine/Source/Runtime/MiriGraphics/Public/MiriGraphics/FMiriGraphicsBrush.h
+  - Engine/Source/Runtime/MiriGraphics/Public/MiriGraphics/FMiriGraphicsStyle.h
+  - Engine/Source/Runtime/MiriGraphics/Public/MiriGraphics/CMiriGraphicsScreenStack.h
+  - Engine/Source/Runtime/Miri/Public/Miri/Style/CMiriDensity.h
+verifiedAt: a9648dd09
+---
+
+Miri has two styling layers. **Game themes** (`.theme` assets) let each game screen resolve color, font and metric tokens against its own palette. The **editor style** ("Mowo Graphite") is the editor's own palette, with Dark, Light and High Contrast themes; editor extensions draw with its tokens. This page covers both.
+
+## Game themes (.theme)
+
+Game screens in MiriGraphics do not use the editor palette directly. A `.ui` screen resolves color tokens such as `"accent"` or `"textbright"` through an `FMiriGraphicsTheme`, stored as an MDF `.theme` asset <Source path="Engine/Source/Runtime/MiriGraphics/Public/MiriGraphics/FMiriGraphicsTheme.h" />.
+
+```mdf title="Content/UI/Game.theme"
+UITheme "Sample Game" {
+    Colors {
+        accent: vec4(0.20784314, 0.64705884, 0.8980392, 1.0)
+        textbright: vec4(0.9098039, 0.91764706, 0.9254902, 1.0)
+        scanner: vec4(0.32000002, 0.96, 0.72, 1.0)
+    }
+    Fonts {
+        Font "body" {
+            family: "Geist"
+            size: 14.0
+        }
+    }
+    Metrics {
+        corner_radius: 4.0
+    }
+}
+```
+
+A `Font` entry may add `raster: "msdf"` (or `"sdf"`) to draw text of that token as a distance field; the default is bitmap. [Text and fonts](/docs/ui/text-and-fonts/) covers the rasters.
+
+This is an excerpt of the sample theme. A theme can add any token name, like `scanner` above, and screens can reference it.
+
+### Resolution order
+
+<Flow steps={["Screen's own theme:", "Project theme", "Built-in default theme"]} caption="The first theme that defines the token wins." />
+
+1. The `theme:` property at the root of the `.ui`.
+2. The host's project theme, set with `CMiriGraphicsScreenStack::SetProjectTheme(path)` <Source path="Engine/Source/Runtime/MiriGraphics/Public/MiriGraphics/CMiriGraphicsScreenStack.h" />.
+3. The built-in default theme ("Mowo Default").
+
+The default theme defines eight colors taken from the editor palette: `accent`, `success`, `warning`, `error`, `info`, `text`, `textbright` and `surface`, plus the fonts `body` (Geist 14) and `heading` (Sora 22).
+
+Token names are normalized before lookup. A path prefix is dropped and the rest is lowercased, so `token/accent`, `Content/UI/Game.theme.accent` and the legacy name `AccentColor` all resolve to `accent` <Source path="Engine/Source/Runtime/MiriGraphics/Public/MiriGraphics/FMiriGraphicsTheme.h" />.
+
+<Callout type="tip">
+In the [UI Designer](/docs/ui/ui-designer/), color rows offer the theme's token list before a raw color picker. Prefer tokens: a screen authored in raw colors stops following the theme when the theme changes.
+</Callout>
+
+## Brushes
+
+A `Border` or `Button` can describe its look as a brush instead of a flat colour. A brush sits inside the widget next to its props and is named for the part it paints: `Border` reads `"background"`, `Image` reads `"image"`, and `Button` reads one brush per state (`"normal"`, `"hovered"`, `"pressed"`, `"disabled"`, `"focused"`, `"selected"`). A state with no brush falls back to `"normal"`; a button with no brushes keeps the look its colours give it.
+
+```
+Brush "background" {
+	fill: "accent"
+	radii: vec4(4, 4, 8, 8)
+	border_width: 1
+	border_color: "#ff000080"
+	shadow: "elevation2"
+	Shadow { offset: vec2(0, 2) blur: 6 spread: 0 color: "#00000066" inset: false }
+	Gradient { type: "linear" angle: 90 Stop { at: 0 color: "accent" } Stop { at: 1 color: "#000000" } }
+	opacity: 0.9
+}
+```
+
+Radii run top-left, top-right, bottom-right, bottom-left. Opacity multiplies every colour the brush draws. Shadows draw first, then the fill (a gradient replaces the solid colour), then the border. A field that names a token takes the theme's token of that kind (`radii`, `shadow` and `gradient`); a colour field then tries colour tokens, and anything left is a literal (`#rrggbb` or `#rrggbbaa`). A brush with plain radii, no border, shadow or gradient and full opacity paints exactly as a flat rounded colour did before.
+
+A theme gains four token kinds beside colours, fonts and metrics: `Radii`, `Shadows` (layers of offset, blur, spread, colour and inset), `Gradients`, and `Motion` (a duration and an easing name, stored as plain data). The built-in theme defines the shadows `elevation1`, `elevation2` and `elevation3`.
+
+## Style files (.style)
+
+A `.style` file names looks that several widgets share: one block per interaction state, a brush for each, and an optional sound. A widget takes one with `style: "Primary"` (and `variant: "Large"` for a size or emphasis variant); a screen lists the files it uses in `styles: [@Content/UI/Game.style]`, searched in order.
+
+```
+UIStyle "Game" {
+	Style "Base" {
+		Normal { Props { corner_radius: 2 } Brush { fill: "surface2" } }
+		Hover { Brush { fill: "surface3" foreground: "textbright" } sound: "ui/hover" }
+	}
+	Style "Primary" {
+		parent: "Base"
+		widget: "Button"
+		Normal { Brush { fill: "accent" foreground: "textbright" } sound: "ui/click" }
+		Pressed { Brush { fill: "#000000" } sound: "ui/press" }
+		Variant "Large" { Normal { Props { content_padding: 16 } } }
+	}
+}
+```
+
+The states are `Normal`, `Hover`, `Pressed`, `Disabled`, `Focused` and `Selected`. A style inherits from its `parent`; the chain is flattened when the file loads, a cycle or an unknown parent is an error, and a chain may be at most 8 styles long. A child's block replaces the parent's brush and sound for that state and overrides props by name. A `widget` names the only node type that takes the style. A variant overlays the style's own look.
+
+Resolved values apply before the node's own, so a prop or brush the node writes always wins. Only the `Normal` block's `Props` apply to the widget. A button paints the brush of the state it is in (`Pressed`, then `Hover`, `Focused`, `Selected`, else `Normal`; `Disabled` first), and its text takes that brush's `foreground`. A state with no brush uses `Normal`'s.
+
+A state's `sound` plays when the widget enters that state, through the host's sound hook: the game installs one that plays the name as a sound effect. Nothing plays when no hook is installed.
+
+Limits to know about:
+
+- Only the `Normal` block's `Props` apply to the widget; `Props` in the other state blocks are stored but ignored.
+- A sound plays when a pointer, press, focus, selection or enabled change moves the button into a state, including `Disabled` and back. Releasing a click over the button settles back to `Hover` without replaying the hover sound.
+- A brush's `foreground` colours text-block labels only; a button whose content is anything else keeps its own colours, and a state needs a `Brush` for its `foreground` to count. A state without a `foreground` shows `Normal`'s, or the label's own colour when `Normal` has none.
+- A style with `widget:` set is ignored by nodes of any other type.
+
+## Editor themes
+
+The editor's default theme is **Dark**. The editor's **Preferences > Appearance > Theme** also offers **Light** and **High Contrast**, which replace the colour tokens; a project can add its own theme as a JSON file of colour tokens under `Config/Themes`. High Contrast drops elevation shadows, because popups there rely on their outline.
+
+## Using tokens in C++
+
+An editor extension that draws its own widgets reads the editor palette from the `Miri::Mowo` namespace. `ToFontInfo` turns a typography entry into a Miri font description <Source path="Engine/Source/Runtime/Miri/Public/Miri/Mowo/MiriMowoStyle.gen.h" />.
+
+```cpp title="StatusLabel.cpp" wrap
+#include <Miri/Widgets/MTextBlock.h>
+#include <Miri/Widgets/MBorder.h>
+#include <Miri/Mowo/MiriMowoStyle.gen.h>
+
+const Miri::MiriColor warningText = Miri::Mowo::MowoColors::WarningText;
+const float radius = Miri::Mowo::MowoMetrics.Radius.Small;
+const float fadeMs = Miri::Mowo::MowoMotion.Fade.DurationMs;
+
+Miri::TSharedPtr<Miri::MWidget> label = MiriNew(Miri::MTextBlock).Text(Miri::CText::FromString("Unsaved changes")).Font(Miri::Mowo::ToFontInfo(Miri::Mowo::MowoTypography.Caption)).ColorAndOpacity(warningText);
+```
+
+At run time, `CMiriStyle::Get()` is the registry of style sets: `RegisterStyleSet`, `SetActiveStyleSet`, `GetColor(key)`, and a change listener <Source path="Engine/Source/Runtime/Miri/Public/Miri/Style/CMiriStyle.h" />. With no set registered it falls back to a built-in dark theme, so widgets can resolve defaults before initialization.
+
+## Density
+
+The editor's **Preferences > Appearance > Density** offers Compact, Default and Comfortable. Metric tokens hold the Default values. A widget that lays out from a row height, control height or padding asks `CMiriDensity` for the value at the current density, and a density change re-lays out the whole UI without a restart <Source symbol="CMiriDensity" />. Rows move by 4 pixels, control heights by 2, and padding scales by 3/4 or 5/4, so the 4-pixel grid holds.
+
+## Motion and reduced motion
+
+Transitions read their duration and easing from the `motion` tokens. When **Reduced Motion** is on (the `ui.ReducedMotion` setting, see [Settings and accessibility](/docs/ui/settings-and-accessibility/)), Miri skips decorative transitions: non-looping animations jump to their end and popups open without sliding. **High Contrast UI** (`ui.HighContrast`) switches the Mowo theme to its high-contrast colours.
+
+## Related
+
+- [Game screens](/docs/ui/game-screens/) for where `theme:` sits in a `.ui`.
+- [Settings and accessibility](/docs/ui/settings-and-accessibility/) for the high-contrast UI setting.
+- API pages: [CMiriStyle](/docs/api/miri/cmiristyle/), [CMiriStyleSet](/docs/api/miri/cmiristyleset/), [FMiriGraphicsTheme](/docs/api/mirigraphics/fmirigraphicstheme/).
