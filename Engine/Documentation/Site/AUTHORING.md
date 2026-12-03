@@ -107,7 +107,7 @@ built from `##`/`###`.
 - `<Screenshot id="editor-viewport-toolbar" alt="…" caption="…" />`. Every screenshot is a placeholder the team captures later, so put one wherever a reader would benefit from seeing the UI. Make `alt` a precise capture instruction: what window, what state, what is selected. `id` must be unique across the docs (kebab-case, prefixed with the section). Keep an existing id when the page still shows the same UI: ids key the capture queue.
 
 Fenced code: ` ```cpp title="MyActor.cpp" `. Languages: `cpp`, `hlsl`, `csharp`, `json`, `mdf`, `ini`, `bash`, `powershell`, `text`.
-Escape `{`, `}` and `<` in prose (MDX): write `\{`, `\}`, `&lt;`, or put them in backticks.
+Escape `{`, `}` and `<` in prose (MDX): write `\{`, `\}`, `&lt;`, or put them in backticks. A placeholder such as `<first asset>` in prose fails the site build as an unclosed tag, and `mbt docs --lint` reports it.
 
 ## Links
 
@@ -129,7 +129,7 @@ Link with the trailing slash: `/docs/rendering/shadows/`. Generated targets:
 
 ```bash
 ./mbt.cmd docs            # regenerate Generated/ after a code change (CI does it on dev)
-./mbt.cmd docs --lint     # both trees: frontmatter, sources/tracks, <Source>, <Fact>, links; lists stale pages
+./mbt.cmd docs --lint     # both trees: frontmatter, sources/tracks, <Source>, <Fact>, links, stray tags; lists stale pages
 ```
 
 CI runs `mbt docs --lint --require-verified` on every merge request and on `dev`.
