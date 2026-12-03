@@ -8,10 +8,13 @@ sources:
   - Engine/Source/Runtime/Miri/Public/Miri/Style/CMiriStyle.h
   - Engine/Source/Runtime/MiriGraphics/Public/MiriGraphics/FMiriGraphicsTheme.h
   - Engine/Source/Runtime/MiriGraphics/Public/MiriGraphics/FMiriGraphicsBrush.h
+  - Engine/Source/Runtime/MiriGraphics/Public/MiriGraphics/FMiriGraphicsBrushRegistry.h
+  - Engine/Source/Runtime/Miri/Public/Miri/Rendering/CMiriSpriteAtlas.h
+  - Engine/Source/Runtime/Miri/Public/Miri/Vector/CMiriSvg.h
   - Engine/Source/Runtime/MiriGraphics/Public/MiriGraphics/FMiriGraphicsStyle.h
   - Engine/Source/Runtime/MiriGraphics/Public/MiriGraphics/CMiriGraphicsScreenStack.h
   - Engine/Source/Runtime/Miri/Public/Miri/Style/CMiriDensity.h
-verifiedAt: a9648dd09
+verifiedAt: 79fd0bf3b
 ---
 
 Miri has two styling layers. **Game themes** (`.theme` assets) let each game screen resolve color, font and metric tokens against its own palette. The **editor style** ("Mowo Graphite") is the editor's own palette, with Dark, Light and High Contrast themes; editor extensions draw with its tokens. This page covers both.
@@ -70,15 +73,83 @@ Brush "background" {
 	border_width: 1
 	border_color: "#ff000080"
 	shadow: "elevation2"
-	Shadow { offset: vec2(0, 2) blur: 6 spread: 0 color: "#00000066" inset: false }
+	Shadow { offset: vec2(0, 2) blur: 6 spread: 0 color: "#00000066" inset: false additive: false }
 	Gradient { type: "linear" angle: 90 Stop { at: 0 color: "accent" } Stop { at: 1 color: "#000000" } }
 	opacity: 0.9
+	backdrop_blur: 16
 }
 ```
 
 Radii run top-left, top-right, bottom-right, bottom-left. Opacity multiplies every colour the brush draws. Shadows draw first, then the fill (a gradient replaces the solid colour), then the border. A field that names a token takes the theme's token of that kind (`radii`, `shadow` and `gradient`); a colour field then tries colour tokens, and anything left is a literal (`#rrggbb` or `#rrggbbaa`). A brush with plain radii, no border, shadow or gradient and full opacity paints exactly as a flat rounded colour did before.
 
-A theme gains four token kinds beside colours, fonts and metrics: `Radii`, `Shadows` (layers of offset, blur, spread, colour and inset), `Gradients`, and `Motion` (a duration and an easing name, stored as plain data). The built-in theme defines the shadows `elevation1`, `elevation2` and `elevation3`.
+A theme gains four token kinds beside colours, fonts and metrics: `Radii`, `Shadows` (layers of offset, blur, spread, colour and inset), `Gradients`, and `Motion` (a duration in seconds and an easing name). A screen transition without its own `duration` or `easing` reads the `screen` entry. The built-in theme defines the shadows `elevation1`, `elevation2` and `elevation3`, and the glows `glow1` and `glow2`.
+
+### Glow
+
+A shadow layer with `additive: true` is a glow. It draws with the same soft falloff as any shadow, but the falloff scales its colour (and its alpha) and the result is added to what is already on screen instead of blended over it, so a glow lights the pixels behind it, fades to nothing at the edge of its blur and never darkens anything. It leaves the alpha already in the target alone. Offset it by zero and give it a bright colour (the built-in `glow1` and `glow2` use the accent colour) to make a button or a health bar shine. Glow layers run in the same pass as the ordinary shadows, so the order inside `Shadow` blocks is the order they stack in.
+
+### Backdrop blur
+
+`backdrop_blur: <pixels>` on a brush draws a blurred copy of the game scene behind the widget, clipped to the brush's rounded rectangle, then the fill over it. Give the fill a translucent colour and the widget reads as frosted glass. The order is shadows, blurred backdrop, fill, border.
+
+- A radius of 24 or less uses the quarter-resolution blur; a larger one uses the eighth-resolution blur, which is softer and cheaper. `0` turns the blur off.
+- The blur copies the scene as it was when the game view finished, before the UI, so a panel never blurs another panel or itself.
+- The blurred images exist only while a screen asks for them: the engine builds them after the frame in which a brush first paints a backdrop, and stops 30 frames after the last one. The first frame of a new glass panel therefore shows the fill alone.
+- A widget whose brush has a backdrop is never retained across frames, because the picture behind it changes every frame, and an offscreen layer that holds one is redrawn every frame instead of reused.
+- The backdrop samples the whole window, so it draws nothing while the game view does not fill the window (split-screen, a letterboxed viewport).
+- A backdrop that is not painted (a transparent fill, a missing blur image) does not ask the engine to build the blur.
+- The editor's own UI never uses a backdrop or a glow.
+
+### Material brushes
+
+`material: "Content/UI/Materials/Dissolve.mat"` on a brush fills the widget with a UI material (a material graph whose Output node is in the UI domain) instead of a colour. The `MaterialParams` block sets the parameters the graph declares, a number for a scalar and a `vec4` (or `vec3`) for a vector; a parameter you leave out keeps the graph's default.
+
+```
+Brush "background" {
+	material: "Content/UI/Materials/Dissolve.mat"
+	radii: 8
+	MaterialParams { Dissolve: 0.25 Tint: vec4(1.0, 0.55, 0.15, 1.0) }
+}
+```
+
+- Every parameter is a bindable property named `material.<name>` (`material.Dissolve`), so a binding or an animation track can drive it per frame. It applies to a `Border`; a binding on another widget logs one warning and the widget keeps the parameters its brush authored. A name the material does not declare is ignored with one warning.
+- The material draws as one quad over the widget's rectangle and still takes the brush's shadows, backdrop and border; the corner radii do not clip the material itself.
+- A widget whose brush has a material is never retained across frames, because the material animates with time.
+- The material's shader is compiled with the project. In the editor a missing one compiles on demand and the widget draws nothing until it lands; a packaged game that was cooked without it logs one warning and draws nothing.
+- A texture the material names that has not finished loading draws as white; when it lands the mounted screens rebuild once and pick it up. A material that fails to resolve (missing file, wrong domain) is remembered as failed until the game restarts, so it costs one warning, not one per widget.
+
+## Sprites and the atlas
+
+A brush with `image: "<path>"` draws a picture. Pictures that are at most 256 pixels on both sides are packed into one shared 2048 by 2048 sprite atlas page, so thirty different icons are one texture and one draw call, not thirty. Nothing is allocated until the first small image is used: the 16 MiB page is created then, and a game that draws no small images never pays for it. A larger image, a tiled image, or any image that arrives after the page is full is its own texture, and the engine logs one warning when the page fills. Sprites are never evicted.
+
+Each packed image sits in a slot with two pixels of its own edge colour around it, so linear filtering at its edge never picks up a neighbour. A brush that shows a sprite carries the sprite's UV rectangle; the stretched, rounded and nine-slice paths all honour it, and a nine-slice brush slices inside the sprite, with `slice` measured in source pixels from its edges. An `Image` widget with no explicit size takes the sprite's own pixel size, not the page's.
+
+A theme can name sprites, and a brush asks for one with `sprite: "<name>"`:
+
+```
+Sprites {
+	Sprite "panel" { image: "Content/UI/panel.png" slice: vec4(6, 6, 6, 6) size: vec2(48, 48) }
+}
+
+Brush "background" { sprite: "panel" }
+```
+
+`image` is the picture, `slice` makes the brush a nine-slice, and `size` is the size the sprite asks for when nothing else sizes it. A brush that sets its own `image`, `slice` or `image_mode` keeps them over the sprite's. A name is looked up first among sprites a game registered with `FMiriGraphicsBrushRegistry::RegisterSprite`, then in the active theme, then in the built-in theme; a name nobody defines leaves the brush without an image.
+
+### SVG images
+
+An `image` that names a `.svg` file is drawn from vector art. The engine rasterises it once, at the pixel size it will show at, and packs it into the sprite atlas like any other small image, so a crisp icon costs no more than a PNG. The size is the file's own `width` and `height` (or its `viewBox`) times the UI's pixel density, and each size is cached separately, so the same icon at two scales is two sprites. An icon larger than 256 pixels on a side is its own texture.
+
+The renderer reads a deliberately small subset, the part icon sets use:
+
+- Elements: `path` (every command, `M L H V C S Q T A Z`, absolute and relative), `rect` (with `rx` and `ry`), `circle`, `ellipse`, `line`, `polyline`, `polygon`, and `g`. `title`, `desc` and `metadata` are skipped.
+- Attributes: `fill`, `stroke`, `stroke-width`, `stroke-linecap`, `stroke-linejoin`, `stroke-miterlimit`, `fill-rule`, `fill-opacity`, `stroke-opacity`, `opacity`, `display`, `visibility`, `transform` (`translate`, `scale`, `rotate`, `matrix`, `skewX`, `skewY`), `viewBox` and `preserveAspectRatio`, each also as a `style="..."` declaration. A picture fits its box and is centred; `preserveAspectRatio="none"` stretches it.
+- Colours: `#rgb`, `#rrggbb`, with or without alpha, `rgb()` and `rgba()`, a dozen colour names, and `none`. `currentColor` is white, so a brush tint colours the icon.
+- Strokes follow the transform's overall scale, so a non-uniform scale gives a stroke of one width. `opacity` multiplies each shape it covers; it is not a group layer, so overlapping shapes inside an `opacity` group show through each other.
+
+Numbers are read as decimal numbers only (no `inf`, `nan` or hexadecimal) and every coordinate is clamped to plus or minus one million units; groups nest at most 64 deep, and anything deeper is skipped with one warning. A file the engine cannot read or rasterise is remembered as failed, so a broken icon costs one read and not one per paint. The pixel density is the UI scale of the main window, and a size set with `CMiriImageCache::SetSvgScale` overrides it.
+
+Anything else, such as gradients, patterns, `use`, `text`, `style` sheets, clipping, masks, filters and dashes, is skipped, and the engine logs one warning for each kind the first time it meets it. A gradient or pattern fill draws nothing.
 
 ## Style files (.style)
 

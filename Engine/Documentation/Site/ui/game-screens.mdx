@@ -10,12 +10,13 @@ sources:
   - Engine/Source/Runtime/MiriGraphics/Public/MiriGraphics/FMiriGraphicsActionRegistry.h
   - Engine/Source/Runtime/MiriGraphics/Public/MiriGraphics/FMiriGraphicsControllerResolver.h
   - Engine/Source/Runtime/MiriGraphics/Public/MiriGraphics/FMiriGraphicsBindingLibrary.h
+  - Engine/Source/Runtime/MiriGraphics/Public/MiriGraphics/FMiriGraphicsConverterRegistry.h
   - Engine/Source/Runtime/MiriGraphics/Public/MiriGraphics/FMiriGraphicsAnimPlayer.h
   - Engine/Source/Runtime/MiriGraphics/Public/MiriGraphics/FMiriGraphicsModalInputGate.h
   - Engine/Source/Runtime/MiriGraphics/Public/MiriGraphics/Statics/MUIStatics.h
   - Engine/Source/Runtime/MiriGraphics/Public/MiriGraphics/ECS/Components/UIWidgetComponent.h
   - Engine/Source/Runtime/GameHost/Public/GameHost/MGameEngine.h
-verifiedAt: bb47c2b12
+verifiedAt: ef1346b58
 ---
 
 A game screen in Mowo is a `.ui` asset: an MDF document holding a widget tree, data bindings, event wiring and animations. At run time the **screen stack** (`CMiriGraphicsScreenStack`) builds the asset into Miri widgets, mounts it over the game view, and keeps it in sync with gameplay every tick.
@@ -27,7 +28,7 @@ A game screen in Mowo is a `.ui` asset: an MDF document holding a widget tree, d
 1. `FMiriGraphicsAsset` reads the MDF file <Source symbol="FMiriGraphicsAsset" />.
 2. `FMiriGraphicsWidgetFactory` turns each node into a live Miri widget and wires its bindings and events <Source symbol="FMiriGraphicsWidgetFactory" />.
 3. The stack composites every mounted screen into one overlay widget, sorted by z-order.
-4. Each `Tick` re-resolves bindings, advances animations, and advances the settings-screen countdown.
+4. Each `Tick` applies the bindings whose source changed (and re-polls the rest), advances animations, and advances the settings-screen countdown.
 5. Widget events run built-in verbs, controller graphs or the host's handlers.
 
 ## The .ui format
@@ -148,7 +149,7 @@ The factory knows these class names:
 | Text | `Text`, `RichText`, `RichTextBlock`, `EditableTextBox`, `MultiLineEditableTextBox`, `Hyperlink` |
 | Input | `Button`, `CheckBox`, `ToggleSwitch`, `ComboBox`, `Slider`, `KeyCap`, `KeyCapture` |
 | Data | `ListView`, `TreeView` |
-| Display | `Image`, `ProgressBar`, `Spinner`, `Spacer`, `VideoPlayer`, `Breadcrumb` |
+| Display | `Image`, `ProgressBar`, `Shape`, `Spinner`, `Spacer`, `VideoPlayer`, `Breadcrumb` |
 | Composite | `UserWidget`, `SettingsScreen`, `RebindScreen`, `LobbyScreen` |
 
 A `FlexBox` lays its children out like CSS flexbox. Its node takes `direction` (`row`, `row_reverse`, `column`, `column_reverse`), `justify` (`start`, `end`, `center`, `space_between`, `space_around`, `space_evenly`), `align` (`start`, `end`, `center`, `stretch`), `align_content` (the same values plus `stretch` for wrapped lines), `wrap`, `gap` and `cross_gap`. Each child may set `flex_grow`, `flex_shrink`, `flex_basis`, `min_width`, `max_width`, `min_height`, `max_height`, `aspect_ratio` and `align_self`. On a right-to-left screen a row starts at the right edge.
@@ -202,7 +203,7 @@ The input-mode rule is re-checked every tick against the stack's own `HasModalSc
 
 ## Bindings
 
-A `Bind` entry drives one widget property from a source every tick. The widget is written only when the value changes.
+A `Bind` entry drives one widget property from a source. The widget is written only when the value changes.
 
 ```mdf title="Content/UI/VisualScriptDemo.ui (excerpt)"
 Bindings {
@@ -221,11 +222,22 @@ Bindings {
 | `percent` | ProgressBar |
 | `value` | Slider, ProgressBar |
 | `checked` | CheckBox, ToggleSwitch |
+| `selected` | ComboBox (the item index) |
 | `visible` | any widget |
 | `image` | Image (an asset path; empty clears it) |
 | `active_index` | WidgetSwitcher |
 | `spinning` | Spinner |
 | `media`, `playing`, `volume` | VideoPlayer |
+| `opacity` | any widget |
+| `render_translation` | any widget (a `vec2`, or text `"x, y"`) |
+| `render_scale`, `render_angle` | any widget (the angle is in degrees) |
+| `color` | Text, RichText, Shape |
+| `progress` | Shape |
+| `tint` | Image |
+| `background_color` | Border |
+| `fill_color` | ProgressBar |
+
+A colour property takes a `vec4` (three or four lanes), `#rrggbb[aa]` text, or a theme colour token. A bound value that is none of those leaves the widget as it was. The three render-transform properties write one transform together (translate, then rotate, then scale about the widget's pivot), so setting one keeps the other two.
 
 **Sources**, in the order the stack tries them:
 
@@ -240,6 +252,56 @@ An exact name published with `MUIStatics::SetBindingValue` or `SetBindingNumber`
 A custom hook first, then numeric literals (`"0.75"`), then reflection paths `Entity.Component.Property[.x|.y|.z|.w]`. The entity is found by scene name and the component by its reflected name <Source symbol="FMiriGraphicsBindingLibrary" />.
 </Step>
 </Steps>
+
+### When a binding updates
+
+Sources that announce their own changes are **pushed**: `self.<field>` (the view model attached to the screen), `vm.<Model>.<field>` (a registered view model) and published values. The stack marks such a binding when the source is written and resolves it once on the next `Tick`, so three writes in one tick apply once and a screen with only pushed bindings does no binding work while nothing changes. Everything else (`controller.`, `visualscript.`, `prompt.`, the host resolver and reflection paths, bindings on world widgets and in list rows) cannot announce a change and is **polled** every tick. A `format` binding pushes only when every placeholder does. A binding that carries `mode: "tick"` is polled even when its source could push.
+
+```mdf
+Bind {
+    property: "text"
+    source: "vm.Player.name"
+    mode: "tick"
+}
+```
+
+`CMiriGraphicsScreenStack::GetBindingStats` returns how many bindings are pushed and polled and how many resolves and writes the last tick made; the Game UI Inspector prints the same line.
+
+### Formats and converters
+
+`format` builds one text from several sources: every `{source}` in it is resolved and its value written in place, so `"{self.hp}/{self.max}"` shows `30/100` and updates when either field changes. A binding with a `format` needs no `source`. Spaces inside the braces are ignored (`{ self.hp }` is `{self.hp}`), `{{` and `}}` write a literal brace, and a `{` without a closing `}` stays as text. A placeholder that resolves to nothing contributes nothing; the binding has no value only when none of them resolves. `converter` runs the resolved value through a named function before the widget sees it; a name after a colon passes arguments (`ramp:Danger,Warning,Success`). An unknown converter name is reported when the screen builds, and again with one warning when a value reaches it later (a converter registered after the screen built starts working from then on); until then the value passes through unchanged.
+
+```mdf
+Bindings {
+    Bind {
+        property: "text"
+        format: "{self.hp}/{self.max}"
+    }
+    Bind {
+        property: "visible"
+        source: "self.alive"
+        converter: "bool_to_visibility"
+    }
+    Bind {
+        property: "fill_color"
+        source: "self.hp_ratio"
+        converter: "ramp:Danger,Warning,Success"
+    }
+}
+```
+
+| Converter | Result |
+| --- | --- |
+| `bool_to_visibility` | `true` for a non-zero number or the text `true` / `1`, otherwise `false`, so `visible` shows or collapses the widget. |
+| `invert` | The logical opposite of the same test. |
+| `percent` | The value times 100 as text with a percent sign (`0.756` becomes `76%`); `percent:1` keeps one decimal. |
+| `ramp:a,b,c` | A colour read from the colour stops (hex, or colour tokens of the active theme) at a value of 0 to 1, spaced evenly and blended between neighbours. |
+
+Games add their own with `FMiriGraphicsConverterRegistry::Register(name, function)` <Source symbol="FMiriGraphicsConverterRegistry" />. Visual Scripting functions are not converters yet; a `visualscript.` source can already return a computed value.
+
+### Two-way bindings
+
+`mode: "two_way"` on a binding of a Slider (`value`), CheckBox or ToggleSwitch (`checked`), EditableTextBox (`text`, written when the box commits) or ComboBox (`selected`) also writes the widget's changes back to the source. Only `self.<field>` (the screen needs an attached view model), `vm.<Model>.<field>` (the model must be registered) and names that are already published accept a write; the warning names which of these failed. An empty string committed to a published name stays an empty text. Any other source stays read-only: the first change logs one warning and the widget keeps what the player set until the source moves. A two-way binding with a `format` or a `converter` is read-only too, and the build reports it. The widget is not rewritten with the value it just sent, so a write costs no extra update.
 
 ## Events
 
@@ -266,9 +328,65 @@ The packaged game, play-in-editor and the editor's test hosts all run this one p
 
 ## Animations
 
-An `Anim` is a named timeline. Each `Track` animates one property of one named node: `opacity`, `translation_x`, `translation_y`, `scale` or `rotation`. Color tracks tint Text and RichText widgets. Keys have a time `t`, a value, and an `easing` into that key: `linear`, or `quad`, `cubic`, `quart`, `quint`, `sine`, `expo`, `circ`, `back`, `bounce`, `elastic` with `_in`, `_out` or `_in_out`.
+An `Anim` is a named timeline. Each `Track` animates one property of one named node. `opacity`, `translation_x`, `translation_y`, `scale` and `rotation` move the node through its render host, and a `color` track tints Text and RichText widgets. Any other name is looked up in the property table of the node's widget and written through the same setter a binding uses, so a track can drive every property that is marked animatable: `tint` on an Image, `background_color` on a Border, `fill_color` on a ProgressBar, `render_translation`, `render_scale`, `render_angle`, and `material.<Parameter>` on a Border with a material brush. A track that names no such property logs one warning and does nothing.
+
+Keys have a time `t`, a number `v`, and an `easing` into that key: `linear`, or `quad`, `cubic`, `quart`, `quint`, `sine`, `expo`, `circ`, `back`, `bounce`, `elastic` with `_in`, `_out` or `_in_out`, or `spring`. A key may carry `color: vec4(...)` or `v4: vec4(...)` instead of `v` for a colour or a vector property, and `spring: vec2(stiffness, damping)` sets the spring of a `spring` key (the default overshoots a little, a damping above the square root of the stiffness does not).
+
+Playback attributes on the `Anim`:
+
+| Attribute | Meaning |
+| --- | --- |
+| `rate` | Playback speed, `2.0` plays twice as fast. A rate of zero or less logs a warning and plays at 1. |
+| `ping_pong` | Plays forward and then back; one cycle is twice the duration, and a run ends on the start pose. |
+| `loops: N` | Plays N cycles and stops; `loop: true` plays until stopped. |
+| `stagger: s` | Track number `i` starts `i * s` seconds late, and the duration grows to fit. A negative value counts as 0. |
+| `Event { t: 0.5 name: "hit" }` | Reports `anim_event` with the name through the event sink whenever the playhead crosses `t`, forward, backward and across a loop wrap, in the order it crossed them. |
 
 `auto_play` starts a timeline when the screen mounts; `loop` wraps it. From C++, use `PlayAnimation(assetPath, name, params)` with `FMiriGraphicsAnimPlayParams` (`Loop`, `Reverse`, `OnFinished`) <Source symbol="FMiriGraphicsAnimPlayParams" />. Every finished run also reports `anim_finished` through the event sink.
+
+### State transitions
+
+A node can play an animation when it enters a state, without a controller or an event action:
+
+```
+Widget "PlayButton" {
+    class: "Button"
+    Transitions {
+        On "hover" {
+            anim: "Glow"
+            reverse_on_exit: true
+        }
+        On "pressed" {
+            anim: "Squash"
+        }
+        On "focus" {
+            anim: "FocusRing"
+            reverse_on_exit: true
+        }
+    }
+}
+```
+
+`hover` plays when the pointer enters the node or anything inside it, `pressed` when a Button is pressed, and `focus` when gamepad or keyboard focus lands on the node or something inside it (a mouse player sees no focus transition, including the one a screen starts with on its first button). Hover and pressed transitions need a named node: an unnamed one reports an error and keeps its own hover feedback. With `reverse_on_exit` the animation plays backwards from wherever it stands when the state ends, so leaving a half-played hover does not jump; without it the animation stays at its end pose. A `hover` transition switches off the Button's or CheckBox's own colour fade for that one widget, so the animation is the only thing moving; widgets without a transition, and every editor widget, keep the fade.
+
+### Screen transitions
+
+A screen can animate itself in when it is pushed and out when it is popped. Put a `Transition` block on the `.ui` root:
+
+```
+UI "Widget" {
+    Transition {
+        push: slide_up
+        pop: fade
+        duration: 0.25
+        easing: cubic_out
+    }
+}
+```
+
+`push` and `pop` name a preset (`fade`, `slide_left`, `slide_up` or `scale`) or one of the screen's own animations, which can target the whole screen with the name `__screen`. A slide moves the screen by one design width or height, entering from the right or the bottom and leaving towards the left or the top. `duration` and `easing` default to the theme's `Motion "screen"` entry, then to 0.2 seconds with `cubic_out`.
+
+`PopScreen` removes the screen from the stack at once, so focus, bindings and `screen hidden` events behave as for any pop, and keeps drawing the picture until the animation ends. A screen that is leaving ignores the pointer and gamepad. The leaving picture is dropped at once when the stack is cleared, when a screen is hot-reloaded or rebuilt, when the same asset is pushed again, when `PopScreen` is called a second time for the same handle, and whenever reduced motion is on; with reduced motion neither push nor pop animates.
 
 ## Controller classes
 
