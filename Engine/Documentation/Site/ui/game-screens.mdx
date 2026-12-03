@@ -13,10 +13,17 @@ sources:
   - Engine/Source/Runtime/MiriGraphics/Public/MiriGraphics/FMiriGraphicsConverterRegistry.h
   - Engine/Source/Runtime/MiriGraphics/Public/MiriGraphics/FMiriGraphicsAnimPlayer.h
   - Engine/Source/Runtime/MiriGraphics/Public/MiriGraphics/FMiriGraphicsModalInputGate.h
+  - Engine/Source/Runtime/MiriGraphics/Public/MiriGraphics/FMiriGraphicsInputConfig.h
+  - Engine/Source/Runtime/MiriGraphics/Public/MiriGraphics/FMiriGraphicsGlyphTable.h
+  - Engine/Source/Runtime/MiriGraphics/Public/MiriGraphics/Widgets/MGraphicsActionButton.h
+  - Engine/Source/Runtime/GameHost/Public/GameHost/FUiActionGlyphs.h
+  - Engine/Source/Runtime/GameHost/Public/GameHost/FUiRenderTargetResolver.h
+  - Engine/Source/Runtime/MiriGraphics/Public/MiriGraphics/Widgets/MGraphicsRenderTargetImage.h
+  - Engine/Source/Runtime/MiriGraphics/Public/MiriGraphics/Widgets/MGraphicsParticleEmitter.h
   - Engine/Source/Runtime/MiriGraphics/Public/MiriGraphics/Statics/MUIStatics.h
   - Engine/Source/Runtime/MiriGraphics/Public/MiriGraphics/ECS/Components/UIWidgetComponent.h
   - Engine/Source/Runtime/GameHost/Public/GameHost/MGameEngine.h
-verifiedAt: ef1346b58
+verifiedAt: 043064197
 ---
 
 A game screen in Mowo is a `.ui` asset: an MDF document holding a widget tree, data bindings, event wiring and animations. At run time the **screen stack** (`CMiriGraphicsScreenStack`) builds the asset into Miri widgets, mounts it over the game view, and keeps it in sync with gameplay every tick.
@@ -97,6 +104,8 @@ UI "Widget" {
 | `schema_version` | Written on every save; currently `1` <Source symbol="FMiriGraphicsAsset" /> |
 | `design_width`, `design_height` | The resolution the numbers in the tree are authored in. The root canvas scales the screen to the viewport. |
 | `theme` | Optional `.theme` for color, font and metric tokens. See [Styling](/docs/ui/styling/#game-themes-theme). |
+| `pooled` | `true` keeps a removed instance of this screen and reuses it on the next push instead of building it again. See [Pooled screens](#pooled-screens). |
+| `Input` | Optional block: what this screen asks of the player's input. See [Input modes](#input-modes). |
 | `visual_script_class` | Optional Visual Scripting class (`.vscript`) that acts as the screen's controller. See [Controller classes](#controller-classes). |
 | `controller_class` | Optional reflected C++ class (an actor or actor component) that acts as the screen's controller, by class name. A screen has one controller: this key is read only when `visual_script_class` is empty. See [C++ controllers](#c-controllers). |
 
@@ -149,7 +158,7 @@ The factory knows these class names:
 | Text | `Text`, `RichText`, `RichTextBlock`, `EditableTextBox`, `MultiLineEditableTextBox`, `Hyperlink` |
 | Input | `Button`, `CheckBox`, `ToggleSwitch`, `ComboBox`, `Slider`, `KeyCap`, `KeyCapture` |
 | Data | `ListView`, `TreeView` |
-| Display | `Image`, `ProgressBar`, `Shape`, `Spinner`, `Spacer`, `VideoPlayer`, `Breadcrumb` |
+| Display | `Image`, `RenderTargetImage`, `Particles`, `ProgressBar`, `Shape`, `Spinner`, `Spacer`, `VideoPlayer`, `Breadcrumb` |
 | Composite | `UserWidget`, `SettingsScreen`, `RebindScreen`, `LobbyScreen` |
 
 A `FlexBox` lays its children out like CSS flexbox. Its node takes `direction` (`row`, `row_reverse`, `column`, `column_reverse`), `justify` (`start`, `end`, `center`, `space_between`, `space_around`, `space_evenly`), `align` (`start`, `end`, `center`, `stretch`), `align_content` (the same values plus `stretch` for wrapped lines), `wrap`, `gap` and `cross_gap`. Each child may set `flex_grow`, `flex_shrink`, `flex_basis`, `min_width`, `max_width`, `min_height`, `max_height`, `aspect_ratio` and `align_self`. On a right-to-left screen a row starts at the right edge.
@@ -458,29 +467,42 @@ With that class as the root's controller, a button whose `clicked` event has the
 
 ## Input modes
 
-A modal screen forces UI-only input and gives the previous mode back when it pops. The packaged game and play-in-editor apply the same `FMiriGraphicsModalInputGate`, once per tick, so the transition does not depend on how the screen was pushed <Source symbol="FMiriGraphicsModalInputGate" />.
+A screen can state how the game should read input while it is up, in an `Input` block on the root. The block is written only when the screen has one, so a screen without it saves exactly as before.
 
-## Localization and hot reload
+```
+Input {
+	mode: menu
+	cursor: auto
+	contexts: "UI.Menu,Map"
+	analog_cursor: false
+}
+```
 
-A `text_key` such as `Menu.start` resolves through the string tables; the part before the first dot is the namespace. See [Localization](/docs/ui/localization/). `LoadLocalization(rootDir, locale)` loads `key=value` tables from `<rootDir>/<locale>/` <Source symbol="CMiriGraphicsScreenStack" />.
+| Key | Meaning |
+| --- | --- |
+| `mode` | `menu` is UI-only input, `game` is game-only, `all` is both. Default `menu`. |
+| `cursor` | `auto` shows the cursor unless the gamepad is the active device, `visible` and `hidden` force it. A `game` screen with `auto` leaves the cursor as the game had it. |
+| `contexts` | Comma-separated input contexts the screen pushes while it owns input and pops when it stops. A name the project does not define is reported once and skipped; a context the game already stacked is left alone. |
+| `analog_cursor` | `true` lets the left stick move an on-screen cursor while a gamepad is the active device. See [Analog cursor](#analog-cursor). |
 
-`EnableHotReload(true)` watches loaded `.ui` files. Saving one rebuilds every screen that uses it on the next tick <Source symbol="CMiriGraphicsScreenStack" />.
+The **input owner** is the top-most mounted screen (by z-order, then push order) that is not leaving and either has `mode: menu` or is modal. When ownership moves, the stack pops the old owner's contexts and pushes the new one's, so two stacked menus swap contexts and a screen that is fading out no longer owns input. `GetDesiredInputConfig()` answers with the top-most screen that has an `Input` block, or `UI-only` for a modal screen without one <Source symbol="CMiriGraphicsScreenStack" />.
 
-## Bound lists
+The packaged game and play-in-editor apply the answer through the same `FMiriGraphicsModalInputGate`, once per tick, so the result does not depend on how the screen was pushed. The gate remembers the mode and cursor the game had before the first screen asked and gives exactly those back, so a game that set UI-only itself keeps it <Source symbol="FMiriGraphicsModalInputGate" />. A split-screen player's stack pushes contexts into its own input system, and only the primary stack drives the mode and the cursor.
 
-A `ListView` with `items_source` set to a collection name shows that collection instead of a fixed `items` array. Fill it from C++ with `FMiriGraphicsCollectionRegistry::Get().GetOrCreate("name").Set(key, fields)` or from Visual Scripting with `MUIStatics.SetCollectionField`, `RemoveCollectionItem` and `ClearCollection`. The row template is the first child; `$key` and `$item.<field>` fill it. Rows are keyed, so a refresh rebuilds only the rows whose values changed, and `MListView` virtualizes the list. The `selected` and `activated` events carry the row key as `$payload`, and `GetCollectionSelection` returns the selected key <Source symbol="FMiriGraphicsCollection" />.
+### Pooled screens
 
-## Layers and focus
+Building a large screen costs real time, so a menu a player opens often can opt in with `pooled: true`. When it is removed the stack keeps the built instance, up to two per asset and eight in all, and the next push of the same asset takes one back: no rebuild, with the handle, the animations (autoplay ones start again from zero), the bindings, the view model and the focus all as for a new screen. A pushed view model is attached again after the push as usual.
 
-`PushScreenOnLayer(path, layer)` pushes onto a named layer: `game`, `menu`, `modal` (modal) or `toast`. Each layer owns a z band, so a toast never lands under a menu. Popping a screen gives focus back to the widget that held it when the screen opened. `SetScreenBackHandler(handle, fn)` makes back a per-screen decision before the global handler <Source symbol="FMiriGraphicsScreenLayers" />.
+Whatever lives inside a widget and is not driven by a binding is not reset: scroll positions, typed text, check box and toggle states, slider values, combo box and tab selections, list contents and list selection, and hover or pressed states. Keep a pooled screen free of them, drive them from a binding, or write them back from your own state. Bound values are marked dirty and written again on the first tick after the push. The kept instances are dropped when the asset or anything it embeds is hot reloaded, when the theme, the language or high contrast changes, when a material changes and on `Clear`, so a reused screen never shows a stale look. `GetScreenBuildCount()` counts builds, for tests <Source symbol="CMiriGraphicsScreenStack" />.
 
-## View models and screen instances
+### Analog cursor
 
-A view model holds named fields and notifies listeners when one changes. `vm.<Model>.<field>` binds to a shared model. Push a screen with `PushScreenWithViewModel` and bind `self.<field>`: two copies of one screen then hold separate state. `SetWidgetTextOnScreen(handle, ...)` and its siblings address one instance <Source symbol="FMiriGraphicsViewModel" />.
+A screen whose `Input` block sets `analog_cursor: true` gets a software cursor on the gamepad, for menus that were built for a mouse (a map, an inventory grid). It is active only while that screen is the one the stack takes its input config from and the last input came from a gamepad; on keyboard and mouse it is off.
 
-## Widget types from plugins
-
-`FMiriGraphicsWidgetTypeRegistry::Register` adds a widget type with a build function, properties, bindable properties and events, without editing the factory. A child with `slot: "name"` is reachable from a registered widget through `SlotChildren`. The on-screen joystick and button register through it. Entries are removed when the module unloads <Source symbol="FMiriGraphicsWidgetTypeRegistry" />.
+- The left stick moves the cursor and no longer navigates focus; the D-pad still does. The stick has a 0.2 dead zone and a squared response, and the cursor runs at 1400 pixels per second at 1080p, scaled with the screen height, and stops at the screen edges.
+- The accept button (South) sends a pointer press and release at the cursor, so widgets see an ordinary click, instead of activating the focused widget.
+- The cursor is drawn above every screen with the theme sprite named `cursor`, or a ring when the theme has none. The system cursor is reported hidden while it is active.
+- The packaged game and play-in-editor install a pointer sink on the primary stack only. A split-screen player's stack has none, so a screen asking for the cursor there is reported once and keeps normal navigation <Source symbol="CMiriGraphicsScreenStack" />.
 
 ## Menu input
 
@@ -496,7 +518,48 @@ A `NamedSlot` node marks a place in a widget asset where whoever embeds it suppl
 
 ## Prompts and the action bar
 
-`KeyPrompt` shows the button or key bound to a UI action for the device in use (`action`: `Accept`, `Back`, `TabPrev` ...). `ActionBar` shows a line of prompts such as `A Select   B Back` (`actions`: a comma-separated list). Both follow rebinding and the controller family (Xbox, PlayStation, Switch, Steam Deck) and are listed under Input in the designer palette <Source symbol="FMiriGraphicsGlyphTable" />.
+`KeyPrompt` shows the button or key bound to an action for the device in use (`action`: a UI action such as `Accept`, `Back`, `TabPrev`, or the name of a game input action). It shows the glyph image when one resolves and the label otherwise. `ActionBar` shows a line of prompts such as `A Select   B Back` (`actions`: a comma-separated list). Both follow rebinding and the controller family (Xbox, PlayStation, Switch, Steam Deck) and are listed under Input in the designer palette <Source symbol="FMiriGraphicsGlyphTable" />.
+
+### Glyphs and action buttons
+
+For one action the glyph is chosen in this order: an installed glyph hook (the packaged game and play-in-editor install one that asks the platform input service, so Steam Input shows the art of the control the player bound in Steam), then your project's art, then text. Project art lives at `Content/UI/Glyphs/<family>/<label>.png`, where `<family>` is `keyboard`, `xbox`, `playstation`, `switch` or `steamdeck` and `<label>` is the lower-case text of the control with spaces as underscores (`b`, `circle`, `right_trigger`, `esc`). The text is the pad or key label for a UI action and the first binding of the input action for a game action. A file that is missing, or a texture that cannot be loaded, falls back to the text.
+
+`ActionButton` is a button that shows the glyph beside a label and fires when its action does. Its props are `action` (a UI action or an input action name), `label` and `show_glyph`; it raises the `clicked` event like any button.
+
+- **UI actions** (`Back`, `Accept`, `TabPrev`, `TabNext`, `ScrollUp`, `ScrollDown`) are claimed by the button before the default handling: Back presses the button instead of popping the screen, and Accept presses it only when nothing is focused, or, while the analog cursor is active, instead of the cursor click.
+- **Game actions** fire once per press, on the frame the input action triggers.
+- A button fires only while it is visible and enabled, and only when its screen is at or above the input owner, so a button on the HUD does nothing under an open menu.
+
+Glyphs are resolved again only when something they depend on changes: the controller family, the active input device, the glyph hook, a rebind of an input action, or the platform reporting a different origin. On Steam the origin is the controller, its type and its active action set, so switching pads re-resolves the glyphs; edits made in Steam's own binding panel are picked up the next time one of those changes. A screen with action buttons adds no bindings and nothing is resolved per frame.
+
+A `KeyPrompt` or `ActionButton` inside a list row follows the device and rebinding the same way, because the stack collects it when the row is built. An action button that shares its action with the input that opened the screen does not fire on the frame the screen appears; it fires on the next press. A project glyph is found through the virtual file system, so art that ships inside a package resolves too.
+
+## Showing a scene capture
+
+`RenderTargetImage` shows a render target asset (a `.mrt` file) that a scene capture component writes, so a security monitor, a minimap or a character preview can sit in a screen. Its props are `target` (the path of the render target asset), `stretch` (`fill` or `fit`, which keeps the target's aspect ratio) and `tint`.
+
+Until a capture has written the target, the widget paints a flat surface-colour placeholder, so a screen never shows an uninitialised image. The packaged game and play-in-editor wrap the target's image once, the first frame after a capture wrote it, and the widget paints the live image from then on. The widget is only retained while it shows the image, so the placeholder is replaced on the frame the first capture lands. In the designer no captures run, so the widget shows the placeholder <Source symbol="FMiriGraphicsWidgetFactory" />.
+
+## Particles
+
+A `Particles` node is a small 2D emitter for UI effects such as sparks, embers or confetti behind a button or over a reward. It draws up to 512 particles at once in a single batch, and an emitter that has nothing alive paints nothing and costs nothing.
+
+| Prop | Meaning |
+| --- | --- |
+| `sprite` | A theme sprite name or an image path; the image goes into the sprite atlas |
+| `rate`, `burst` | Particles per second, and a burst that spawns when the screen starts |
+| `max` | The most alive at once, clamped to 512 (a larger value is reported once in the log) |
+| `lifetime`, `speed`, `spin` | A minimum and a maximum; each particle picks a value between them. `spin` is degrees per second |
+| `angle`, `spread` | The launch direction in degrees (-90 is up) and how far it may stray |
+| `gravity`, `drag` | An acceleration in pixels per second squared, and a velocity damping per second |
+| `size` | Start and end size, in pixels |
+| `color_start`, `color_end` | Colours or tokens; a particle blends from one to the other over its life |
+| `area` | `point` spawns at the middle of the node, `rect` anywhere inside its rectangle |
+| `seed`, `autoplay` | The random seed, so a screen looks the same every run, and whether it starts emitting by itself |
+
+`emitting` (0 or 1) and `rate` can be animated or bound, so a button can start a shower when it is hovered. A pooled screen's emitters start again from nothing, at the `rate` the screen authored, when it is reused <Source symbol="FMiriGraphicsWidgetFactory" />.
+
+Emitters step in fixed slices of 1/120 s, so what a screen shows depends on the time that passed and not on how the frame rate cut it: a seeded emitter looks the same at 30 and at 60 frames per second. A `rect` emitter waits for its first layout before it spawns, so a burst always lands inside the node.
 
 ## Split screen
 
