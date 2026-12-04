@@ -10,7 +10,7 @@ a reader installs the editor, makes games with content, Visual Scripting and a C
 game module, and ships them. Write for that reader, as Unity's manual does. Engine
 internals go to `Internal/`, which uses the same format and is never published:
 building the engine from source, the checkout layout (`Engine/Source/...`,
-`Engine/Intermediate`, ThirdParty vendoring), MBT and header-tool internals, the
+`Output/Intermediate`, ThirdParty vendoring), MBT and header-tool internals, the
 module DAG and engine architecture, engine tests (`mbt test`, the gate, CI),
 contributing, internal tools and design-export rows. A published page never cites
 an engine `.cpp` or a repo path the installed build does not ship; cite a public
@@ -69,7 +69,7 @@ sources:                       # shown on the page: public headers, Engine/Confi
   - Engine/Source/Runtime/Game/Public/Game/AActor.h
 tracks:                        # not published: the implementation the claims come from
   - Engine/Source/Runtime/Game/Private/Game/AActor.cpp
-verifiedAt: 1a2b3c4d5          # required: the engine commit the page was last checked against
+verifiedAt: 63a35e050          # required: the engine commit the page was last checked against
 ---
 ```
 
