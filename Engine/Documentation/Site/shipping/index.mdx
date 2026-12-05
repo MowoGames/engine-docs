@@ -6,7 +6,7 @@ order: 9
 icon: PackageCheck
 sources:
   - Engine/Source/Core/Core/Api/Core/FPaths.h
-verifiedAt: 228c38b32
+verifiedAt: 1fd6d4508
 ---
 
 A package is the folder a player downloads and runs. It holds the game, its cooked content and every runtime file it needs, and nothing else: no editor, no engine sources, no developer tools. One command, `mbt package`, produces it from your project.
@@ -22,9 +22,9 @@ This page explains what that command does and what ends up in the folder. The ot
 | Step | What happens |
 |---|---|
 | Build C++ | Builds the game host and its modules in the chosen configuration, plus the archive builder and the crash reporter. `--skip-build` reuses the binaries already in `Output/<Platform>/<Config>`. |
-| Compile shaders | Compiles the engine's HLSL for the target platform's graphics APIs, plus the compiled material graphs in your `Content/`. `--skip-shaders` reuses the build tree's `Shaders.meaf`. |
-| Cook content | Runs the asset-validation gate, then cooks `Content/` and the enabled plugins' content into archives, and packs the baked reflection probes. See [Content pipeline](/docs/content-pipeline/). |
-| Stage runtime | Copies the host executable, the modules and vendor libraries its dependency closure needs, the enabled plugins, the engine content and the committed PSO cache. Writes the project's content keys into the staged host. |
+| Compile shaders | Compiles the engine's HLSL for the target platform's graphics APIs, plus the compiled material graphs in your `Assets/`. `--skip-shaders` reuses the build tree's `Shaders.meaf`. |
+| Cook content | Runs the asset-validation gate, then cooks `Assets/` and the enabled Features and Kits' content into archives, and packs the baked reflection probes. See [Content pipeline](/docs/content-pipeline/). |
+| Stage runtime | Copies the host executable, the modules and vendor libraries its dependency closure needs, the enabled Features and Kits, the engine content and the committed PSO cache. Writes the project's content keys into the staged host. |
 | Finalize | Copies the project manifest and the asset registry, stages the allowlisted config files, bundles the Visual C++ runtime and, for a monolithic build, checks the host's import table. |
 | Distributables | Writes `BuildInfo.json`, folds loose files into paks, builds the launcher, stamps version info and the icon, optionally wraps for Steam DRM, code-signs, signs modules, uploads symbols, writes the license notices and the file manifest, then builds the zip and the installer. |
 
@@ -52,44 +52,43 @@ No product executable carries test code, so a release build cannot report on its
 
 ## Where the output goes
 
-The package lands in `Saved/Packaged/<Product>/` under your game project, unless the project's `Config/Packaging.ini` sets another `outputDir` or you pass `-o`. `<Product>` is the manifest's `build.outputName`, then the manifest's file name; `--name` overrides both.
+The package lands in `.Mowo/Saved/Packaged/<Product>/` under your game project, unless the project's `Config/Packaging.ini` sets another `outputDir` or you pass `-o`. `<Product>` is the manifest's `build.outputName`, then the manifest's file name; `--name` overrides both.
 
-The output folder is deleted at the start of each run, but only when it already looks like a package (it has `Binaries/`, `Content/Paks/`, `Data/` or a `Game.mproject`). A non-empty folder that does not look like one stops the run instead, so `-o` cannot delete an unrelated directory.
+The output folder is deleted at the start of each run, but only when it already looks like a package (it has a `<Product>.Data` folder, or a folder of the older layout: `Binaries/`, `Content/Paks/`, `Data/` or a `Game.mproject`). A non-empty folder that does not look like one stops the run instead, so `-o` cannot delete an unrelated directory.
 
-A Windows game package looks like this:
+A Windows game package, the default monolithic build, looks like this:
 
 ```text
-Saved/Packaged/
+.Mowo/Saved/Packaged/
 ├── MyGame/                                the package: this is what ships
-│   ├── MyGame.exe                         thin launcher (icon + version info)
-│   ├── Binaries/win-x64/
-│   │   ├── MyGame.exe                     the real game host
-│   │   ├── MyGameCrashReporter.exe        the crash reporter
-│   │   ├── MowoEngine.*.dll               engine and plugin modules, modular packages only
-│   │   ├── *.mowosig                      module signatures, protected packages only
-│   │   ├── SDL3.dll, ...                  vendor libraries the closure needs
-│   │   ├── vcruntime140.dll, ...          app-local Visual C++ runtime
-│   │   └── Upscalers/                     only when graphics.upscalers is on
-│   ├── Content/Paks/                      hash-named .meaf archives, DLC/
-│   ├── Config/                            Engine.ini, Input.ini, Redirects.ini, Default*.ini
-│   ├── Engine/Config/                     the engine's Base*.ini layer
-│   ├── Engine/Legal/ThirdPartyNotices.txt license texts of the bundled libraries
-│   ├── Cache/PsoCache.mdfb                bundled pipeline cache
-│   ├── installscript.vdf                  Steam install script for the VC++ redist
-│   └── _CommonRedist/vcredist/2022/       VC_redist.x64.exe fallback
+│   ├── MyGame.exe                         the game host (icon + version info)
+│   ├── vcruntime140.dll, ...              app-local Visual C++ runtime
+│   ├── MyGame.Data/
+│   │   ├── Binaries/                      crash reporter, vendor libraries, D3D12/, Upscalers/
+│   │   ├── Packs/                         Engine, Shaders.<Rhi>, Base.<Category>, DerivedData, Dlc.<Name>, Patch.<ver>
+│   │   ├── Config.meaf                    the project's config layers, signed
+│   │   ├── PsoCache.mdfb                  bundled pipeline cache
+│   │   └── Manifest.json                  every file in this folder with its sha256, signed
+│   └── Legal/ThirdPartyNotices.txt        license texts of the bundled libraries
+├── installscript.vdf                      Steam install script for the VC++ redist (not shipped in the package)
+├── _CommonRedist/vcredist/2022/           VC_redist.x64.exe fallback (store uploads only)
 ├── MyGame-1.0.0-release.zip               distributable zip
 ├── MyGame-chunks.json                     content report (not shipped)
 ├── MyGame-Manifest.txt                    sha256 + size of every shipped file (not shipped)
 └── MyGame-symbols/<buildId>/              archived symbols (not shipped)
 ```
 
+A modular package (`--modular`), a dedicated server and Linux and macOS packages keep a thin launcher `MyGame.exe` at the root and put the real host and the `MowoEngine.*.dll` modules in `MyGame.Data/Binaries/`. A dedicated server keeps `Config/` loose in its Data folder so an operator can edit it. The Steam script and `_CommonRedist/` sit beside the package, because only the store needs them: the Steam and Mowo uploads add them to the depot.
+
+The player's own data does not live in the package. A packaged game writes to `<user data>/<Company>/<Product>/`: `Saves/`, `Settings.ini`, `Logs/`, `Crashes/` and `Cache/`, where `Cache/Config` holds the extracted `Config.meaf`. The company is the manifest's `companyName`.
+
  is the one place every packaged path is defined.
 
-`Game.mproject`, `BuildInfo.json`, the asset registry and the list of shipped plugins do not sit loose at the root. They travel inside the engine pak, which the player reads before any file system is mounted.
+`Game.mproject`, `BuildInfo.json`, the asset registry and the list of shipped Features and Kits do not sit loose at the root. They travel inside the engine pak, which the player reads before any file system is mounted.
 
-### Why the paks have hash names
+### Why the paks are named by role
 
-Every archive in `Content/Paks/` is named with a stable hash of the product name and the pak's logical name. The name says nothing about the contents, but it stays the same from build to build, so a patch compares the same files. What the runtime needs to know (kind, mount point, mount order) travels inside the archive as a reserved descriptor entry; nothing mounts by file name. Shaders get one pak per graphics API.
+Every archive in `Packs/` is named for what it holds: `Engine`, `Shaders.Vulkan`, `Base.Textures` (or `Chunk.<Name>` for a named chunk), `DerivedData`, `Patch.<version>` and `Dlc.<Name>`. The name is only for people and patch tools; what the runtime needs to know (kind, mount point, mount order) travels inside the archive as a reserved descriptor entry, and nothing mounts by file name. Shaders get one pak per graphics API.
 
 Without a `Config/Chunks.ini`, content splits by category: data, maps, textures, meshes and audio. Every pak mounts, so the split does not speed up loading. It keeps patches small: changing one texture rewrites only the textures pak. See [Patches, chunks and DLC](/docs/shipping/patches-and-dlc/).
 
@@ -97,7 +96,7 @@ Without a `Config/Chunks.ini`, content splits by category: data, maps, textures,
 
 ### Baked reflection probes
 
-With `r.ReflectionProbes.Bake` on (the default), the editor and development runs store each captured and prefiltered reflection probe in the project's derived data cache instead of capturing it again on the next level open. `mbt package` packs those baked probes from `Intermediate/DerivedDataCache` into a pak of their own, signed like the engine pak, so the shipped game loads them and never captures probes at run time. Open each level in the editor before packaging so its probes are baked.
+With `r.ReflectionProbes.Bake` on (the default), the editor and development runs store each captured and prefiltered reflection probe in the project's derived data cache instead of capturing it again on the next level open. `mbt package` packs those baked probes from `.Mowo/Cache/DerivedDataCache` into a pak of their own, signed like the engine pak, so the shipped game loads them and never captures probes at run time. Open each level in the editor before packaging so its probes are baked.
 
 ## Staging is an allowlist
 
@@ -110,8 +109,8 @@ A few things ship only when your project asks for them:
 | `platform.steamEnabled` is `true` in the `.mproject` | Steam runtime libraries |
 | `platform.discordEnabled` is `true` | Discord runtime library |
 | `platform.eosEnabled` is `true` | Epic Online Services runtime library |
-| `graphics.upscalers` is `true` or a non-empty list | DLSS, FSR and XeSS runtimes, in `Binaries/<platform>/Upscalers/` |
-| The plugin is enabled in `Config/Plugins.ini`, or on by default and not switched off | That plugin's module |
+| `graphics.upscalers` is `true` or a non-empty list | DLSS, FSR and XeSS runtimes, in `<Product>.Data/Binaries/Upscalers/` |
+| The Feature or Kit is enabled in `Config/Features.ini`, or on by default and not switched off | That Feature or Kit's module |
 | The project turns on auto-subtitles | The speech recognizer, its model, ONNX Runtime and the ONNX Runtime WebGPU execution provider (on Windows with the engine's DXC beside it) |
 
 The WebGPU provider is what lets inference run on the GPU. It adds 10.4 MiB on Windows plus 31.9 MB for `dxcompiler.dll` and `dxil.dll`, 15.7 MiB on Linux and 14.3 MiB on macOS. On Windows the package carries the engine's own DXC 1.9, not the DXC 1.8 the provider's package comes with: under the engine's D3D12 Agility SDK, DXC 1.8 failed to compile the provider's pipelines. On Linux the provider needs the system's Vulkan loader, `libvulkan.so.1`, at run time; without it inference stays on the CPU.

@@ -7,7 +7,9 @@ sources:
   - Engine/Source/Render/Renderer/Api/Renderer/GeometryPool.h
   - Engine/Source/Render/Renderer/Api/Renderer/MeshletPool.h
   - Engine/Source/Gameplay/AssetSystem/Api/AssetSystem/ImageDecode.h
-verifiedAt: c6c835140
+  - Engine/Source/Core/Core/Api/Core/RenderSceneBvh.h
+  - Engine/Source/Gameplay/Game/Api/Scene/RenderSceneIndex.h
+verifiedAt: 572ea981a
 ---
 
 A level the size of the Intel Sponza (2022, with the Curtains and Ivy add-ons: about 10.8 million triangles in 450 submeshes and 80 4K PBR textures) runs on the same renderer as a small one. On a mid-range GPU its frame time is decided by the [quality tier](/docs/rendering/quality-tiers/) and the resolution far more than by the size of the meshes. This page shows where the time goes and what the engine does so the geometry itself stays cheap.
@@ -98,6 +100,22 @@ A voxel world is thousands of small meshes, one per chunk, each its own entity w
 
 The row judges the still scene, 5 % transform changes, 5 % mesh swaps and the 200 per second churn against bars of the form *base + per-chunk cost × chunks* with 30 to 50 % of headroom over these numbers, so a change that makes the per-chunk path slower fails it. The goal for a voxel world is 4 ms of CPU for 8 192 still chunks; today's 7.5 ms is above it, and the remaining time is spread over the passes (scene gather 15 %, G-buffer 30 %, shadows 15 %, instancing plan 13 %) rather than in one place. `--chunk-sizes=<list>`, `--chunk-tris=<n>` and `--chunk-frames=<n>` change the experiment.
 
+## Culling what cannot be seen
+
+Beyond the frustum and the depth-pyramid occlusion cull, three cheaper tests drop draws that could not change a pixel:
+
+- **Sub-pixel objects.** A mesh or instance whose bounding sphere covers less than 2 pixels on both axes in the main view is not drawn, and a meshlet cluster is dropped only when it is under half a pixel by its distance from the camera, which keeps it under a pixel even at the corners of a wide view. Shadow views never use this: a sub-pixel caster can still throw a visible shadow. `r.Cull.ScreenSize` turns the 2-pixel test for meshes and instances off; the cluster test follows the cluster level-of-detail projection and has no switch of its own.
+- **Draw Distance.** Every Static Mesh has a **Draw Distance** under Rendering, in world units, measured from the camera to the nearest point of the mesh's bounds. Past it the mesh is dropped from every pass, its shadow included. 0 means unlimited. `r.Cull.DrawDistanceScale` multiplies every mesh's distance, so a quality tier can pull them all in.
+- **The Hi-Z test is tighter.** The occlusion cull projects a mesh's bounding sphere exactly instead of its enclosing box, so it reads a smaller part of the depth pyramid and hides more of what is behind a wall. It always errs on the side of drawing: a sphere that reaches the camera plane is kept.
+
+## The scene's spatial index
+
+A scene keeps the world bounds of every Mesh Renderer in a bounding volume hierarchy that lives as long as the level. It is built once when the level loads and then changed only where something changed: an object that moves or swaps its mesh updates its own entry and the boxes above it, so a frame where ten props move costs ten short updates, not a pass over the level. Meshes added while the game runs are placed where they enlarge the tree least, and when the additions or the moves have made the tree loose enough, the whole tree is rebuilt in one go.
+
+Today the index answers the camera's own questions: which skinned characters are on screen, which decides how often their animation updates off screen. Every mesh is still handed to the renderer each frame, on screen or not, because shadows, ray-traced reflections and Global Illumination draw objects the camera cannot see; the GPU culls the camera's view itself. A cloth, a soft body or a morphing mesh has no fixed bounds, so the index always counts it as visible.
+
+`r.RenderScene.Bvh 0` goes back to testing each character on its own, for comparison; `r.RenderScene.Bvh.LogStats 300` logs the tree's size, depth, updates, rebuilds and the camera's visible count every 300 views.
+
 ## Check your own settings
 
 The editor keeps the tier and upscaling mode you pick in your user settings, and they apply to every project you open. If a level runs far slower for you than the table above, check the **Quality** preset and the upscaling mode you saved: Epic with native rendering costs a 3050 about five times what High with Auto costs. On a GPU with less than 10 GB of memory the Quality card and **Project Settings > Scalability** say so under Epic and Cinematic, with the rate the reference card measured.
@@ -118,6 +136,10 @@ To see the numbers for your own level, enable `stat.FrameStats 300` in the conso
 | `r.Meshlet.SwRaster.SinglePass` | 1 | On a GPU with 64-bit buffer atomics the compute raster resolves depth and triangle in one launch; 0 forces the two-launch form every GPU can run |
 | `r.Meshlet.VsmCasters` | -1 | Draw static meshlet meshes into the virtual shadow map with the mesh-shading caster: 0 = classic draws, 1 = on, -1 = auto (off until measured) |
 | `r.MeshletResidencyStats` | 0 | Every N frames log the meshlet pool's residency, capacity, rejections and the system memory the meshes' cluster hierarchies hold |
+| `r.Cull.ScreenSize` | 1 | Skip meshes and instances under 2 pixels on both axes in the main view; 0 = off (shadows never use it) |
+| `r.Cull.DrawDistanceScale` | 1 | Multiplier on every mesh's Draw Distance; 0 or less ignores Draw Distance |
+| `r.RenderScene.Bvh` | 1 | Keep the meshes' world bounds in a persistent tree, updated only where they moved, and answer which animated meshes the camera sees with one query; 0 tests each one, for comparison. Every mesh is still submitted for shadows, ray tracing and Global Illumination |
+| `r.RenderScene.Bvh.LogStats` | 0 | Every N views log the tree's entries, nodes, depth, updates, rebuilds and the camera's visible count (0 = off) |
 | `job.BackgroundWorkerReserve` | 3 | Workers kept free of background (Low priority) jobs; they hold at most all but this many at once. 0 lifts the cap |
 
 ## A second reference scene: the Bistro

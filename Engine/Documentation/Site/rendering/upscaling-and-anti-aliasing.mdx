@@ -6,11 +6,13 @@ sources:
   - Engine/Source/RHI/RHI/Api/RHI/IUpscaler.h
   - Engine/Source/RHI/RHI/Api/RHI/ApplicationIdentity.h
   - Engine/Source/RHI/RHI/Api/RHI/FrameGeneration.h
+  - Engine/Source/RHI/RHI/Api/RHI/FsrRuntime.h
   - Engine/Source/Gameplay/EngineLoop/Api/Core/Engine.h
   - Engine/Source/RHI/RHI/Api/RHI/VendorCapabilityProbe.h
   - Engine/Source/RHI/RHI/Api/RHI/RendererAPI.h
   - Engine/Source/Render/Renderer/Api/Renderer/RenderFrameData.h
-verifiedAt: 89edd80fb
+  - Engine/Source/Gameplay/SceneRenderer/Api/Renderer/SceneRenderer.h
+verifiedAt: de6a2281f
 ---
 
 Mowo can render at a lower internal resolution and reconstruct the output with a temporal upscaler, or render at native resolution and resolve aliasing with TAA or FXAA. One cvar, `r.Upscaler`, picks the method; `r.UpscalerQuality` picks the render resolution, or Auto upscaling (`r.Upscaler.AutoQuality`) picks it from the output resolution.
@@ -37,7 +39,7 @@ Selecting a vendor upscaler is always safe. If its SDK, runtime or GPU is missin
 
 ### TSR
 
-TSR is Mowo's own temporal super resolution: two compute passes on plain RHI pipelines, with no vendor SDK and no special hardware. It runs on every backend. Tune it with these variables (also on **Project Settings > Engine > Upscaling**):
+TSR is Mowo's own temporal super resolution: two compute passes on plain RHI pipelines, with no vendor SDK and no special hardware. It runs on every backend. Tune it with these variables (the sharpness, sample, clamp, anti-flicker and velocity rows are also on **Project Settings > Engine > Upscaling**):
 
 | Variable | Default | Effect |
 |---|---|---|
@@ -46,7 +48,28 @@ TSR is Mowo's own temporal super resolution: two compute passes on plain RHI pip
 | `r.TSR.ClampGamma` | 1.0 | Width of the history clamp. Lower removes ghosting and adds flicker. |
 | `r.TSR.AntiFlicker` | 2.0 | Damping for pixels whose brightness oscillates between frames |
 | `r.TSR.Velocity.WeightClampingSampleCount` | 4 | History cap for fast-moving pixels. Lower is crisper in motion. |
-| `r.TSR.Debug` | 0 | 1 history weight, 2 rejection, 3 velocity |
+| `r.TSR.DisocclusionTolerance` | 0.02 | How far, relative, a surface's previous depth may differ from last frame's depth at the same spot before its history is treated as another surface's. Lower rejects more. |
+| `r.TSR.HistoryFilter` | 1 | 1 a 5-tap Catmull-Rom history resample clamped to the taps it read, 0 the older 9-tap resample |
+| `r.TSR.EdgeMode` | 1 | Silhouette handling: at a depth edge, resample the history bilinearly and clip it to the colours of the nearest render pixels instead of the variance box. 0 turns it off. |
+| `r.TSR.EdgeThreshold` | 0.1 | Relative depth range across a 3x3 window that counts as an edge |
+| `r.TSR.Debug` | 0 | 1 history weight, 2 rejection, 3 velocity, 4 disocclusion (red history reuse, green depth edge, blue alpha-tested foliage) |
+
+TSR decides whether a pixel's history still shows the same surface by comparing depths. Each moving or static surface also stores the depth it had in the previous frame, and TSR checks that depth against last frame's depth at the spot it reprojects to. An object coming toward the camera, which legitimately changes depth, keeps its history; a wall it uncovers gets none. Where no previous depth was stored (the sky, an orthographic view), TSR falls back to comparing the current depth with the history's. Alpha-tested foliage and depth edges accept any depth within the range of the neighbouring pixels, because the jitter alternates which leaf or which side of the edge a pixel sees. A history or input pixel that is not a finite number (NaN or infinity) is dropped instead of being carried into later frames.
+
+### The reactivity mask
+
+Every temporal method reads one mask that marks the pixels whose history cannot be trusted. TSR and TAA use it, DLSS receives it as its bias mask, FSR as its reactive mask, XeSS as its responsive-pixel mask and MetalFX as its reactive mask. The mask is the larger of two terms:
+
+- **Translucency.** The difference between the scene before and after translucency, water and particles, which carry no motion vectors.
+- **Disocclusion and motion edges.** A pixel whose previous depth does not match last frame's depth where it came from, and a pixel on a jump in motion between neighbours (half a pixel to three pixels).
+
+| Variable | Default | Effect |
+|---|---|---|
+| `r.Upscale.ReactiveMask` | 1 | 0 turns the mask off entirely |
+| `r.Upscale.Reactivity.Scale` | 1 | Strength of the disocclusion and motion-edge term. 0 keeps the translucency term only. |
+| `r.Upscale.Reactivity.DepthTolerance` | 0.02 | Relative depth difference still accepted as the same surface. At twice this it is fully reactive. |
+
+The disocclusion term needs last frame's depth, so it is off for the first frame of a view, after a camera cut, a resize or a history reset.
 
 ### Spatial
 
@@ -129,7 +152,7 @@ Changing the graphics API at runtime asks again for the new device.
 Vendor upscalers are opt-in for the automatic case because their SDKs sit between the engine and the graphics API and install their own process-exit handlers. TSR hooks nothing, so it carries the automatic case, and DLSS, FSR and XeSS stay one setting away.
 </Callout>
 
-The editor viewport resolves exactly as the game does: the same tier, the same upscaler and Auto upscaling from the viewport's own size, so the frame rate it shows is the one a player on that tier gets. The viewport toolbar's **Upscaling** chip shows what the viewport runs (for example `Auto · TSR 58%`) and overrides it for the session: **Auto (from output resolution)**, a fixed mode from **Native** to **Ultra Performance**, or another method (methods this GPU cannot run are greyed). The override does not touch the project's settings. The **Quality** popover's **Upscaler** row and the **Screen Percentage** override store the same choice in your editor configuration.
+The editor viewport resolves exactly as the game does: the same tier, the same upscaler and Auto upscaling from the viewport's own size, so the frame rate it shows is the one a player on that tier gets. The viewport toolbar's **Upscaling** chip shows what the viewport runs (for example `Auto · TSR 58%`) and overrides it for the session. Its **Resolution** section holds **Auto (from output resolution)** and the fixed modes from **Native** to **Ultra Performance**. Its **Upscaler** section holds **Auto** (the tier's pick, `r.Upscaler -1`), **Off (scene anti-aliasing only)** (`r.Upscaler 0`, which hands anti-aliasing back to the scene's mode below), and the methods. The menu lists only the methods this machine can run: one the graphics API can never host (MetalFX outside Metal, DLSS and XeSS outside the Windows APIs) or the GPU check rules out is left out, unless it is the session's current pick. **Project Settings** still lists those methods with a note, because the project's choice ships to players' hardware. The override does not touch the project's settings. The **Quality** popover's **Upscaler** row names the method that is really running (`Auto (TSR, by output resolution)`), and it and the **Screen Percentage** override store the resolution choice in your editor configuration.
 
 ## Choose an upscaler
 
@@ -165,13 +188,32 @@ Mowo::IConsoleManager::Get().SetByName("r.UpscalerQuality", std::to_string(stati
 
 ## The scene's AA setting
 
-Each scene also has an anti-aliasing mode, `AntiAliasingMode`: None, FXAA (the default) or TAA. It is a fallback: an active upscaler owns anti-aliasing, including the TAA the auto-tier picks at Native, and the scene setting is then ignored. FXAA runs only when no temporal resolve runs that frame.
+Each scene also has an anti-aliasing mode, `AntiAliasingMode`: None, FXAA (the default), TAA or SMAA. It is a fallback: an active upscaler owns anti-aliasing, including the TAA the auto-tier picks at Native, and the scene setting is then ignored. FXAA and SMAA run only when no temporal resolve runs that frame. In practice the scene mode applies only while `r.Upscaler` is **Off** (0) or **Spatial** (FSR 1). Under every other value, Auto included, World Settings and the Volume Profile editor show a line under the mode naming the upscaler that overrides it, for example *Overridden: the Auto upscaler (TSR) resolves anti-aliasing*.
+
+### SMAA
+
+SMAA 1x sits between FXAA and TAA. It finds edges in the final image, works out how long each edge is and what shape its ends make, and blends the pixels along it by the area the true edge would cover. It keeps no history, so it never ghosts or smears and needs no motion vectors, and its edges are cleaner than FXAA's, which blurs textures too. Pick it for stylised or UI-heavy games, flat-shaded art with long straight edges, and projects that turn TAA off. It does not calm shimmer on thin geometry or specular noise the way TAA does, because there is nothing temporal in it.
+
+This implementation is the orthogonal part of SMAA (the paper's medium preset): horizontal and vertical edges, with the lookup tables built in code at start-up. Diagonal patterns and corner rounding are not implemented. Two console variables tune it: `r.SMAA.Threshold` (edge sensitivity, default 0.1; lower finds fainter edges) and `r.SMAA.MaxSearchSteps` (how far an edge is followed in each direction, 0 to 31, default 16).
+
+A temporal upscaler (TSR, FSR, DLSS, XeSS, MetalFX), the TAA upscaler or the TAA mode replaces SMAA that frame, exactly as it replaces FXAA. SMAA is also off for buffer-visualisation views, the path tracer and the mobile renderer, where the mobile post plan runs FXAA or nothing instead.
+
+### Why there is no MSAA on desktop
+
+MSAA is available only on the mobile forward path (see [Mobile rendering](/docs/rendering/mobile-rendering/)). The desktop renderer is deferred, and MSAA is a poor fit there:
+
+- A multisampled GBuffer multiplies GBuffer memory and bandwidth by the sample count.
+- Lighting then has to shade per sample behind an edge mask.
+- MSAA only smooths geometry edges. It does nothing for shader aliasing: specular highlights, alpha-tested foliage and thin meshlet geometry.
+
+Unreal Engine 5's deferred renderer does not offer MSAA either; it keeps MSAA for forward shading. For a sharp image with no temporal history, use **Off** with FXAA or SMAA. For the best image, use TSR (the default) or a vendor upscaler, or **Native** quality for DLAA-style anti-aliasing at full resolution.
 
 Where each resolve sits in the frame:
 
 - Temporal upscalers (TSR, FSR, DLSS, XeSS, MetalFX) resolve **before** tonemapping, on linear HDR. That is why they work on HDR displays (scRGB, HDR10) too: the resolve never sees the display encoding.
 - Built-in TAA resolves on linear HDR too, after depth of field and **before** motion blur, bloom and the tonemap (`r.PostOrder 1`, the default). With `r.PostOrder 0` it runs after the tonemap, before lens flare.
 - Spatial runs after tonemapping.
+- SMAA runs as three passes on the tonemapped image just before the final pass, which then reads its result.
 - FXAA, or contrast-adaptive sharpening (`r.Sharpness`, 0 to 100 percent; -1 uses the scene setting), runs in the final pass.
 
 See [Frame pipeline](/docs/rendering/frame-pipeline/#5-post-processing).
@@ -190,12 +232,22 @@ Frame generation is written for D3D12, Vulkan and Metal, but the paths have not 
 | `r.FrameGeneration.Dynamic` | 0 | Let DLSS-G vary the multiplier to hold `r.FrameGeneration.TargetFps` |
 | `r.FrameGeneration.AutoHold` | 1 | Under VSync, hold generation off while the game already renders at the display refresh |
 
+Frame generation interpolates only the picture. When the frame has cinematic bars, a game states their aspect ratio with `SceneRenderer::SetLetterboxAspect` (0, the default, means no bars). FSR3 frame generation, XeSS-FG and DLSS-G then generate inside the picture and leave the bars as they are, so motion is not warped across them. The MetalFX frame interpolator still uses the whole frame. The engine itself draws no bars, so nothing sets the aspect unless your game does.
+
 Which backend each API can host:
 
 - **D3D12**: FSR3, DLSS-G and XeSS-FG.
 - **Vulkan**: FSR3 and DLSS-G. XeSS-FG only exists as a DXGI proxy swapchain and can never run on Vulkan. DLSS-G on Vulkan needs every present to go through Streamline, and the driver crashes when a second, plain swapchain lives beside that one, so a host that can open more than one window (the editor) installs no Streamline present hooks on Vulkan and uses FSR3 there. A game, which has one window, keeps DLSS-G. A host opts in with `EngineConfig::multiWindowHost`.
 - **Metal**: the MetalFX frame interpolator.
 - **D3D11**: none.
+
+### FSR 3.1 on Vulkan: Windows, Linux and Steam Deck
+
+FSR3 frame generation and the FSR 3.1 upscaler on Vulkan both run through AMD's FidelityFX Vulkan runtime, loaded when the game starts. On Windows the engine ships `amd_fidelityfx_vk.dll`. AMD publishes no Linux build of that runtime, so the engine does not ship one: on Linux, including Steam Deck, FSR and FSR3 frame generation are offered only when `libamd_fidelityfx_vk.so` (built from the MIT-licensed FidelityFX SDK 1.1.4) sits next to the game executable. Without it the log says `[Upscaler/FSR] libamd_fidelityfx_vk.so not found`, FSR and the **Frame Generation** rows are left out of the settings, and the game keeps TSR and the plain swapchain. A build of the engine that ships the file with the game does so when you package.
+
+Frame generation also falls back to the plain swapchain, with the reason in the log as `[FrameGen] ... plain swapchain`, when the runtime did not load, the GPU has no separate present and image-acquire queues, the present queue cannot present to the window (a gamescope or XWayland surface answers per queue family), or the swapchain is HDR on Linux. HDR is not used with frame generation on Linux; leave `r.HDROutput` at 0 there. Under gamescope, FIFO is the one present mode a surface always offers; the log line `frame generation requested, present mode N` records which one the swapchain got.
+
+On a Steam Deck, frame generation works best from a base of about 60 frames per second: generated frames do not reduce input latency, and from a 30 to 40 frames per second base the added latency and the visible artifacts on a handheld display outweigh the smoother motion. The engine does not switch it off at a low base rate, so offer it as an option, default it off for the Deck, and tune the game to hold 60 before the player enables it.
 
 DLSS-G only generates frames for the window the operating system has in the foreground: while the game window is in the background Streamline logs "DLSS-G disabled: window not focused" and every frame is presented once, with no error. A test or capture run has to take the foreground first (the engine's frame-generation rows do, and read the generated frames from `FrameGeneration::GetPresentCount`: on an RTX 5070 30 rendered frames present 59 on Vulkan). Any other reason Streamline refuses to generate (resolution too low, Reflex off, an unsupported HDR format, rejected camera constants) is logged once as `[Streamline] DLSS-G is not generating frames, status ...` with the cause. Streamline's own warnings and errors reach the log; set `MOWO_STREAMLINE_VERBOSE=1` in the environment to also log its info messages.
 
@@ -229,7 +281,7 @@ Shipping a vendor upscaler (`graphics.upscalers` in the `.mproject`) carries dut
 | FSR 3.1 and Anti-Lag 2 | Licence notice only (MIT). |
 | Apple MetalFX | An operating-system framework, nothing to ship. |
 
-The licence texts are collected into `Engine/Legal/ThirdPartyNotices.txt` in the package. The editor's About window credits NVIDIA.
+The licence texts are collected into `Legal/ThirdPartyNotices.txt` in the package. The editor's About window credits NVIDIA.
 
 ### Your game's identity
 

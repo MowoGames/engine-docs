@@ -6,6 +6,7 @@ sources:
   - Engine/Source/Platform/Input/Api/Input/InputAction.h
   - Engine/Source/Platform/Input/Api/Input/InputActionSystem.h
   - Engine/Source/Platform/Input/Api/Input/GamepadInput.h
+  - Engine/Source/Platform/Input/Api/Input/GamepadHaptics.h
   - Engine/Source/Gameplay/Game/Api/Game/MPlayerInput.h
   - Engine/Source/Gameplay/Game/Api/Game/MEnhancedInputSubsystem.h
   - Engine/Source/Gameplay/Game/Api/Game/APlayerController.h
@@ -18,7 +19,7 @@ sources:
   - Engine/Source/Gameplay/Game/Api/Game/MInputStatics.h
   - Engine/Source/Core/Core/Api/Core/ProjectLayout.h
   - Engine/Source/Platform/Input/Api/Input/InputBindingsConfig.h
-verifiedAt: 99a924142
+verifiedAt: 0c8e7da7e
 ---
 
 Mowo's input system follows Unreal's Enhanced Input. You describe **what** the player can do as input action assets, describe **which hardware** triggers each action in input mapping context assets, and bind gameplay callbacks to actions and trigger events. Gameplay code never polls keys directly.
@@ -39,7 +40,7 @@ The pieces:
 | `MPlayerInput` | The per-player binding list. `APlayerController` evaluates it every tick. <Source symbol="MPlayerInput" /> |
 | `InputActionSystem` | The engine-wide evaluator underneath, with the context stack and player overrides |
 
-Both assets are created from the Content Browser's **Add › New asset › More** menu (**Input Action** and **Input Mapping Context**, also under **New › More** when you right-click an empty area of the asset view), and each opens in its own editor. See [Asset editors](/docs/editor/asset-editors/).
+Both assets are created from the Asset Browser's **Add › New asset › More** menu (**Input Action** and **Input Mapping Context**, also under **New › More** when you right-click an empty area of the asset view), and each opens in its own editor. See [Asset editors](/docs/editor/asset-editors/).
 
 <Screenshot id="gameplay-input-mapping-context-editor" alt="Mowo Editor with IMC_Default.inputcontext open in the Input Mapping Context editor; the mapping list shows Move bound to W, A, S and D with axis and scale columns, Jump bound to Space, and a Hold trigger expanded on one mapping" caption="A mapping context maps device sources to input actions." />
 
@@ -78,7 +79,7 @@ public:
 	MGENERATED_BODY()
 
 	void SetupPlayerInput(MPlayerInput* input) override {
-		m_inputContext = FControlRebinding::LoadFromProject("Content/Input/IMC_Default.inputcontext");
+		m_inputContext = FControlRebinding::LoadFromProject("Assets/Input/IMC_Default.inputcontext");
 
 		APlayerController* controller = dynamic_cast<APlayerController*>(GetController());
 
@@ -112,7 +113,7 @@ Keep the mapping context alive for as long as it is active: the subsystem only h
 `MPlayerInput` has two families of overloads. The ones taking a `const InputActionAsset*` bind to an action asset; the string overloads bind by action name, for code that has not adopted action assets. `BindAxis` and `BindAxis2D` fire every frame with the current value, which is 0 when idle. <Source symbol="MPlayerInput" />
 
 <Callout type="tip">
-The engine's character templates load `Content/Input/IMC_Default.inputcontext` first and only build a C++ fallback context when that file is missing. Editing the asset in the editor changes their controls with no code change.
+The engine's character templates load `Assets/Input/IMC_Default.inputcontext` first and only build a C++ fallback context when that file is missing. Editing the asset in the editor changes their controls with no code change.
 </Callout>
 
 ## Modifiers and triggers
@@ -168,7 +169,7 @@ On Android and iOS the accelerometer and gyroscope come from SDL. SDL has no mag
 
 ## Player rebinding
 
-A shipped game cannot write its own `Config/` or `Content/` folders, so player choices are stored as overrides in `<project>/Saved/Config/InputUser.mdfb` and re-applied on top of the shipped mappings each time contexts are rebuilt. <Source symbol="InputActionSystem" />
+A shipped game cannot write its own `Config/` or `Assets/` folders, so player choices are stored as overrides in `<project>/Saved/Config/InputUser.mdfb` and re-applied on top of the shipped mappings each time contexts are rebuilt. <Source symbol="InputActionSystem" />
 
 <Steps>
 <Step title="Use the shipped rebinding screen">
@@ -202,7 +203,7 @@ static bool RebindJumpToSpace(const std::string& contextName) {
 ```
 
 <Callout type="warning">
-`FControlRebinding` edits and saves the mapping context **asset** in `Content/`. That is a development tool, for example a controls editor for your team. Players should go through the player tier above. <Source symbol="FControlRebinding" />
+`FControlRebinding` edits and saves the mapping context **asset** in `Assets/`. That is a development tool, for example a controls editor for your team. Players should go through the player tier above. <Source symbol="FControlRebinding" />
 </Callout>
 
 ## Mouse settings and debugging
@@ -239,10 +240,44 @@ An event counts as consumed only when a widget handled it, not when a widget mer
 - **Deadzones** belong to the device, not to each binding: `i.StickDeadzone` (default 0.15) and `i.TriggerDeadzone` (default 0.05) apply to every pad, and `i.Gamepad0.StickDeadzone` to `i.Gamepad3.TriggerDeadzone` override one slot. Project Settings › Engine › Input writes them. Per-binding `DeadZone` modifiers still apply on top.
 - **Gamepad slots**: up to four pads, addressed by player slot. The player's slot choice is remembered per device in the same `InputUser.mdfb` file.
 - **Triggers as buttons**: `GamepadInput::IsTriggerDown`, `IsTriggerPressed` and `IsTriggerReleased` read `LeftTrigger` or `RightTrigger` like a button. They press at 0.5 and release at 0.35 of the pad's trigger range after the trigger deadzone, so an analog trigger resting near the edge does not chatter, and a pad with digital triggers (0 or full) presses once. Presses and releases are kept for the frame like button edges. On Android, controller triggers and rumble arrive through the same SDL gamepad mapping as on desktop.
-- **Rumble**: `InputManager::RumbleGamepad(slot, low, high, ms)` and `RumbleGamepadTriggers`. `i.RumbleScale` scales all rumble.
+- **Rumble**: `InputManager::RumbleGamepad(slot, low, high, ms)` and `RumbleGamepadTriggers` play a one-shot rumble for a fixed time. `i.RumbleScale` scales all rumble and every adaptive-trigger strength. For feedback that follows gameplay from frame to frame, use the continuous haptics below.
 - **Motion**: pads with a gyro or accelerometer (DualShock 4, DualSense, Switch, Steam Deck) report them through `InputManager::GetGamepadGyro(slot, sample)` (rad/s) and `GetGamepadAccel` (m/s^2). The first read starts the pad's sensor stream, so a game that never asks pays nothing; each call returns false until the pad delivers the sensor. `i.GamepadMotion` turns the sensors off for every pad. Scripts read the same values through `MInputStatics::GetGamepadGyro`, `GetGamepadAccel` and `HasGamepadGyro`.
 - **Light bar**: `InputManager::SetGamepadLed(slot, r, g, b)` (0..1), or `MInputStatics::SetGamepadLightColor`, tints the light of pads that have an RGB LED (DualShock 4, DualSense, Steam Deck) and returns false on the rest. The colour is re-sent when the pad reconnects. Use it for scanner or health state; the colour is always a secondary cue.
-- **Focus loss** releases every held key and zeroes the axes, so nothing stays held after alt-tab.
+- **Focus loss** releases every held key, zeroes the axes and stops all rumble and trigger effects, so nothing stays held or buzzing after alt-tab.
+
+### Continuous haptics and adaptive triggers
+
+Engine rumble, road texture, a held trigger resistance: feedback that should last while something happens in the game is set every frame rather than started with a duration. <Source symbol="InputManager" />
+
+- `InputManager::SetGamepadHaptics(slot, frame)` holds the two body motors and the Xbox impulse-trigger motors (`FGamepadHapticFrame`, each 0..1).
+- `InputManager::SetGamepadTriggerEffect(slot, side, effect)` sets a DualSense adaptive trigger: `Resistance` from a start position (a brake pedal), `Weapon` (a resistance section that gives way when pulled through), or `Vibration` at a frequency in Hz (ABS, a weapon's rattle). Other pads return false; the effect is sent only when it changes.
+- A release watchdog clears anything not refreshed for `i.Haptics.ReleaseMs` (default 250 ms). Everything is also cleared at once on focus loss and when the input mode becomes `UIOnly`, and new feedback is refused until the mode changes, so a pause menu never leaves a pad buzzing or a trigger stiff. The motors are sent with a duration just past the watchdog window, so even a stalled game stops the rumble on the pad.
+- Visual Scripting uses the same path through `MInputStatics::SetGamepadHaptics`, `SetGamepadTriggerResistance`, `SetGamepadTriggerWeapon`, `SetGamepadTriggerVibration` and `ClearGamepadTriggerEffect`; call them from a Tick graph.
+
+`FHapticMix` turns gameplay signals into a motor frame, so each feature does not write its own smoothing. Add a signal per input (engine load, wheel slip, a landing), say how much of it reaches each motor, and set its level every frame; `Evaluate(deltaSeconds)` returns the frame for `SetGamepadHaptics`. <Source symbol="FHapticMix" />
+
+| Signal setting | Effect |
+| --- | --- |
+| `Gains` | How much of the signal reaches `Low`, `High`, `LeftTrigger` and `RightTrigger` |
+| `Threshold` | Levels at or below it are silence; the rest maps to 0..1, so a signal that never quite reaches zero does not hum |
+| `Curve` | Exponent on the mapped level; above 1 keeps small inputs subtle |
+| `AttackSeconds`, `ReleaseSeconds` | Envelope times; the default fast attack and 45 ms release remove frame-to-frame buzzing |
+| `PulseHz` | Chops the signal into on/off pulses at that rate, for ABS, traction control or a rev limiter |
+
+`Kick(signal, level, seconds)` adds a one-shot on top of a signal's level (a gear shift, a hit). Signals on the same motor combine so that several strong ones approach full force without clipping, and `SetMasterGain` scales the whole mix.
+
+```cpp
+FHapticMix mix;
+FHapticSignalDesc slip;
+slip.Name = "Slip";
+slip.Gains.High = 0.8f;
+slip.Threshold = 0.1f;
+const FHapticMix::FSignalHandle slipSignal = mix.AddSignal(slip);
+
+// Every frame:
+mix.SetSignal(slipSignal, wheelSlip);
+input.SetGamepadHaptics(0, mix.Evaluate(deltaSeconds));
+```
 
 ### Button prompts
 
@@ -250,11 +285,11 @@ An event counts as consumed only when a widget handled it, not when a widget mer
 
 ### Glyphs in game screens
 
-Game screens can show the control bound to an action: a `KeyPrompt` or `ActionButton` with `action` set to an input action name resolves to the platform's glyph (Steam Input), then to your art at `Content/UI/Glyphs/<family>/<label>.png`, then to the binding text, and follows rebinding and the device in use. A screen can also push input contexts while it has the player's input with an `Input` block. See [Game screens](/docs/ui/game-screens/#input-modes).
+Game screens can show the control bound to an action: a `KeyPrompt` or `ActionButton` with `action` set to an input action name resolves to the platform's glyph (Steam Input), then to your art at `Assets/UI/Glyphs/<family>/<label>.png`, then to the binding text, and follows rebinding and the device in use. A screen can also push input contexts while it has the player's input with an `Input` block. See [Game screens](/docs/ui/game-screens/#input-modes).
 
 ## Bindings on disk
 
-Project-wide named contexts live in `Config/Input.ini`, one `[Context Name]` section per context with one `+Action=(...)` line per action. `InputBindingsConfig` reads and writes it. Player overrides go to `Saved/Config/InputUser.mdfb` and win over the project tier. <Source symbol="InputBindingsConfig" />
+Project-wide named contexts live in `Config/Input.ini`, one `[Context Name]` section per context with one `+Action=(...)` line per action. `InputBindingsConfig` reads and writes it. Player overrides go to `.Mowo/Saved/Config/InputUser.mdfb` and win over the project tier. <Source symbol="InputBindingsConfig" />
 
 ## Related## Related
 

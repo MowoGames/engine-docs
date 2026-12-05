@@ -10,7 +10,7 @@ sources:
   - Engine/Source/RHI/RHI/Api/RHI/BlasCompaction.h
   - Engine/Source/RHI/RHI/Api/RHI/ProjectRenderFeatures.h
   - Engine/Source/RHI/RHI/Api/RHI/RayTracingCapability.h
-verifiedAt: 365be57bd
+verifiedAt: 23fd1698f
 ---
 
 Mowo uses hardware ray tracing to improve four real-time effects: reflections, ambient occlusion, sun shadows and the Global Illumination gather. MegaLights also traces its shadow rays against the same scene. Every one is optional: when the device has no ray query, or the ray-tracing scene is not ready, each falls back to its raster or screen-space version for that frame. A progressive path tracer uses the same scene as a reference.
@@ -40,6 +40,7 @@ With **Ray Tracing** on in Project Settings:
 | Ray-traced AO | `r.RTAO` | GTAO | Epic, Cinematic |
 | Hardware ray-traced GI gather | `r.GI.HWRTGather` | The distance-field trace of the screen-probe gather | Epic, Cinematic |
 | Ray-traced sun shadows | `r.RTShadows` | The cascade and virtual-map lookup in lighting | Cinematic |
+| Ray-traced local light shadows | `r.RTShadows.LocalLights` | The atlas shadow of the top four local lights | Epic, Cinematic |
 | MegaLights shadow rays | `r.MegaLights` | A screen-space depth march | Epic, Cinematic, when a ray scene exists |
 
 Each cvar takes `-1` for the tier value and `0` or `1` to force the feature.
@@ -67,12 +68,12 @@ You do not need Epic to try ray tracing. With the project switch on, on a High-t
 
 `SceneRenderer` builds acceleration structures at the start of each frame whenever a consumer wants them: `r.RTScene`, or any of the features above.
 
-- **Bottom-level cache.** One structure per mesh, built once and shared across instances and frames. New builds are limited per frame (`r.RTScene.BlasBudget`, default 8), so a large scene streams in over a few frames instead of hitching. Built structures are compacted (`r.RT.BLASCompaction`).
+- **Bottom-level cache.** One structure per mesh, built once and shared across instances and frames. New builds are limited per frame by triangles and by CPU time, not by mesh count: `r.RTScene.BlasTriangleBudget` (default 250000 triangles) and `r.RTScene.BlasBudgetMs` (default 2 ms, measured; `r.RTScene.BlasBudgetMsLoading`, default 8 ms, applies until the scene has been fully resident once). A mesh that does not fit waits for a later frame, so a large scene streams in over a few frames instead of hitching. The first build of a frame always runs, so one mesh larger than the whole budget builds alone in its frame instead of never appearing. `r.RTScene.BlasBudget` (default 64, 0 = none) stays as a hard cap on the number of builds. Built structures are compacted (`r.RT.BLASCompaction`).
 - **Coarse structures.** `r.RT.CoarseBlas` builds a static mesh's structure from its coarsest LOD whose measured simplification error stays under `r.RT.CoarseBlasError` (default 0.005, half a percent of the mesh's size) instead of the full-resolution level, which cuts the memory and build time of dense meshes. A mesh without measured LOD errors keeps its full level, and skinned meshes always do. Off by default until measured.
-- **Top-level structure.** One per frame in flight. When only transforms change, it is refitted instead of rebuilt.
+- **Top-level structure.** One per frame in flight. When only transforms change, it is refitted instead of rebuilt; after `r.RTScene.TlasMaxRefits` refits in a row (default 60, 0 = never) the next update is a full rebuild, because refits only loosen the tree. Compaction needs no extra rebuild: it runs before a structure is handed out, and a changed structure already forces one.
 - **Terrain** joins as tiles of real triangles generated from the height texture (`r.RT.Terrain`, default 1).
 - **Foliage** clumps near the camera join, up to `r.RT.Foliage.Distance` (default 40) and `r.RT.Foliage.MaxInstances` (`r.RT.Foliage`, default 1).
-- **Translucent** geometry joins, visible only to reflection rays and, with `r.RT.TranslucentShadows`, to shadow rays, where it occludes by its opacity (`r.RT.Translucent`, default 1).
+- **Translucent** geometry joins, visible only to reflection rays and, with `r.RT.TranslucentShadows`, to shadow rays, where it occludes by its opacity (`r.RT.Translucent`, default 1). Local light shadows also take its colour, so tinted glass throws a tinted shadow.
 
 Alpha-masked geometry is resolved per hit: where a pass can reach the material, it runs the material's own alpha test at the hit; otherwise it accepts the hit with probability equal to the mesh's average coverage.
 
@@ -84,8 +85,25 @@ Ray-traced reflections share the screen-space reflections' inputs, output and de
 |---|---|---|
 | `r.RTReflections.RoughnessCutoff` | tier | Rougher surfaces fall back to distance-field or environment reflections |
 | `r.RTReflections.HitLighting` | 1 | How a hit is shaded: 0 flat per-instance data, 1 the Global Illumination radiance cache with a near-hit blend |
-| `r.RTReflections.Pipeline` | 0 | Trace through a ray-tracing pipeline with per-material hit shaders instead of inline ray query. D3D12 and Vulkan only. |
+| `r.RTReflections.Pipeline` | -1 | Trace through a ray-tracing pipeline with per-material hit shaders instead of inline ray query. -1 (auto) uses the pipeline wherever `r.RTReflections` and `r.Reflections.Continuation` are on and the device has ray-tracing pipelines (D3D12 and Vulkan); 0 forces the inline query, 1 forces the pipeline. Read once when the graph is built. |
 | `r.RTReflections.SecondBounce` | 1 | With the pipeline, a smooth metal hit traces one more reflection ray |
+| `r.RTReflections.HitShading` | 1 | With the pipeline, shade a hit from its real material, real lights and the hash radiance cache (below); 0 keeps the earlier flat shading |
+| `r.RTReflections.HashCache` | 1 | The world hash radiance cache behind the hit's indirect light |
+| `r.RTReflections.HashCache.FeedRate` | 8 | One in this many reflection hits adds a bounce to the cache each frame |
+| `r.RTReflections.HashCache.Decay` | 0.92 | Per-frame survival of a cache cell's samples |
+| `r.RT.HitTextures` | 1 | Make each opaque instance's albedo, normal and metallic-roughness maps reachable from a ray-traced hit |
+| `r.RTReflections.HitReservoir` | 1 | Local lights beyond the two strongest stream through one reservoir |
+| `r.RTReflections.Checkerboard` | -1 | Trace half the pixels per frame with alternating parity. -1 (auto) turns it on at a render height of 1440 or more; 0 off, 1 on |
+
+### Hit shading
+
+Through the pipeline path a reflected hit is shaded in three layers instead of a flat colour:
+
+- **Material.** The texture's albedo is read at a mip chosen by a ray cone: the cone starts as the camera pixel's footprint, widens with the surface's roughness and curvature and with distance, and so a far brick wall reflects filtered instead of shimmering. The material's albedo, normal and metallic-roughness maps are sampled at the hit, each at its own mip: albedo times the material's base colour, roughness from the map's green channel and metalness from its blue, and the normal map applied in the frame built from the mesh's vertex tangents (a mesh without tangents keeps its vertex normal). Emission comes from the instance's record. Each distinct material takes up to three slots in the bindless texture table; `r.RT.HitTextures 0` skips them and shades from the flat colour and scalars instead.
+- **Direct light.** The sun and the two strongest local lights at the hit (by unshadowed contribution) each trace a shadow ray; every other local light streams through one weighted reservoir and costs one more ray in total, so a many-light scene costs the same per hit. Only lights that survived the view-frustum cull take part, IES profiles are honoured, and cookies and light functions are not sampled in a reflection.
+- **Indirect light.** A world-space hash cache holds the diffuse light a hit receives. It has 2^18 cells, 0.25 m near the camera and doubling in size past 12.5 m, one cell for each signed normal axis so the two sides of a wall never mix. Each cell stores the accumulated bounced radiance, the direct light and its **sky openness**, the share of feeding rays that escaped to the sky, so a reflected interior does not receive the sky's ambient. One reflection hit in `FeedRate` adds a cosine-sampled bounce per frame and cells decay over a few frames. Where the ray cone spans four cells or more the hit reads the cache alone and traces no shadow ray. The 0.25 m voxel radiance cache stays underneath for cells the trace has not fed yet.
+
+The inline path (Metal, D3D11, or `r.RTReflections.Pipeline 0`) keeps the earlier flat shading. With the checkerboard the untraced half is rebuilt in the reflection temporal pass from the reprojected history and the traced neighbours; it is off while DLSS Ray Reconstruction replaces the engine's denoisers.
 
 ## Ray-traced ambient occlusion
 
@@ -99,9 +117,10 @@ Leave `r.RTAO.RadiusScale` at its default unless you are matching a different lo
 
 ## Sun shadows and the GI gather
 
-These two are covered on their own pages:
+These are covered on their own pages:
 
 - [Shadows: ray-traced sun shadows](/docs/rendering/shadows/#ray-traced-sun-shadows)
+- [Shadows: ray-traced shadows for local lights](/docs/rendering/shadows/#ray-traced-shadows-for-local-lights)
 - [Global Illumination: hardware ray-traced gather](/docs/rendering/global-illumination/#hardware-ray-traced-gather)
 
 ## Turn on ray tracing for your project
@@ -159,7 +178,7 @@ Use **Project Settings > Engine > Path Tracer** or the cvars below.
 For a reference frame without the editor, render with a static camera and write a screenshot after N frames:
 
 ```powershell
-MowoGame.exe --project=MyGame.mproject --scene=Content/Maps/MyMap.mmap --screenshot=out.png --screenshot-frame=96 --cvar=r.PathTracer.Enable=1
+MowoGame.exe --project=MyGame.mproject --scene=Assets/Maps/MyMap.mmap --screenshot=out.png --screenshot-frame=96 --cvar=r.PathTracer.Enable=1
 ```
 
 This needs a `dev` or `debug` build, because a `release` build drops `--cvar=` and `--scene`.
@@ -167,8 +186,13 @@ This needs a `dev` or `debug` build, because a `release` build drops `--cvar=` a
 ### Path tracer limits
 
 - It needs ray query **and** 64-bit shader integers. Metal reports no 64-bit shader integers today, so the path tracer does not run there.
-- Diffuse and GGX only: clear coat, anisotropy, subsurface and area-light shapes are not sampled.
-- Glass and water are not traced. Translucent surfaces, particles and world widgets are composited on top with raster shading.
+- Opaque surfaces are diffuse and GGX only: clear coat, anisotropy and subsurface are not sampled.
+- Rect, disc and tube lights are traced as area emitters. A rect is sampled over the solid angle it covers (spherical rectangle sampling) and combined with the BSDF-sampled rays by multiple importance sampling, so a glossy highlight of the emitter is clean; a disc is sampled by area; a tube is traced as its width by height rectangle. The emitters are not geometry in the ray-tracing scene, so the camera never sees one directly (the real-time view draws none either); it appears in reflections and through glass. A point or spot light with a source radius keeps its disc-facing penumbra sampling.
+- IES profiles shape point, spot and rect lights in the tracer exactly as in real time, read from the same profile atlas.
+- A translucent (alpha-blended) material is glass. The material model carries no index of refraction, so water takes 1.33 and everything else 1.5. A material with the **Thin Translucent** shading model is a thin sheet: the ray passes straight through, and the reflection and transmission include every internal bounce between the two faces. Any other translucent material is a solid: rays reflect or refract by the Fresnel term, and a closed mesh bends and then leaves the light. **Roughness** sets the finish: below 0.05 the interface is perfectly clear, above it the surface is frosted (a rough microfacet model for both reflection and refraction), and the default roughness of 0.5 is frosted, so set it low for a clear pane or water.
+- A solid glass volume absorbs by Beer-Lambert: the material's base colour, weighted by its opacity, is the fraction one metre of the medium transmits, so a deeper volume is darker and more saturated. One volume nested inside another is tracked; deeper nesting is not. A single plane marked as a solid has no inside to absorb in.
+- Direct light does not pass through glass by next-event estimation (the shadow ray stops at it). Light that crosses glass is found by the bounced rays, so the sun or a point light seen through a window is noisier than in real time and a rough glass pane shows no point-light highlight. A glass instance whose **Cast Shadows** is off lets direct light through and is also found by the bounced rays, which counts that light twice behind it: leave it on.
+- Particles, other additive and modulated translucents and world widgets are composited on top with raster shading.
 - The environment is the sky cubemap. A scene lit only by a procedural sky with no cubemap reads black on a miss.
 - It is a reference mode and is not meant to run at interactive frame rates.
 

@@ -8,7 +8,7 @@ sources:
   - Engine/Source/Gameplay/SceneRenderer/Api/Renderer/ShadowTileCache.h
   - Engine/Source/Gameplay/SceneTypes/Api/SceneTypes/Components/LightComponent.h
   - Engine/Source/Gameplay/SceneTypes/Api/SceneTypes/Components/MeshRendererComponent.h
-verifiedAt: 2a856b11f
+verifiedAt: 23fd1698f
 ---
 
 Mowo layers several shadow techniques. Every tier has cascaded shadow maps for the sun and an atlas for local lights. Higher tiers add soft penumbrae, virtual shadow maps, stochastic shadows for many lights and ray-traced sun shadows. Each layer falls back to the one below it where it cannot answer.
@@ -135,12 +135,34 @@ At Cinematic, a pre-pass casts `r.RTShadows.Samples` rays per pixel inside the s
 
 See [Ray tracing](/docs/rendering/ray-tracing/).
 
+## Ray-traced shadows for local lights
+
+At Epic and Cinematic on a device with ray query, the most important shadow-casting point, spot and Rect lights get a ray-traced shadow in place of their atlas shadow. `r.RTShadows.LocalLights` (default `-1`, the tier value: 4 at Epic and Cinematic, 0 below; at most 4) sets how many. The renderer ranks the shadow-casting lights each frame with the same score the shadow atlas uses (reach, distance to the camera, intensity, on-screen) and gives the top ones a slot. A light keeps its slot while it stays in the top set, so its accumulated shadow is not thrown away, and a challenger has to beat it clearly to take it.
+
+- **Area lights are sampled over their emitter.** A light with a source radius, and every Rect light, traces one ray per pixel to a point on its emitter. Over successive frames the points cover four fixed cells of the emitter (2 by 2, or 4 by 1 for a long thin Rect light), rotated per pixel by blue-noise-like jitter. The penumbra is wide where the emitter is large and the occluder is far from the receiver, and sharp for a point light.
+- **Half the pixels each frame.** With `r.RTShadows.LocalCheckerboard 1` (default) each frame traces alternating pixels. A skipped pixel is rebuilt from traced neighbours on the same surface (matched by depth and normal), then blended with last frame's result, which is reprojected and clamped to the nearby traced range so a moving shadow edge leaves no ghost. `r.RTShadows.LocalBlend` (default 0.2) is the weight of the new sample. Set the checkerboard to 0 to trace every pixel every frame at twice the rays.
+- **Lights that cannot be seen are skipped.** A pixel whose light contribution is below a small fraction of what the exposure can show gets no ray.
+- **Cutouts and glass.** Within `r.RTShadows.LocalCutoutDistance` metres of the camera (default 50), alpha-tested leaves and fences cast shadows through their real texture alpha, and translucent surfaces (with `r.RT.TranslucentShadows` on) tint the light by their colour and opacity, so a stained-glass pane throws a coloured shadow. Farther out every ray is opaque-only and stops at the first hit, so foliage and glass count as solid there.
+- **Interaction with other shadows.** The deferred lighting pass reads the ray-traced mask instead of the light's atlas or virtual-map sample, and a light that lost its atlas tile stops being shaded by MegaLights, so nothing is shadowed twice. The atlas tile of a light that has one is still rendered: the translucent forward pass, fog and the frames where the trace cannot run read it. Contact shadows and baked stationary-light shadows still apply on top.
+- **Limits.** It runs on the primary view only, needs the ray-tracing scene (the project's **Ray Tracing** feature on), and secondary editor views keep their atlas shadows.
+
+See [Ray tracing](/docs/rendering/ray-tracing/).
+
 ## Many shadowed lights: MegaLights
 
-The budget bounds how many local lights get a shadow map. MegaLights, at Epic and Cinematic in a project that turns on **MegaLights** (Project Settings > Rendering > Features, off for a new project), takes the shadow-casting lights that lost the budget and shades them stochastically: each pixel importance-samples a few of them (`r.MegaLights.Samples`), traces one shadow ray per sample, then denoises over time and space (`r.MegaLights.Denoise`). The deferred lighting pass skips those lights, so nothing counts twice. Shadow rays use the ray-tracing scene when one exists and a screen-space depth march otherwise.
+The budget bounds how many local lights get a shadow map. MegaLights, at Epic and Cinematic in a project that turns on **MegaLights** (Project Settings > Rendering > Features, off for a new project), takes the shadow-casting lights that lost the budget and shades them stochastically, then denoises over time and space (`r.MegaLights.Denoise`). The deferred lighting pass skips those lights, so nothing counts twice. Shadow rays use the ray-tracing scene when one exists and a screen-space depth march otherwise.
+
+How a pixel picks its light depends on `r.MegaLights.ReSTIR`:
+
+- **ReSTIR DI (default, `r.MegaLights.ReSTIR 1`).** Every frame the renderer fills 128 light tiles of 1024 entries from one power-proportional distribution over the managed lights and the emissive triangles. Each 8 by 8 pixel block reads its candidates from one tile, so neighbouring pixels fetch the same few lights. A pixel streams `r.MegaLights.ReSTIR.Candidates` (8) of them through a weighted reservoir whose target is the light's unshadowed brightness at that pixel, merges last frame's reservoir (reprojected with the motion vectors, dropped on a depth or normal mismatch, its confidence capped at `r.MegaLights.ReSTIR.HistoryCap` times the candidate count so moving lights are followed), then merges `r.MegaLights.ReSTIR.SpatialSamples` (3) neighbours within `r.MegaLights.ReSTIR.SpatialRadius` pixels. Only the final pick is shadowed: one shadow ray per pixel, then the same temporal and spatial denoise as before. A good light found once is reused by its neighbours and by later frames instead of being re-found at one sample per pixel. The reservoirs cost three 16-byte buffers per pixel and the light tiles 1 MB.
+- **Per-pixel sampling (`r.MegaLights.ReSTIR 0`).** Each pixel importance-samples `r.MegaLights.Samples` lights from its cluster's list and traces one ray per sample.
+
+### Emissive meshes as lights
+
+Under ReSTIR DI the triangles of meshes whose material emits at least `r.MegaLights.EmissiveThreshold` (emissive colour times strength, as luminance) become area lights: the renderer gathers them in world space, samples a uniform point on the picked triangle and converts to solid angle, so a lit panel or neon strip lights and shadows its surroundings with its real shape. The list is rebuilt only when an emissive draw, its transform or its emission changes. `r.MegaLights.EmissiveTriangles` caps it (65536; 0 turns the feature off); a larger set is subsampled evenly with the area of each kept triangle scaled up, so total emission holds. The emission is the material's emissive colour and strength, not its emissive texture, and skinned or deforming meshes are skipped.
 
 <Callout type="warning">
-MegaLights is a sampling and denoising implementation, not a full ReSTIR stack. Expect visible noise at one sample per pixel, and note that lights shaded by MegaLights ignore their light function.
+Expect visible noise at one shadow ray per pixel until the denoiser converges, and note that lights shaded by MegaLights ignore their light function. ReSTIR keeps the unshadowed target and relies on the one ray for visibility, so a heavily occluded light is picked often and then zeroed; the reservoir does not reuse visibility. Changing the set of managed lights (adding or removing one) restarts the temporal history for a frame.
 </Callout>
 
 ### Light a scene with hundreds of lamps

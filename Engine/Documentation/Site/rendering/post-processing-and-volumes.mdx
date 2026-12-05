@@ -11,8 +11,9 @@ sources:
   - Engine/Source/World/Volumes/Api/Volumes/Components/VolumeComponent.h
   - Engine/Source/Gameplay/Game/Api/Game/APostProcessVolume.h
   - Engine/Source/Gameplay/SceneRenderer/Api/Renderer/AcesOutputTransform.h
+  - Engine/Source/Gameplay/SceneRenderer/Api/Renderer/KhronosNeutralTonemap.h
   - Engine/Source/Render/Renderer/Api/Renderer/RenderFrameData.h
-verifiedAt: bb9e1ad1e
+verifiedAt: e771938fc
 ---
 
 The post-processing chain turns the lit HDR image into the final frame: depth of field, motion blur, auto-exposure, bloom, tonemapping, color grading, lens flare and sharpening. Each scene has a baseline set of post-process values. **Volumes** override those values in regions of the world, or everywhere, and blend between each other as the camera moves.
@@ -24,7 +25,7 @@ The post-processing chain turns the lit HDR image into the final frame: depth of
 | Effect | Notes | Main controls |
 |---|---|---|
 | Depth of field | Circle of confusion from depth; a separable gaussian below Epic, a circular bokeh disk at Epic and Cinematic. With the physical camera on, the blur follows the f-stop, the focal length and the focus distance (see below). | `r.DoF.Bokeh` (-1 tier, 0 gaussian, 1 disk), `r.DepthOfField.PhysicalCamera` |
-| Motion blur | Tile-based; uses per-object velocity when available. Off at Low. Skipped on a view's first frame, on a camera cut (a jump of more than 25 m or a turn past 90 degrees) and on the frame after a stall of more than 0.25 s, so a teleport or a load hitch never smears the picture. | `r.MotionBlurObject` (default 1) |
+| Motion blur | Tile-based; uses per-object velocity when available. Off at Low. Skipped on a view's first frame, on a camera cut (a jump of more than 25 m or a turn past 90 degrees) and on the frame after a stall of more than 0.25 s, so a teleport or a load hitch never smears the picture. A moving object that also turned by more than `r.MotionBlur.Rotational.MinAngle` degrees since the last frame (a wheel, a propeller, a rotor) is blurred along the arc it swept about its pivot, not along the straight chord, up to `r.MotionBlur.Rotational.MaxAngle` degrees on each side. | `r.MotionBlurObject` (default 1), `r.MotionBlur.Rotational` (default 1) |
 | Auto-exposure | Runs before bloom, so the bloom threshold works on exposed luminance | `r.AutoExposure.*` |
 | Local exposure | Lifts shadows and holds highlights locally after lighting | `r.LocalExposure` (-1 scene, 0 off, 1 on) |
 | Bloom | A mip chain of 4 to 6 levels depending on tier. Off at Low. | `r.Bloom.Mips` |
@@ -34,6 +35,7 @@ The post-processing chain turns the lit HDR image into the final frame: depth of
 | Vignette | Darkens the frame edges before the tonemap, like a lens. Intensity scales the darkening and is bounded, so the corners never fall below half brightness; the default is subtle. | Volume and scene settings |
 | Post-process material | An ordered, weighted list of PostProcess-domain materials at four points (see below) | `r.PostProcessMaterial` for the single After Tonemap path |
 | Lens flare | Screen-space ghosts and halo | Volume and scene settings |
+| Light coronas | A point or spot light the camera is beyond the range of lights nothing near the camera, so it would vanish. It keeps a small soft glow of a few pixels instead, hidden behind geometry, so distant streetlights and runway lights stay visible. The glow fades in over the first 15 % past the light's range. Drawn into the HDR scene before translucency, in the main view only. | `r.LightCoronas` (default 1), `r.LightCoronas.Size` (pixels, 3), `r.LightCoronas.Intensity` (1), `r.LightCoronas.MaxCount` (1024) |
 | Sharpening | Contrast-adaptive sharpening in the final pass | `r.Sharpness` (percent) |
 
 The project-wide defaults are on **Project Settings > Engine > Post Process**.
@@ -51,6 +53,7 @@ The project-wide defaults are on **Project Settings > Engine > Post Process**.
 | 3 | Clamp |
 | 4 | ACES reference transform with an output transform for the display () |
 | 5 | A display LUT from `r.DisplayLUT` or the scene, a `.cube` file indexed in log2 stops around mid-grey; falls back to 4 without one |
+| 6 | Khronos PBR Neutral, the operator glTF viewers use for product and material work. Base colours below its compression start come out close to the authored values (the curve only removes a 0.04 black offset), and only highlights are compressed and desaturated toward white. |
 
 For HDR displays, see [Display, frame rate and HDR](/docs/rendering/display-and-hdr/#hdr-output).
 
@@ -74,7 +77,7 @@ Manual exposure is a multiplier, default 1.8. Turn on the **physical camera** in
 
 The **Exposure Method** setting (Auto or Manual, in the Auto Exposure group of the scene's post-process settings and of a volume profile) chooses who decides. Auto, the default, adapts to the frame. Manual skips adaptation and uses the authored multiplier or physical camera as is, which suits a scene lit for one fixed look: adapting over a small bright area under a large sky otherwise lifts exposure to its ceiling and clips. The metering, compensation, EV100 and speed settings below apply only in Auto. A volume can switch the method; it switches at once and is never blended. Returning to Auto starts adapting from a fresh measurement of the frame rather than from the exposure the view had before.
 
-In Auto, auto-exposure is on at every tier. It meters the scene's absolute luminance over about 30 stops (2^-10 to 2^20 cd/m2), so a scene lit in lux or lumens meters correctly: a white wall under a 100000 lux sun and the same wall under moonlight both settle on mid-grey with one camera setup. Metering is average, spot, center-weighted or a histogram percentile window (`r.AutoExposure.Metering`).
+In Auto, auto-exposure is on at every tier. It meters the scene's absolute luminance over about 30 stops (2^-10 to 2^20 cd/m2), so a scene lit in lux or lumens meters correctly: a white wall under a 100000 lux sun and the same wall under moonlight both settle on mid-grey with one camera setup. Metering is average, spot, center-weighted or a histogram percentile window (`r.AutoExposure.Metering`). The histogram percentile window is the default for a scene that never chose a mode: it ignores the darkest half and the brightest 5 percent of the pixels by default, so a sky filling the frame as the camera looks up does not drag the whole image's exposure with it. A scene saved with an explicit metering mode keeps it. Adaptation advances by the smoothed frame time, capped at 1/30 second, so a frame hitch (a shader or asset stall, a sky recapture) moves exposure no further than a slow frame would. The renderer keeps the HDR image pre-scaled to a safe range and reads the adapted exposure back a few frames late; it pairs each read-back with the pre-scale it was written under, and only starts or stops following the exposure once it leaves or re-enters a band with separate edges, so the pre-scale does not hunt around a threshold.
 
 The limits of the adapted exposure are **Min EV100** and **Max EV100**, on the same scale as the physical camera (exposure = 1 / (1.2 x 2^EV100)). Min EV100 is the darkest scene the adaptation lifts to, Max EV100 the brightest it darkens for. The defaults (about -4.3 and 4.1) reproduce the fixed 0.05 to 16 clamp older scenes used, which suits lights authored in Legacy units; for a scene lit in lux or lumens widen the range (about -6 to 18 covers moonlight to a noon sun). Scenes saved before the range was EV100 are converted on load, so they look the same.
 
@@ -92,6 +95,8 @@ The exposure limits belong on volumes in a real scene: a dark room can raise the
 ### Depth of field from the camera
 
 With the physical camera on and **Physical Depth Of Field** enabled (the default), the blur is the thin-lens circle of confusion of the camera's f-stop, the focal length the field of view implies on the **Sensor Width** (36 mm is full frame) and the focus distance. f/1.4 and f/16 then change the blur as well as the exposure. Max Blur still caps the blur radius, at 16 pixels per unit. With the physical camera off, or Physical Depth Of Field off, depth of field uses Focus Range and Max Blur as before. `r.DepthOfField.PhysicalCamera 0` forces the artistic path.
+
+**Auto Focus** (in the Depth of Field section of the scene's post-process settings and of a volume profile) replaces the authored focus distance with the distance under the centre of the screen. A small GPU pass meters 32 centre-weighted depth samples over a disk `r.DoF.AutoFocus.Region` of the screen height across (default 0.06), ignores the sky, and racks the focus toward the result at `r.DoF.AutoFocus.Speed` per second (default 4), so the focus pulls instead of jumping. A camera cut snaps it. Nothing is read back to the CPU. `r.DoF.AutoFocus 1` turns it on for every scene.
 
 ### Accessibility
 

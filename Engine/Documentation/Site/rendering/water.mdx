@@ -7,7 +7,9 @@ sources:
   - Engine/Source/Gameplay/SceneTypes/Api/SceneTypes/Components/WaterComponent.h
   - Engine/Source/Gameplay/SceneTypes/Api/SceneTypes/Components/WaterBodyComponent.h
   - Engine/Source/Gameplay/Game/Api/Game/AWaterActor.h
-verifiedAt: c6c835140
+  - Engine/Source/Gameplay/SceneTypes/Api/Water/OceanFFT.h
+  - Engine/Source/Gameplay/SceneTypes/Api/Water/OceanWind.h
+verifiedAt: 080147155
 ---
 
 Water draws in the translucent pass, after the opaque scene is lit, fogged and reflected. Each water pixel combines four things: the scene behind the surface (refraction), the environment in front of it (reflection), the light falling on it, and foam. This page explains where each comes from, so you can tell what a setting will change. Placing and shaping water is covered in [World building](/docs/editor/world-building/); querying it from gameplay in [World environment](/docs/gameplay/world-environment/).
@@ -15,6 +17,24 @@ Water draws in the translucent pass, after the opaque scene is lit, fogged and r
 ## The surface mesh
 
 An ocean body with **Ocean Quadtree LOD** on draws a patch that follows the camera. The patch is built once and slid to the camera's cell as you move, so flying or sailing across the ocean costs no mesh rebuilds; it is rebuilt only when you change the body, or when another body overlaps it and its colour has to be blended into the vertices. Rotating and scaling a body turns and scales its surface together with the queries that float things on it.
+
+## FFT ocean
+
+A water plane or a water body can use one of two wave models, set by **Wave Model**. Gerstner (0, the default) is a sum of up to sixteen waves. FFT Ocean (1) is a Tessendorf sea: a Phillips spectrum shaped by the wind and turned into a surface by an inverse FFT, in up to four **Ocean Cascades**. Each cascade tiles a quarter of the size of the one before it, starting at **Ocean Patch Size**, so swell, chop and ripples each get their own band, and the bands are blended so no wavelength is counted twice.
+
+Every FFT surface in the world shows the same sea, so two ocean bodies that meet have no seam. The sea's settings come from the global water plane when it uses FFT Ocean, otherwise from the first ocean body that does:
+
+- **Ocean Wind Speed** and **Wave Direction** shape the spectrum. Stronger wind gives longer, higher waves.
+- **Ocean Wave Scale** 1 gives the wave height of a fully developed sea at that wind; the height scales linearly with it.
+- **Ocean Choppiness** sharpens the crests by moving the surface sideways toward them.
+- **Ocean Resolution** is the texel count per cascade side (32 to 256).
+- **Ocean Foam Threshold** sets how readily the sea whitecaps. Foam appears where the surface is squeezed, measured over all cascades together, and fades over a few seconds after the crest has passed.
+
+The sea repeats exactly every 200 seconds, so a long-running session does not drift.
+
+Waves fade out over the last 4 m of water depth when the water info texture covers the surface (`r.Water.InfoTexture`), so the open-sea swell does not walk up the beach. Where the waves are high for the depth, a band of surf foam washes up and down the shore.
+
+The sea is evaluated on the CPU, `r.Water.Ocean.UpdateRate` times a second, and the renderer draws from that same result. Buoyancy, swimming, the underwater test and every water query in [World environment](/docs/gameplay/world-environment/) read the surface that is drawn. A game's wind system can take over the ocean's wind by installing an `IOceanWindSource` with `FOceanWind::SetSource`. Without one, the authored wind speed and direction are used.
 
 ## Refraction and depth
 
@@ -46,7 +66,9 @@ Water takes height fog, sky-atmosphere haze and volumetric fog at its own depth,
 
 ## Under water
 
-When the camera is below a water surface, a full-screen pass tints and fogs the view with the body colour, lit by the sun and the scene ambient, and projects animated caustics onto submerged geometry where the water info texture covers it (`r.Water.Underwater`, `r.Water.Caustics`, `r.Water.CausticStrength`). Caustics follow the sun's colour and strength and fade with the depth of the water column above the point.
+When the camera is below a water surface and volumetric fog runs, the water is part of the fog volume as a second medium (`r.Water.FogMedium`). Sun shafts, through the same shadows as in air, and local lights scatter in the water, so light falling through the surface shows as god rays. The water takes its tint from the body colour and its absorption from **Absorption Density**. Light reaching a point is dimmed by the water above it. Waves are smaller than the fog's cells, so the medium ends at the still water level.
+
+Without volumetric fog, or with `r.Water.FogMedium 0`, a full-screen pass tints and fogs the view with the body colour instead, lit by the sun and the scene ambient. Either way, the pass projects animated caustics onto submerged geometry where the water info texture covers it (`r.Water.Underwater`, `r.Water.Caustics`, `r.Water.CausticStrength`). Caustics follow the sun's colour and strength and fade with the depth of the water column above the point.
 
 ## Settings
 
@@ -59,9 +81,15 @@ When the camera is below a water surface, a full-screen pass tints and fogs the 
 | `r.Water.InfoTexture` | 1 | Bed depth, flow and slope read by the surface for colour, foam and tilt |
 | `r.Water.Underwater` | 1 | Tint and fog when the camera is under water |
 | `r.Water.Caustics` | 1 | Caustics on submerged geometry |
+| `r.Water.Ocean.UpdateRate` | 60 | Evaluations of the FFT ocean per second; 0 evaluates every frame |
+| `r.Water.FogMedium` | 1 | Water as a medium in the volumetric fog when the camera is under water |
+| `r.Water.FogMedium.Scattering` | 0.4 | Scattering of the water medium, per metre |
+| `r.Water.FogMedium.Anisotropy` | 0.8 | Forward scattering of the water medium (-0.95 to 0.95) |
 
 ## Limitations
 
 - Ray-traced reflections and the path tracer do not include the water surface; it is composited over them with raster shading.
+- The FFT ocean is computed on the CPU and uploaded each step; very high resolutions with four cascades cost several milliseconds of worker time.
+- The water medium in the fog is used only from below the surface, and it uses one absorption for all colours.
 - Caustics are not shadowed: they also appear on submerged geometry under a roof.
 - The screen-space step cannot reflect what is off screen or hidden behind an object. Those parts come from the traced reflection, which is a lower-resolution, voxel-scale image, or from the sky.

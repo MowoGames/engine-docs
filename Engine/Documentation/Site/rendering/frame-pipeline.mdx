@@ -8,7 +8,7 @@ sources:
   - Engine/Source/RHI/RHI/Api/RHI/RenderGraph.h
   - Engine/Source/RHI/RHI/Api/RHI/ProjectRenderFeatures.h
   - Engine/Source/Gameplay/SceneRenderer/Api/Renderer/ShadingPath.h
-verifiedAt: fdc99fb6d
+verifiedAt: 0e77abe6b
 ---
 
 `SceneRenderer` is a deferred renderer. Opaque geometry writes a G-Buffer, lighting runs once per pixel over it, translucent surfaces are drawn forward afterward, and post-processing finishes the frame. It records a whole frame in `SceneRenderer::RenderFrame`, after the host has called `BeginScene`, submitted its draws and called `EndScene`. This page walks through that function in the order the passes run. Use it to find where an effect happens, what it depends on, and what replaces it on another tier.
@@ -43,10 +43,13 @@ The mobile frame shares the setup above (culling, uniforms, cascades, light list
 
 | Stage | What it does |
 |---|---|
+| Vegetation deflection and GPU grass | Right after the frame uniforms, on the primary view. Pushes the deflection springs from the Vegetation Interactor components and characters, then places the GPU Scatter grass around the camera. Every later pass that draws or shadows foliage reads both. See [Weather and wind](/docs/rendering/weather-and-wind/). |
 | Ray scene | When any ray-traced consumer is active, the bottom-level structures and the per-frame top-level structure are built or refitted. See [Ray tracing](/docs/rendering/ray-tracing/). |
 | SDF build | Builds the world signed distance field that Global Illumination, SDF reflections and SDF far shadows trace. |
 | GI cascades and probes | Updates the radiance cascades and traces the irradiance probes. These can run on the async-compute queue. |
+| Wind field | Refreshes the world wind texture that foliage and grass sample, on the primary view, when a Weather actor is present. Compute only, before any shadow or G-Buffer pass. |
 | Shadow | Renders the sun's cascaded shadow map, then the local shadow atlas for spot, point and rect lights. |
+| Rain shelter | Renders the static geometry around the camera into the cover map and sets this frame's rain constants, on the primary view. Costs nothing without a Weather actor. See [Weather and wind](/docs/rendering/weather-and-wind/#cover). |
 | Light functions | Renders light-function tiles before anything reads a light. |
 | Cluster cull | Builds the froxel grid and culls local lights into per-cluster lists. Clustered lighting is on at every tier. |
 | Sky and captures | Updates the sky atmosphere and sky-light capture, then planar reflections and one stale reflection-probe capture. A mirror is a second view of the same frame, so these run before the G-Buffer. |
@@ -59,7 +62,7 @@ The mobile frame shares the setup above (culling, uniforms, cascades, light list
 | G-Buffer | Draws opaque geometry into four color targets plus depth, after an optional depth prepass (High and up). The projection is jittered when a temporal resolve consumes the jitter. At Epic and Cinematic, eligible meshes use the meshlet (mesh-shader) path where the GPU supports it. |
 | **`AfterGBuffer`** | Extension point. |
 | Custom depth | Draws only meshes that opted in, into a depth plus 8-bit stencil pair that post-process materials can read. |
-| Velocity | Writes motion vectors for moving objects whenever a temporal resolve or a per-effect temporal filter needs them. |
+| Velocity | Writes motion vectors for moving objects whenever a temporal resolve or a per-effect temporal filter needs them. The target is RGBA16F: the screen motion, the spinning-object id that rotational motion blur reads, and the depth each surface had in the previous frame, which TSR and the reactivity mask test disocclusion against. |
 | VSM | Virtual shadow maps: page marking, page raster and resolve. Epic and up. |
 | Decals | Box-projected deferred decals, written over the G-Buffer before AO and lighting read it. |
 | GTAO | Ground-truth AO. Writes the AO term and a bent normal, the average unoccluded direction, which the Global Illumination composite uses for cone occlusion. Ray-traced AO fills this slot when `r.RTAO` is active. Off at Low. |
@@ -85,7 +88,7 @@ The albedo target is the one sRGB-format entry of the G-Buffer, and a graph reso
 - **`BeforeLighting`** extension point runs first.
 - **Ray-traced sun shadow** cone-samples the sun disc through the scene's acceleration structure before lighting reads it. See [Shadows](/docs/rendering/shadows/).
 - **MegaLights** shades the shadow-casting local lights that missed the atlas budget, stochastically. The deferred pass skips those lights so nothing counts twice.
-- **Deferred lighting** resolves direct light for every G-Buffer pixel: sun, clustered local lights, area lights, sky lighting and contact shadows. See [Lights](/docs/rendering/lights/).
+- **Deferred lighting** resolves direct light for every G-Buffer pixel: sun, clustered local lights, area lights, sky lighting and contact shadows. With a Weather actor placed it also applies rain wetness and puddles, skipped under cover. See [Lights](/docs/rendering/lights/) and [Weather and wind](/docs/rendering/weather-and-wind/).
 - **Global Illumination** gathers indirect diffuse, traces SDF reflections, denoises and composites onto the HDR image. The composite weights the indirect light by the non-metal part of the albedo, so metals take no diffuse fill. A frame in which neither gather wrote the GI buffer (for example when the probe field is not ready) skips the denoise and composite rather than add whatever the buffer last held. See [Global Illumination](/docs/rendering/global-illumination/).
 - **SSGI** is a screen-space one-bounce term. No tier enables it; `r.SSGI 1` forces it.
 - **SSS** blurs diffuse light on subsurface pixels once direct and indirect light are both in the HDR target.
@@ -95,15 +98,16 @@ The albedo target is the one sRGB-format entry of the G-Buffer, and a graph reso
 
 | Stage | What it does |
 |---|---|
-| Skybox and clouds | Draws the cubemap or procedural atmosphere behind opaque geometry, then the cloud layer. |
+| Skybox and clouds | Draws the cubemap or procedural atmosphere behind opaque geometry, then the cloud layer. The cloud march is followed by a cloud velocity slice that writes motion vectors over the sky pixels the clouds cover (`r.VolumetricClouds.WriteVelocity`), so temporal resolves follow the drift. |
 | Atmosphere composite | Aerial perspective and height fog over everything opaque. |
 | Virtual texture | The virtual-textured ground surface, when enabled. See [Virtual texturing](/docs/rendering/virtual-texturing/). |
 | SSR | Screen-space reflections: trace, temporal filter and resolve. A ray that leaves the screen can continue into the SDF or, with `r.RTReflections`, into the ray-tracing scene. |
 | Volumetric fog | Froxel fog, after SSR so reflections see unfogged surfaces. Epic and up. |
 | VDB volumes | Sparse volumes such as smoke and clouds from VDB files. |
+| Light coronas | A small soft glow for each point or spot light the camera is beyond the range of. See [Post-processing](/docs/rendering/post-processing-and-volumes/). |
 | **`BeforeTranslucency`** | Extension point. |
 | Transparent | Forward-shaded translucent surfaces, plus water. Sorted by lower sort priority first, then back to front by the distance to the mesh's bounds centre (plus its distance offset), with a stable order for ties. Set **Translucency Sort Priority** and **Translucency Sort Distance Offset** on the mesh. When depth of field runs, the draws are deferred to land on its result (`r.Translucency.AfterDoF`). |
-| Particles | CPU and GPU particles and ribbons. |
+| Particles | CPU and GPU particles and ribbons, then falling rain streaks (`r.Rain.Streaks`) drawn last in the pass. |
 | World widgets | World-space UI quads, depth-tested against opaque geometry. |
 | Selection mask | Editor only: the selected and hovered meshes into a mask for the outline. |
 

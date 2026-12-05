@@ -42,21 +42,23 @@ sources:
   - Engine/Source/Gameplay/Game/Api/Game/MPhysicsInteractableStatics.h
   - Engine/Source/Gameplay/Game/Api/Game/MPhysicsStatics.h
   - Engine/Source/Gameplay/Game/Api/Game/MConstraintStatics.h
-verifiedAt: e92af4498
+verifiedAt: 1ce1b1525
 ---
 
 Mowo simulates physics with [Jolt Physics](https://github.com/jrouwe/JoltPhysics). You describe bodies with reflected ECS components, a `PhysicsSystem` steps the simulation at a fixed rate, and a `PhysicsWorld` answers ray casts, sweeps and overlaps. Each scene has its own physics world.
 
 ## How a frame is simulated
 
-The physics step runs at a fixed 1/60 s. Frame time accumulates, and the system takes as many fixed steps as fit, up to a cap. <Source path="Engine/Source/Core/Core/Api/Core/Constants.h" />
+The physics step runs at a fixed tick, 60 Hz (1/60 s) unless the project sets another rate with `p.TickHz`. Frame time accumulates, and the system takes as many fixed steps as fit, up to a cap. <Source path="Engine/Source/Core/Core/Api/Core/Constants.h" />
 
-<Flow steps={["Frame delta", "Accumulator", "Sync kinematic poses", "Jolt step (1/60 s)", "Character controllers", "Interpolate render poses", "Collision events"]} highlight={3} caption="Up to p.MaxSubsteps fixed steps per frame. Time beyond the cap is dropped, not banked." />
+<Flow steps={["Frame delta", "Accumulator", "Sync kinematic poses", "Jolt step (1/p.TickHz s)", "Character controllers", "Interpolate render poses", "Collision events"]} highlight={3} caption="Up to p.MaxSubsteps fixed steps per frame. Time beyond the cap is dropped, not banked." />
 
 | Console variable | Default | Effect |
 | --- | --- | --- |
+| `p.TickHz` | 60 | Fixed physics tick in Hz: 60, 120 or 200 (any other value snaps to the nearest, with a warning). Set it under Project Settings, Physics, Physics Tick Rate. Read when the world comes up |
 | `p.MaxSubsteps` | 8 | Maximum fixed steps per frame. Extra time is discarded so a long hitch cannot snowball. |
-| `p.AsyncTick` | off | Steps Jolt on a worker thread. Poses arrive one frame late, and any call that reaches Jolt in between waits for the step. |
+| `p.AsyncTick` | off | Steps Jolt on a worker thread. Poses arrive one frame late, and any call that reaches Jolt in between waits for the step. The interpolation alpha is the one stored when those steps were kicked, so it matches the poses it blends. |
+| `p.InterpolateCharacters` | on | Renders character controllers at the lerp between their last two fixed-step positions. Off shows the latest step as is. |
 | `p.Deterministic` | off | Single-threaded Jolt jobs and contact events sorted by body pair, for bit-identical replays on the same binary and CPU |
 | `p.Threads` | -1 | Upper bound on Jolt worker threads; -1 uses the whole engine pool |
 | `p.VelocitySteps` | 10 | Solver velocity iterations per step (Jolt's default). More settle tall stacks and piles harder; fewer make the step cheaper. Read when the world comes up |
@@ -77,7 +79,13 @@ The physics step runs at a fixed 1/60 s. Frame time accumulates, and the system 
 
 The solver steps trade stability for cost. The `solver-steps-test` row stacks sixteen 5 kg boxes and measures how far the top box ends up from where it should rest after four seconds: 0.38 m at 2 velocity and 1 position step, 0.038 m at the default 10 and 2, and 0.009 m at 30 and 6. Raise the counts for tall piles and towers; leave them alone for ordinary scenes.
 
-Dynamic bodies render at a pose interpolated between the last two physics steps, so motion stays smooth at any refresh rate. The pose is read after every fixed step, also when a frame ran several steps on a worker, so the two poses are always exactly one step apart. Character controllers step once per fixed step, and a joint breaks if the load of any step in the frame crossed its threshold. Only bodies that moved are visited: a level of settled props costs the pose sync nothing, and a body that falls asleep has its resting pose written once. Kinematic bodies, static bodies and character controllers are written without interpolation. <Source symbol="PhysicsSystem" />
+Dynamic bodies render at a pose interpolated between the last two physics steps, so motion stays smooth at any refresh rate. The pose is read after every fixed step, also when a frame ran several steps on a worker, so the two poses are always exactly one step apart. Character controllers step once per fixed step, and a joint breaks if the load of any step in the frame crossed its threshold. Only bodies that moved are visited: a level of settled props costs the pose sync nothing, and a body that falls asleep has its resting pose written once. Character controllers are interpolated the same way: the entity's transform shows the blend of the controller's last two step positions, while the controller keeps the true pose (`GetCharacterController(entity)->GetPosition()`), which is what gameplay logic should read. A spawn, `SetCharacterPosition` (a teleport) and `StepCharacter` show the new pose at once instead of blending across the jump. Kinematic and static bodies are still written without interpolation. <Source symbol="PhysicsSystem" />
+
+### Running code every fixed step
+
+Anything that applies a force from the current state (a hover thruster, a PID controller, a custom tyre model) wants to run once per fixed step, not once per frame: with a frame that banks two steps, a per-frame force is applied to the first step only unless it goes through the persistent-force channel, and it reacts to a pose that is a step stale. `PhysicsWorld::RegisterStepCallback(owner, fn)` (also on `PhysicsSystem`) runs `fn(dt)` right before every Jolt step, in registration order, in the synchronous step and in each step of an async job. Registering again under the same owner replaces the function; `UnregisterStepCallback(owner)` removes it, and a callback may remove itself or another during the pass. The physics stats report the time the callbacks took apart from the solver (`callbacksMs`).
+
+When the step runs on a worker (the default overlapped step and `p.AsyncTick`), the callback runs there too. It may touch bodies only through `PhysicsWorld::GetStepBodies()` (poses, velocities, and adding forces and torques), never the ECS and never another `PhysicsWorld` call, which would wait on the very job it runs in. Copy whatever it needs from components into the closure before the frame's step starts. Buoyancy and force fields still run once per frame through the persistent-force channel, because they read water and field components that a worker must not touch.
 
 To switch a body between `Dynamic` and `Kinematic` while the game runs, call `PhysicsSystem::SetBodyKinematic(entity, kinematic)` rather than editing the component's `type`. It changes the component, the physics body and the render interpolation together, so a body coming back to dynamic starts from where it is instead of blending from the pose it had before it went kinematic. It keeps the body's velocity, so set the velocity you want after the switch. Only a body created `Dynamic` can come back: a body created kinematic has no mass. [Item authority leases](/docs/multiplayer/item-authority-leases/) use this on every handover.
 
@@ -314,7 +322,7 @@ From Visual Scripting, `MConstraintStatics` switches a joint on and off, re-poin
 
 ## Follow a route
 
-Add a `RouteFollower` component next to a Kinematic rigid body to carry it along waypoints: a crawler on a gantry, a patrol cart, an elevator. The body is moved through its transform each fixed step, so what stands on it rides along and contacts stay correct.
+Add a `RouteFollower` component next to a Kinematic rigid body to carry it along waypoints: a crawler on a gantry, a patrol cart, an elevator. The follower writes the body's transform once per frame, and the physics system spreads that frame's motion evenly over the fixed steps the frame runs, so a platform covers exactly its distance however low the frame rate is, and what stands on it rides along without jitter.
 
 | Field | Effect |
 | --- | --- |
@@ -446,7 +454,7 @@ From Visual Scripting or C++, `MPhysicsInteractableStatics` opens and closes doo
 
 ## Simulation level of detail
 
-When the scene has a focus point (the main camera by default), dynamic bodies farther than `p.LODSleepRadius` (150 m) are put to sleep and stay asleep until the focus comes back within `p.LODWakeRadius` (120 m). Bodies that were already asleep are left alone. `p.LOD 0` turns this off. Set the focus yourself with `PhysicsSystem::SetSimulationFocus`. <Source symbol="PhysicsSystem::SetSimulationFocus" />
+The scene keeps a set of interest points: the main camera, the local player's pawn and every streaming source (the host adds one to each networked player's pawn). Dynamic bodies farther than `p.LODSleepRadius` (150 m) from every interest point are put to sleep, and stay asleep until some interest point comes back within `p.LODWakeRadius` (120 m). On a listen server this keeps the bodies around a remote player simulating however far the host's camera is. Bodies that were already asleep are left alone. `p.LOD 0` turns this off. Register your own point with `PhysicsSystem::SetSimulationInterest(owner, position, radiusScale)` and remove it with `RemoveSimulationInterest(owner)`; `SetSimulationFocus` sets the camera's point. <Source symbol="PhysicsSystem::SetSimulationFocus" />
 
 ## Snapshots, rollback and replication
 
