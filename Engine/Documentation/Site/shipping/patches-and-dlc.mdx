@@ -5,7 +5,7 @@ order: 6
 sources:
   - Engine/Source/Gameplay/AssetSystem/Api/AssetSystem/DlcManager.h
   - Engine/Source/Platform/Filesystem/Api/Filesystem/PackagePaks.h
-verifiedAt: 1fd6d4508
+verifiedAt: 163add364
 ---
 
 A released game changes after launch. Mowo gives you three tools for that: **binary patches** that turn one installed package into the next, **content chunks** that split the base game into separately deliverable archives, and **DLC** packs that mount over the base game when the player owns them.
@@ -55,7 +55,28 @@ To keep an update small, record each version with `mbt package --release` and pa
 
 ## Patch paks
 
-For a content-only update you can ship one small archive of the changed files instead. A pak whose descriptor says `kind` `patch` mounts at priority 205, above the base content, in its `order`. Name a hand-packed one `Patch.<version>.meaf` <Source path="Engine/Source/Platform/Filesystem/Api/Filesystem/PackagePaks.h" />. Build one with `MeafBuilder create`, using the same `Assets/...` keys as the base.
+For a content-only update you can ship one small archive of the changed files instead. A pak whose descriptor says `kind` `patch` mounts at priority 205, above the base content, in its `order`. A hand-packed one must carry that descriptor: the game mounts by descriptor and never reads a file name, so **a patch pak without a descriptor no longer mounts**, whatever it is called or where it sits in `Packs/`. `MeafBuilder create` needs the descriptor as a `__pak.mdf` entry, which a pack list gives it. First the descriptor, a text file (`order` is higher for a newer patch):
+
+```text title="patch.descriptor"
+MowoPak {
+    kind: "patch"
+    mount: ""
+    order: 2
+}
+```
+
+Then a pack list of tab-separated `<file on disk>`, flag and key columns, the descriptor on the `P` flag under the reserved key:
+
+```text title="patch.list"
+D:/Hotfix/Hero.mtex	-	Assets/Characters/Hero.mtex
+D:/Hotfix/patch.descriptor	P	__pak.mdf
+```
+
+```powershell
+MeafBuilder create -o <Product>.Data/Packs/<any-name>.meaf -i D:/Hotfix -f patch.list -c default -q
+```
+
+Use the same `Assets/...` keys as the base, and copy the archive into `<Product>.Data/Packs/` under any file name (a UUID keeps it in line with the others). `mbt package --release <version> --based-on <older> --patch-out <dir>` writes the patch pak for you, with the descriptor and an order derived from the version, and a `Patch.<version>.report.json` beside it listing each changed pak by its readable name and file. The order is `(((major*1000 + minor)*1000 + patch)*10 + build)*2`, plus 1 for a release and 0 for a pre-release, so `1.2.0-beta.1` mounts below `1.2.0`; an unparsable version warns and gets order 1.
 
 ## Content chunks
 
@@ -87,7 +108,7 @@ The manifest can also be generated from primary asset rules in `Config/DefaultGa
 
 **The partition rule.** Every cooked file lands in exactly one archive. A file reached by several chunks goes to the lowest-numbered one, and a file reached by none goes to chunk 0. So chunk 0 is self-contained, and a higher chunk never holds a file a lower one needs. Cooked texture and mesh derivatives follow their source.
 
-In a package, every chunk becomes a hash-named pak whose descriptor carries the chunk id as its `order`. The chunk report, `<Product>-chunks.json`, is written beside the package folder and lists each chunk's archive, size and keys. It is the package's content identity: the `buildId` in `BuildInfo.json` is a hash of it.
+In a package, every chunk becomes an opaque UUID-named pak whose descriptor carries the chunk id as its `order`. The chunk report, `<Product>-chunks.json`, is written beside the package folder and lists each chunk's archive, size and keys. It is the package's content identity: the `buildId` in `BuildInfo.json` is a hash of it.
 
 A missing chunk archive is not an error at runtime. Its keys do not resolve, which is what an optional download looks like before it finishes.
 
@@ -107,7 +128,7 @@ DLC is an ordinary content Feature or Kit in your project's `Features/` or `Kits
 ```
 
 - `"dlc": true` keeps the Feature or Kit's content out of the base cook.
-- `"version"` is the DLC's own version, used in its zip name and `Dlc.<Name>.json`.
+- `"version"` is the DLC's own version, used in its zip name.
 - `"minBaseBuild"` optionally names the exact base `buildId` the DLC requires. Empty accepts any base build.
 - `"storeIds.steamAppId"` is the Steam DLC app id.
 
@@ -126,19 +147,19 @@ Package the base game first, then the DLC against it:
 
 ```text
 <base package>/<Product>.Data/Packs/
-  Dlc.SwampExpansion.meaf
-  Dlc.SwampExpansion.json
+  <uuid>.meaf
+  <uuid>.json
 ```
 
-The `.json` carries the name, version, a `buildId` for the DLC, `minBaseBuild`, a content hash, the archive name and the store ids. A `<Name>-<version>-DLC.zip` lands beside the base package. It unzips straight into a package root, which is also the layout of a Steam DLC depot rooted at the install folder.
+The two share one opaque stem. The `.json` carries `"kind": "dlc"` (how the game tells it from any other JSON in the folder), the name, version, a `buildId` for the DLC, `minBaseBuild`, a content hash, the archive name and the store ids. A `<Name>-<version>-DLC.zip` lands beside the base package. It unzips straight into a package root, which is also the layout of a Steam DLC depot rooted at the install folder.
 
 ### How the game finds and gates DLC
 
-After the base archives mount, the game scans `Packs/Dlc.*.json` with <Source symbol="FDlcManager" />:
+After the base archives mount, the game scans the JSON files in `Packs/` for `"kind": "dlc"` with <Source symbol="FDlcManager" />:
 
 1. `minBaseBuild` is checked against the package's `buildId`. A mismatch is refused with a logged reason; a development build (`buildId` `dev`) accepts anything.
 2. An entitlement policy decides ownership. The default, `FLocalDlcEntitlement`, treats a present archive as owned, which suits DRM-free releases and stores that install only owned DLC. `FSteamDlcEntitlement` asks Steam by `storeIds.steamAppId` and falls back to the file check without Steam; install it, or a policy of your own, with `FDlcManager::Get().SetEntitlement(...)` before content mounts.
-3. An unsigned DLC archive is hashed and must match the content hash in `Dlc.<Name>.json`, so a truncated download mounts nothing. A signed archive already proves its bytes when it loads.
+3. An unsigned DLC archive is hashed and must match the content hash in its JSON, so a truncated download mounts nothing. A signed archive already proves its bytes when it loads.
 4. Granted DLC mounts at priority 210.
 5. The DLC's own entries in the asset registry (the archive carries `Features/<Name>/AssetRegistry.mdfb` (`Kits/<Name>/` for a Kit), staged by `mbt package --dlc`) are added to the live registry, so UUID- and path-routed loads find DLC-only assets. Unmounting removes them and restores any base entry a DLC entry replaced.
 6. `FDlcManager::Get().OnDlcMounted()` broadcasts each mounted DLC's name, so you can refresh menus or unlock content.
@@ -154,7 +175,7 @@ In multiplayer, the join handshake carries the client's `buildId` and a hash of 
 
 ### Steam depots for chunks and DLC
 
-Map chunk 0 and the binaries to the base depot, each optional chunk's pak to its own depot, and each `Dlc.<Name>` pair in `<Product>.Data/Packs/` to the depot of its DLC app. Everything installs into the same root, and the game mounts whatever the store installed. Use the same app id in the Feature or Kit's `storeIds.steamAppId` so the Steam entitlement check matches the depot.
+Map chunk 0 and the binaries to the base depot, each optional chunk's pak to its own depot, and each DLC's archive and JSON pair in `<Product>.Data/Packs/` to the depot of its DLC app. The files have opaque names, so look them up in `<Product>-paks.json` beside the package (the DLC build adds its entry from the base product name). Everything installs into the same root, and the game mounts whatever the store installed. Use the same app id in the Feature or Kit's `storeIds.steamAppId` so the Steam entitlement check matches the depot.
 
 ## Beta, private channels and rollbacks in the Mowo Games Launcher
 
