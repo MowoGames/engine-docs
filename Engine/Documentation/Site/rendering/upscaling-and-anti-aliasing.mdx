@@ -11,8 +11,9 @@ sources:
   - Engine/Source/RHI/RHI/Api/RHI/VendorCapabilityProbe.h
   - Engine/Source/RHI/RHI/Api/RHI/RendererAPI.h
   - Engine/Source/Render/Renderer/Api/Renderer/RenderFrameData.h
+  - Engine/Source/Render/Renderer/Api/Renderer/AntiAliasingResolve.h
   - Engine/Source/Gameplay/SceneRenderer/Api/Renderer/SceneRenderer.h
-verifiedAt: 9ac3da107
+verifiedAt: 1c61d8908
 ---
 
 Mowo can render at a lower internal resolution and reconstruct the output with a temporal upscaler, or render at native resolution and resolve aliasing with TAA or FXAA. One cvar, `r.Upscaler`, picks the method; `r.UpscalerQuality` picks the render resolution, or Auto upscaling (`r.Upscaler.AutoQuality`) picks it from the output resolution.
@@ -188,7 +189,25 @@ Mowo::IConsoleManager::Get().SetByName("r.UpscalerQuality", std::to_string(stati
 
 ## The scene's AA setting
 
-Each scene also has an anti-aliasing mode, `AntiAliasingMode`: None, FXAA (the default), TAA or SMAA. It is a fallback: an active upscaler owns anti-aliasing, including the TAA the auto-tier picks at Native, and the scene setting is then ignored. FXAA and SMAA run only when no temporal resolve runs that frame. In practice the scene mode applies only while `r.Upscaler` is **Off** (0) or **Spatial** (FSR 1). Under every other value, Auto included, World Settings and the Volume Profile editor grey the mode out (hover shows why) and show a line under it naming the upscaler that overrides it, for example *Overridden: the Auto upscaler (TSR) resolves anti-aliasing*.
+Each scene also has an anti-aliasing mode, `AntiAliasingMode`: None, FXAA (the default), TAA or SMAA. It is a fallback: an active upscaler owns anti-aliasing, including the TAA the auto-tier picks at Native, and the scene setting is then ignored. FXAA and SMAA run only when no temporal resolve runs that frame. In practice the scene mode applies only while `r.Upscaler` is **Off** (0) or **Spatial** (FSR 1). Under every other value, Auto included, World Settings greys the mode out (hover shows why) and shows a line under it naming the upscaler that overrides it, for example *Overridden: the Auto upscaler (TSR) resolves anti-aliasing*.
+
+### Override anti-aliasing in a volume
+
+A post-process volume can override the method where the camera is, as in Unreal: tick **Override Anti-Aliasing** on its Volume component and pick the **Anti-Aliasing Method** (None, FXAA, TAA or SMAA). The method is greyed until the checkbox is on. A Volume Profile asset's **Anti-Aliasing Mode** slot does the same; the component's checkbox wins over its profile's slot. The method is discrete, so the highest-priority volume at half weight or more decides, and it is saved with the level and undone like any other Details edit (`FAntiAliasingResolve` in `Renderer/AntiAliasingResolve.h`).
+
+Who resolves a frame, from the top:
+
+| Situation | What resolves |
+|---|---|
+| An upscaler somebody chose is temporal: Project Settings, the player's options menu, the console, `--cvar`, code or the viewport's **Upscaling** menu set `r.Upscaler` to TAA, TSR, FSR, DLSS, XeSS or MetalFX | That upscaler, in every volume. The volume's method is greyed with the reason. |
+| The quality tier picked the upscaler (`r.Upscaler -1`, the default) and a volume overrides None, FXAA or SMAA | The volume's method. The upscaler is suspended while the camera is in the volume: no jitter and no motion-vector resolve. The main view renders at the dynamic-resolution ceiling (`r.DynamicRes.MaxScale`, full resolution by default) instead of the upscaler's fraction, because nothing upsamples it any more; the render targets are already output-sized, so entering the volume reallocates nothing. Dynamic resolution holds the ceiling inside the volume. On leaving, the upscaler's render scale comes back and its first resolve starts a new history. Secondary views (split screen, captures) keep their own render scale. |
+| The tier picked the upscaler and a volume overrides TAA | The upscaler: the tier's pick already is the engine's temporal anti-aliasing (TSR below native, TAA at native). |
+| The tier picked the upscaler and no volume overrides | The upscaler, as before. |
+| `r.Upscaler` is Off or FSR 1 | The volume's method, else the scene's mode. |
+
+Only a value the player actually set in the options menu counts as their choice. A fresh profile, or a row the player never touched, leaves `r.Upscaler` to the quality tier, so volumes still apply on a new install.
+
+The mobile path, the path tracer and buffer visualisation views apply their own limits on top. The rule keeps a player's choice of DLSS in every room while letting a level designer turn the temporal resolve off where it does harm, for example SMAA over a UI-heavy terminal or a stylised interior.
 
 ### SMAA
 

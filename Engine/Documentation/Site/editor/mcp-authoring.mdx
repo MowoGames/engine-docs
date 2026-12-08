@@ -5,7 +5,7 @@ description: Create and edit assets, material graphs, Visual Scripting graphs, p
 order: 25
 sources:
   - Engine/Source/Editor/EditorFramework/Api/EditorFramework/McpServer.h
-verifiedAt: 65e34cc4a
+verifiedAt: d8fdd1b40
 ---
 
 The [MCP server](/docs/editor/mcp-server/) lets an AI agent drive the editor. These tools are the authoring half: with them an agent can make the assets of a game, not only place actors. Every tool changes the same files and registry the Asset Browser does, so the sidecar that carries an asset's id, redirectors, delete safety and hot reload all behave as they do for a person.
@@ -102,9 +102,107 @@ The other operations are `remove_node`, `disconnect` (by `link`, or `to` and `sl
 | `vs_remove_node` | Edit | Removes a node, clears the links to it and shifts later indices down |
 | `vs_connect`, `vs_disconnect` | Edit | Exec wires (`next`, `else`, list index) and data wires (`input`) |
 | `vs_set_pin_default` | Edit | The constant on an input pin |
+| `vs_set_variable` | Edit | Adds, changes or removes a variable (`value` picks its type, `replicated`); removal is refused while a node names it |
 | `vs_compile` | Read | The load-time checks: dangling links, unresolved function calls; an empty list means the class loads |
 
 Graphs are addressed as `event:BeginPlay`, `function:Double` or `macro:Name`. Node kinds are the names `vs_node_kinds` lists, and a call node names a reflected function (`visual_script_nodes` lists them).
+
+`vs_diff` compares two class files (`before` and `after`) and lists what was added, removed and changed, by member and by node. `vs_merge` is the three-way form: with `base`, `ours` and `theirs` it applies both sides' changes and answers the collisions with a `key` each. Settle them with `picks` (`{key: "ours" | "theirs"}`); `write` saves the result over `output` (default: ours) and is refused with `conflicts_open` while a collision has no pick.
+
+## Building a whole game
+
+Everything a small game needs can be done through the tools; none of it needs the editor window. Access is Edit unless a row says otherwise.
+
+| Step | Tools |
+| --- | --- |
+| Project and template | `project_info` (Read), `project_templates` (Read), `project_create` (Full: a new project from a template into an absolute, empty folder; the session stays on the project it started with, so reconnect to work in the new one) |
+| Features | `feature_list` (Read), `feature_set_enabled` (Full; reports what needs a restart) |
+| Import and import options | `import_asset`, `asset_import_get` (Read), `asset_import_set` (the settings of a texture, model or audio asset, reimported unless `reimport` is false) |
+| Levels, actors, components | `new_level`, `open_level`, `save_level`, `spawn_actor`, `actor_rename`, `actor_reparent`, `actor_duplicate`, `component_add`, `component_remove`, `set_property`, `get_property` |
+| Grouped undo | `transaction_begin`, `transaction_end`, `transaction_cancel` group the edits in between into one undo step; `undo`, `redo` |
+| Materials | `material_create`, `material_graph_edit`, `material_assign` |
+| Visual Scripting | `vs_create_graph`, `vs_set_variable` (add, change or remove a variable, optionally replicated), `vs_add_node`, `vs_connect`, `vs_compile` |
+| C++ gameplay | `cpp_new_class` (runs `mbt newclass` from a preset such as Actor, Pawn, Character, GameMode, PlayerController, ActorComponent), `compile_game_module`, `compile_status`, `message_log` (Read: the Message Log with severity, category and a cursor; C++ and Visual Script compile errors land in its CppCompile and VisualScriptCompile categories) |
+| Game mode, pawn, controller, player start | `spawn_actor` with `APlayerStart`, `set_property` on the level's Game Mode settings, a Visual Script or C++ class for each role |
+| UI and HUD | `ui_widget_types` (Read), `asset_create` type `ui_document`, `asset_add_node`, `asset_set_property` |
+| Input | `asset_create` types `input_action` and `input_mapping_context` |
+| Audio, physics, animation, particles | `asset_create`, `asset_add_node`, `component_add` and `set_property` on the component |
+| Lighting, sky, post, volumes, navigation | `spawn_actor`, `set_property`, `navmesh_build` (async; returns when the bake has ended) |
+| Save games | `savegame_list` (Read), `savegame_delete` (Full) |
+| Localization | `localization_list`, `localization_get` (Read), `localization_set` (a key, or remove it), `localization_gather` (Edit: runs `mbt localize extract`) |
+| Project settings and plugins | `settings_get`, `settings_set`, `feature_set_enabled` |
+| Playing | `pie_start`, `viewport_pie_input`, `wait_frames`, `pie_call` (calls a reflected function in the play world), `screenshot`, `read_log`, `pie_stop` |
+| Checking | `assert_property`, `assert_actor` (Read; fail with `assertion_failed` and the actual value, so `tool_batch` stops there), `run_tests` |
+| Cook and package | `package_project` (Full: runs `mbt package`, returns when it ends with the tail of its output) |
+| Source control | `source_control_status` (Read), `source_control_commit` (Full: stages the paths you name and commits; never pushes; Git only) |
+
+Paths are confined to the project, process tools run without a shell and take bounded arguments, and every text a tool accepts has a length limit. A tool that edits an actor goes through the editor's transaction path, so `undo` steps it back.
+
+### Recipe: a playable level from an empty project
+
+1. `new_level`, then `spawn_actor` class `APlayerStart`. To use the game framework (player controller, pawn, local players), name a game mode: `set_property` `Environment.game_mode` `AGameMode`. A level and project with no game mode play without it.
+2. `vs_create_graph` a `Assets/Scripts/Pickup.vscript`, `vs_set_variable` `Collected`, `vs_add_node` kind `setvar` with `after` on node 0, and check `vs_compile` is `ok`. Every vs_ edit that saves the class also registers it in the running editor, so the class can be spawned at once.
+3. `spawn_actor` class `Pickup` named `Pickup1`.
+4. `asset_create` a `Assets/UI/PickupHud.ui` of type `ui_document` and add widgets with `asset_add_node` (types from `ui_widget_types`).
+5. `material_create` `Assets/Materials/Gold.mat`; inside `transaction_begin` / `transaction_end`, `component_add` a `MeshRenderer` to the pickup and `material_assign` the material, so one `undo` removes both.
+6. `pie_start`, `viewport_pie_input` a key press, `wait_frames`, `assert_actor` and `assert_property` on `Transform.position`, then `pie_stop`.
+
+The `editor-mcp-game` test (`MowoEditorTests -tc=editor-mcp-game`) runs exactly this against the real editor.
+
+## Weather, world, streaming and accessibility
+
+Most of these features are set on a component or a project setting, so the tools write those: one undo step for a component, and the project configuration (not undoable) for a setting. A value out of range refuses the whole call.
+
+| Tool | Access | What it does |
+| --- | --- | --- |
+| `weather_presets`, `weather_set` | Read, Edit | The presets, and the level's Weather actor: preset, transition time, wind, rain and snow, and a `schedule` of `{hour, preset}` entries |
+| `wind_source_set` | Edit | A local wind source on an actor: kind, radius, strength and a height band (`height_range`, `height_fade`) |
+| `ui_marker_set` | Edit | The HUD marker on an actor: label, icon, colour, minimap and compass flags, distance limits |
+| `ui_world_widget_set`, `ui_widget_set` | Edit | A `.ui` document hung in the world on an actor, or mounted on the screen |
+| `hud_configure` | Edit | The minimap (including the top-down capture) and the compass, written as calls on a class's BeginPlay chain |
+| `streaming_source_set` | Edit | An actor the world streams around |
+| `streaming_settings` | Edit | Load, keep-alive and unload radii, concurrent loads, memory budget and `unload_grace_frames` |
+| `streaming_budgets` | Read | What the quality auto-tier has budgeted for streaming |
+| `net_relevancy_set` | Edit | Relevancy filtering, the default cull distance and the grid `cell_size` |
+| `net_class_cull_distance` | Edit | `net_cull_distance` on every actor of a class, as one undo step |
+| `split_screen_setup`, `split_screen_reset` | Edit | One camera per local player (1 to 4) tiled by a layout; reset puts one full-screen view back. A run's player count is `--players=N` |
+| `lidar_preset_create`, `lidar_preset_get`, `lidar_preset_set`, `lidar_preset_apply` | Edit, Read | A `.lidarscanner` preset clamped to the scanner's ranges, its problems and preview line, and the preset written onto an actor's scanner |
+| `terrain_plan_import`, `terrain_import` | Read, Edit | The tile layout a heightmap import would use and the limits; then the import: into the terrain actor `target` (placed when the level has none), as one terrain when it fits and as a tile grid when it does not. A GeoTIFF DEM supplies the world size and height range (`size`, `height_scale` and `height_offset` override them). Answers when the last tile is placed |
+| `ui_accessibility_tree` | Read | The accessibility tree of the editor's windows: role, name, description, value, state and bounds |
+| `ui_announce` | Edit | Speaks a text to the screen reader, `polite` or `assertive` |
+
+## Sequences
+
+A sequence (`.seq`) is the timeline of a cutscene: the actors it drives, and what each does over time. `sequence_edit` builds one without the Sequencer window; `sequence_read` answers it.
+
+| Tool | Access | What it does |
+| --- | --- | --- |
+| `sequence_read` | Read | Frame rate, playback range, the bindings with their transform, visibility, material and property keys and skeletal clip, the camera cuts, event keys, audio tracks and the fade |
+| `sequence_edit` | Edit | `ops` in order, written only when all apply (`create` makes the file): `set`, `bind` and `unbind` an actor, `add_track` and `remove_track` (transform, visibility, material, property, skeletal, camera cut, event, fade, audio), `add_key`, `move_key` and `remove_key` by frame, `add_cut`, `remove_cut`, `add_audio_clip` and `remove_audio_clip` |
+| `sequence_play` | Edit | In a running Play session: play an actor's SequencePlayer (or a `.seq` path), then pause, resume, stop, skip or set the time. Answers whether it plays and its clock |
+
+A binding is the name of a level actor, or a spawnable made when the sequence starts. A frame is a whole number, a key on an occupied frame is replaced by `add_key` and refused by `move_key`, and a value of the wrong shape (a vector for a scalar property) refuses the whole batch.
+
+## Checking runtime features in Play
+
+Some features have no saved setting: the minimap and compass live on the HUD, local players on the host, and per-class cull distance on the replication manager. The authoring tools above set up what a project can keep (`hud_configure`, `split_screen_setup`, the actors' `net_cull_distance`); these act on the running Play session, so an agent can change the feature and read back what the engine does. Nothing here is saved, and each answers `pie_not_running` outside Play.
+
+| Tool | Access | What it does |
+| --- | --- | --- |
+| `pie_hud_state`, `pie_hud_set` | Read, Edit | The live HUD: the minimap (size, world radius, rotation, corner, top-down capture, focus), the compass and every marker. `pie_hud_set` changes any of them after checking every value |
+| `pie_local_players` | Read | Each local player's controller, pawn, camera and screen pane |
+| `pie_local_player_add`, `pie_local_player_remove` | Edit | Add a player (up to 4: the game mode spawns the controller, pawn and player state) and split the screen; remove one and re-split. The first player stays |
+| `pie_net_state`, `pie_net_set` | Read, Edit | The replication manager's default cull distance, relevancy cell size, replicated object count and per-prefab cull distances; `pie_net_set` changes them. Every Play world carries a replication manager, so a single-player session answers too, with nothing replicated |
+
+## Importing sources
+
+| Tool | Access | What it does |
+| --- | --- | --- |
+| `import_model` | Edit | A model (FBX, glTF, OBJ, USD, Alembic `.abc`) through the headless importer, so a translator an enabled Feature registers claims its extension; answers the packages written and the importer's warnings |
+| `vdb_bake` | Edit | A numbered OpenVDB run into one streamable `.vcache`, the `vdb.Bake` command; runs in the background and answers with the frame count |
+| `heightmap_info` | Read | A heightmap's size and bit depth and, for a GeoTIFF DEM, its elevation range, ground spacing, CRS and the terrain settings that follow |
+
+`source` is a path in the project, or one `import_asset` accepts (Downloads, the temp folder, anywhere at Full access).
 
 ## Project settings
 
@@ -145,6 +243,47 @@ UI documents, sequences, animation graphs, particle systems and every other text
 
 A node is addressed by a path of segments joined with `/`: `Type`, `Type:Name`, `Type#N` (the Nth of that type) or `#N`. For a UI document, `Widget:Root/Button:Play` is the Play button under Root. Values are booleans, numbers, strings, vectors as arrays, and `{"asset": "..."}`, `{"enum": "..."}`, `{"uuid": "..."}`. A value takes the type the property already has, so a string stays an enum and an integer stays an integer or a float as it was.
 
+### Moving, copying and binding
+
+Structure is more than properties: order matters in a widget tree and in a state list. These two work on any text asset, and the UI pair on a `.ui` document.
+
+| Tool | Access | What it does |
+| --- | --- | --- |
+| `asset_move_node` | Edit | Puts a node at an `index` among its siblings, or under another `parent` (a node cannot go under itself) |
+| `asset_duplicate_node` | Edit | Copies a node with its children next to the original, under a new `name` no sibling has |
+| `ui_set_binding` | Edit | Binds a widget `property` to a view-model `source` (with `mode`, `format`, `converter`); binding the property again replaces it, `remove` deletes it |
+| `ui_expose_variable` | Edit | Exposes a widget property under a `name` so a Visual Script or a parent document sets it; the target widget must exist |
+
+### Particles, sound and animation blending
+
+Each of these opens the asset, applies the ops in order and writes only when all of them apply and the result still loads. Reads return what the writer needs, including the index or id every op names.
+
+| Tool | Access | What it does |
+| --- | --- | --- |
+| `particle_module_types` | Read | The module types a particle system takes, with their default properties |
+| `particle_add_module`, `particle_remove_module` | Edit | A module on a `.particle` system with overridden `properties`; removal is by type |
+| `vfx_graph_read`, `vfx_graph_edit` | Read, Edit | A `.vfx` graph: emitters and their nodes. Ops: add, rename and remove an emitter, add, set and remove a node, connect, disconnect. One settings node per graph |
+| `blend_space_read`, `blend_space_edit` | Read, Edit | A `.mblendspace`: 1D or 2D, the parameter names, the axis range and the samples (kept sorted). `create` makes the file |
+| `cue_graph_read`, `cue_graph_edit` | Read, Edit | A sound cue graph: nodes, links, the output and the cue's settings. Connecting is refused when it would close a loop, and a graph has exactly one Output |
+| `mix_snapshot_read`, `mix_snapshot_edit` | Read, Edit | A mix snapshot: per-bus levels, priority and blend times |
+
+`anim_controller_edit` also removes states (with the transitions into them), rewrites a transition by its `index` in `anim_controller_read`, removes transitions and removes parameters.
+
+### What each asset kind uses
+
+| Asset | Structural tools | Generic tools still fit for |
+| --- | --- | --- |
+| Material | `material_graph_edit`, `material_set_param` | |
+| Animation controller | `anim_controller_edit` | |
+| Blend space | `blend_space_edit` | |
+| Particle system | `particle_add_module`, `particle_remove_module` | Emitter properties |
+| VFX graph | `vfx_graph_edit` | |
+| UI document | `asset_add_node`, `asset_move_node`, `asset_duplicate_node`, `ui_set_binding`, `ui_expose_variable` | Widget properties |
+| Input | `input_mapping_add`, `input_action_set` | |
+| Sound cue, mix snapshot | `cue_graph_edit`, `mix_snapshot_edit` | |
+| Visual Script | `vs_*`, `vs_diff`, `vs_merge` | |
+| Sequence | `sequence_edit` | |
+
 <Callout type="note">
-Sequencer tracks, UI designer widgets and the other graph-shaped assets have no dedicated verbs yet. The generic tools above cover them, and the editor validates the document when it reloads. Levels are not text assets here: use the level tools.
+Levels are not text assets here: use the level tools.
 </Callout>

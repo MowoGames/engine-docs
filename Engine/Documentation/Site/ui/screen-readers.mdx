@@ -1,0 +1,85 @@
+---
+title: Screen readers
+sidebarTitle: Screen readers
+description: How game UI is exposed to screen readers such as Narrator and NVDA, how widgets get roles and names, and how to announce events like an updated objective.
+order: 8
+sources:
+  - Engine/Source/UI/Miri/Api/Miri/Accessibility/CMiriAccessibility.h
+  - Engine/Source/UI/Miri/Api/Miri/Accessibility/CMiriAccessibilityTree.h
+  - Engine/Source/UI/Miri/Api/Miri/Framework/MWidget.h
+  - Engine/Source/Gameplay/MiriGraphics/Api/MiriGraphics/Statics/MUIStatics.h
+  - Engine/Source/Platform/Platform/Api/Platform/PlatformScreenReader.h
+verifiedAt: 6967790a0
+---
+
+A player who uses a screen reader hears the UI instead of seeing it. Miri builds an **accessibility tree** from the widgets on screen and hands it to the operating system. On Windows that is UI Automation, which Narrator, NVDA and JAWS read. There is nothing to switch on: the bridge attaches to the game window at startup and does its work while a screen reader is running.
+
+<Callout type="note">
+Windows is the only platform with a bridge today. On macOS and Linux `FPlatformScreenReader::IsSupported()` is false, announcements are dropped and the window exposes nothing inside it. The interface the platforms implement is small (publish a tree, raise focus, announce), so VoiceOver and AT-SPI bridges can follow without touching widgets <Source path="Engine/Source/Platform/Platform/Api/Platform/PlatformScreenReader.h" />.
+</Callout>
+
+## What a screen reader sees
+
+Each widget with a role, or with an accessible label, becomes one element. Every other widget (a layout box, a border) is transparent: its children attach to the nearest element above it. The tree follows reading order, and what is not visible is not in it: a collapsed section or a closed menu is not read.
+
+| Widget | Role | State the reader gets |
+|---|---|---|
+| `MButton`, `MHyperlink` | Button, link | Name from its label |
+| `MCheckBox`, `MToggleSwitch` | Check box | On, off or mixed (Toggle pattern) |
+| `MRadioButton` | Radio button | Selected or not (Selection pattern) |
+| `MSlider` | Slider | Minimum, maximum and value (Range pattern) |
+| `MProgressBar` | Progress bar | 0 to 100, also spoken as `50%` |
+| `MExpandableArea` | Button | Expanded or collapsed (Expand/Collapse pattern) |
+| `MEditableTextBox`, `MSearchBox`, multi-line box | Edit | The text (Value pattern); a password never leaves the box |
+| `MNumericField` | Spin button | The number with its units |
+| `MTextBlock` | Text | The text |
+| A container with an accessible label | Group | Its name, with its children inside |
+
+A control is one element: the text inside a button names the button and is not read again as a child. Lists, menus, tab lists, trees, dialogs and groups keep their children.
+
+A screen reader can also act: pressing its "activate" command on a button invokes the widget's own accept, the same as a gamepad's accept, and moving its cursor to a control focuses it. Toggling a check box, expanding a section and selecting a radio button go through the same path.
+
+## Name controls well
+
+The name is the first thing read. In order, Miri uses:
+
+1. The accessible label you set.
+2. The first text found inside the widget.
+3. The tooltip, which is what names an icon-only button.
+
+An icon button with no label and no tooltip is read as "button". Set a label on anything a sighted player recognises by its picture:
+
+```cpp title="CloseButton.cpp" wrap
+#include <Miri/Core/CText.h>
+#include <Miri/Widgets/MButton.h>
+
+void LabelClose(Miri::MButton& closeButton) {
+	closeButton.SetAccessibleLabel(Miri::CText::FromString("Close"));
+}
+```
+
+In a `.ui` file the label comes from the node's text or tooltip props; localize them like any other string (see [Localization](/docs/ui/localization/)). A custom widget reports its own role and state by overriding `GetAccessibleRole`, `GetAccessibleValue` and `GetAccessibleState` on `MWidget` <Source path="Engine/Source/UI/Miri/Api/Miri/Framework/MWidget.h" />.
+
+## Announcements
+
+Some things change without focus moving: an objective updates, an item is picked up, a timer runs low. Announce them:
+
+```cpp title="Objective.cpp" wrap
+#include <Miri/Accessibility/CMiriAccessibility.h>
+
+void OnObjectiveUpdated() {
+	Miri::CMiriAccessibilityManager::Get().Announce("Objective updated: find the lighthouse key");
+}
+```
+
+A polite announcement (the default) is queued behind what the reader is saying. Pass `EUrgency::Assertive` for what the player has to hear now; it interrupts. From Visual Scripting, call `AnnounceToScreenReader` on `MUIStatics` with the text and an interrupt flag <Source symbol="MUIStatics" />. The text is yours to localize. With no screen reader attached the call does nothing, so gameplay can announce unconditionally.
+
+Keep announcements short and rare. Announce results, not progress: "Level saved", not every percent of the save.
+
+## Keyboard and gamepad
+
+A screen reader user also navigates with the keyboard or a gamepad, so everything they reach must take focus. Controls that can be activated report themselves as focusable, and the focused control is the one the reader announces. Container-level gamepad navigation (groups, traps, remembered focus) is described in [Widgets and layout](/docs/ui/widgets-and-layout/#focus-groups). The OS preferences for high contrast and reduced motion are read at startup and on window focus; see [Settings and accessibility](/docs/ui/settings-and-accessibility/).
+
+## Check it
+
+Turn on Narrator (<Kbd>Win</Kbd> + <Kbd>Ctrl</Kbd> + <Kbd>Enter</Kbd>), start the game and move through each screen with Tab or the gamepad. Every control should be announced with a name, a role and its state, and nothing hidden should be read. The Accessibility Insights tool shows the same tree the reader gets, element by element.

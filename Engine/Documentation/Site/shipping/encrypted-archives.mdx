@@ -11,7 +11,7 @@ sources:
   - Engine/Source/Platform/Filesystem/Api/Filesystem/FModuleSignature.h
   - Engine/Source/Platform/Filesystem/Api/Filesystem/ProjectCryptoSettings.h
   - Engine/Source/Platform/Filesystem/Api/Filesystem/PackagePaks.h
-verifiedAt: 1fd6d4508
+verifiedAt: 6967790a0
 ---
 
 Every archive in a package is a **MEAF** file (`.meaf`). MEAF compresses each entry, and can also encrypt the archive's table of contents and payloads and sign the whole archive. With the same signing key, the packager also signs every module the game loads. Encryption keeps casual extraction tools out of your content. Signing lets the game refuse an archive or a DLL someone has swapped or modified.
@@ -31,7 +31,7 @@ EncryptionKey=<64 hex digits>
 SigningPublicKey=<64 hex digits>
 ```
 
-The file holds the XChaCha20 encryption key and the EdDSA signing **public** key. The signing **private** key is never in it. That key signs everything a release game trusts (its archives, its modules, trusted mods and live-ops config), so anyone who could read the repository could sign a trojan with it. It lives in one of two places:
+The file holds the XChaCha20 encryption key and the signing key's **fingerprint** (the hash of its hybrid public key). The signing **private** key is never in it. That key signs everything a release game trusts (its archives, its modules, trusted mods and live-ops config), so anyone who could read the repository could sign a trojan with it. It lives in one of two places:
 
 | Where | For |
 |---|---|
@@ -94,7 +94,7 @@ With keys, the package gets:
 - **Encrypted content.** The content paks, their chunks and DLC archives. The engine pak and the shader paks stay unencrypted, because the player reads them during startup, but they are signed.
 - **Signed archives.** Every archive in `<Product>.Data/Packs/`, `Config.meaf` included.
 - **Signed modules.** `<Product>.Data/Manifest.json` lists every shipped file with its sha256 and carries one signature, made with the same key.
-- **Keys inside the host.** The game host reserves a key block, and the packager writes the encryption key and the signing public key into the **staged** copy of the host. Each key is split into two random shares under a position mask <Source path="Engine/Source/Platform/Filesystem/Api/Filesystem/EmbeddedCryptoKeys.h" />. `DefaultCrypto.ini` itself is never staged, and the build tree under `Output` never carries a project's keys. Writing the block changes the host's bytes, so on macOS the packager signs the staged host again (ad hoc); Apple silicon refuses to run a binary whose signature no longer matches. Package for macOS on a Mac, or sign the host yourself before it runs.
+- **Keys inside the host.** The game host reserves a key block, and the packager writes the encryption key and the signing key fingerprint into the **staged** copy of the host. Each key is split into two random shares under a position mask <Source path="Engine/Source/Platform/Filesystem/Api/Filesystem/EmbeddedCryptoKeys.h" />. `DefaultCrypto.ini` itself is never staged, and the build tree under `Output` never carries a project's keys. Writing the block changes the host's bytes, so on macOS the packager signs the staged host again (ad hoc); Apple silicon refuses to run a binary whose signature no longer matches. Package for macOS on a Mac, or sign the host yourself before it runs.
 
 The log's `Content protection:` line says what was applied: the key id it encrypted with and the start of the signing public key.
 
@@ -108,7 +108,7 @@ With a signing key present, the host also arms the module gate: checks each modu
 
 1. The header says whether the archive is encrypted and signed, and which key id it uses. An encrypted archive whose key is not registered is not opened, and the log names the missing key id.
 2. The table of contents is decrypted and its nonce recomputed, which rejects a wrong key or an edited table before anything else is read.
-3. The signature over the header, the table and the data section's block hashes is checked. When a signing public key is registered, the archive must be signed by exactly that key.
+3. The signature over the header, the table and the data section's block hashes is checked. When a signing key fingerprint is registered, the archive's envelope must carry exactly that key and all three signatures must verify.
 4. Each block of the data section is hashed the first time a read touches it, so honoring the signature does not mean hashing every pak before the first frame <Source path="Engine/Source/Platform/Filesystem/Api/Filesystem/MEAFFormat.h" />.
 
 The `meaf.Verify` console variable sets payload verification: `-1` (default) picks level 2 for signed archives and 1 otherwise, `0` turns it off, `1` checks each entry's CRC32 on load, `2` also verifies the data section.
@@ -122,7 +122,7 @@ The `meaf.Verify` console variable sets payload verification: `-1` (default) pic
 | Streaming | Large streamable entries are compressed in 256 KiB blocks, so a partial read only decompresses the blocks it touches. |
 | Encryption | XChaCha20 over the table of contents and every payload. The header stays plaintext. |
 | Nonces | Deterministic, from a BLAKE2b digest of the stored bytes, so an unchanged file repacks to identical bytes and patches stay small. |
-| Signing | EdDSA with BLAKE2b (Monocypher's `crypto_eddsa_*`, not RFC 8032 Ed25519) over the header, the stored table and a table of per-block hashes. |
+| Signing | A hybrid signature envelope (Ed25519, ML-DSA-65 and SLH-DSA-SHAKE-192s, all three must verify) over a BLAKE2b-512 digest of the header, the stored table and a table of per-block hashes. The envelope carries the public key and adds 21,677 bytes to a signed archive. |
 
 The packer and the runtime share one implementation of the cryptography, so nonce derivation cannot drift between them <Source path="Engine/Source/Platform/Filesystem/Api/Filesystem/MeafCrypto.h" />. Older archive versions still load.
 

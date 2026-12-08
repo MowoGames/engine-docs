@@ -1,22 +1,26 @@
 ---
 title: Weather and wind
-description: Place a Weather actor to drive one wind and one rain state for foliage, grass, clouds and rain on surfaces, with puddles, cover and rain audio.
+description: Place a Weather actor to drive wind, rain and snow across foliage, particles, cloth, hair and clouds, with presets, a schedule, puddles and snow cover.
 order: 22
 sources:
   - Engine/Source/Gameplay/Game/Api/Game/AWeatherActor.h
   - Engine/Source/Gameplay/Game/Api/Game/MWeatherComponent.h
   - Engine/Source/Gameplay/Game/Api/Game/Components/WeatherComponent.h
   - Engine/Source/Gameplay/Game/Api/Game/Components/VegetationInteractorComponent.h
+  - Engine/Source/Gameplay/Game/Api/Game/Components/WindSourceComponent.h
+  - Engine/Source/Render/Renderer/Api/Renderer/WeatherPresets.h
+  - Engine/Source/Render/Renderer/Api/Renderer/WindSampler.h
+  - Engine/Source/Render/Renderer/Api/Renderer/WindSources.h
   - Engine/Source/Gameplay/Game/Api/Game/WeatherRainAudio.h
   - Engine/Source/Gameplay/Game/Api/Game/Components/TerrainComponent.h
   - Engine/Source/Render/Renderer/Api/Renderer/WeatherSettings.h
   - Engine/Source/Render/Renderer/Api/Renderer/WindField.h
   - Engine/Source/Render/Renderer/Api/Renderer/RainSurface.h
   - Engine/Source/Render/Renderer/Api/Renderer/GpuGrass.h
-verifiedAt: 0e77abe6b
+verifiedAt: 6967790a0
 ---
 
-A **Weather** actor sets the wind and the rain for the whole level. Foliage, grass and clouds bend to the same wind, and rain wets the surfaces it reaches, fills puddles and falls around cover. This page covers the actor, what reads its state, the rain rules, vegetation deflection, the console variables and the limits.
+A **Weather** actor sets the wind, the rain and the snow for the whole level. Foliage, grass, clouds, particles and cloth move in the same wind, and rain wets the surfaces it reaches, fills puddles and falls around cover, while snow settles on whatever faces up. This page covers the actor, presets and the time-of-day schedule, what reads the wind, local wind sources, the rain and snow rules, vegetation deflection, Visual Scripting, the console variables and the limits.
 
 ## Place a Weather actor
 
@@ -30,7 +34,14 @@ Add one Weather actor to the level. It has no visible shape. Its properties set 
 | Wind Direction | 0 to 360 | 0 | The way the air moves, in degrees. 0 blows toward +X and 90 toward +Z |
 | Gustiness | 0 to 1 | 0.4 | 0 is steady air. Higher values send strong gusts across the field |
 | Turbulence | 0 to 1 | 0.3 | Fine, uneven motion on top of the gusts |
-| Rain Intensity | 0 to 1 | 0 | How hard it rains, from drizzle to downpour. 0 is dry |
+| Weather Preset | 0 to 4 | 0 | 0 Custom uses the values in this table. 1 Clear, 2 Rain, 3 Snow and 4 Storm set the precipitation, cloud cover and fog themselves and scale the wind (see [Presets](#presets-and-the-schedule)) |
+| Transition Seconds | 0 to 600 | 30 | How long a change of preset takes to blend |
+| Use Schedule | on or off | off | Picks the preset from the Day Night actor's clock (see [Presets](#presets-and-the-schedule)) |
+| Schedule | text | empty | The schedule, for example `06:00=clear; 14:30=rain; 20=storm` |
+| Rain Intensity | 0 to 1 | 0 | How hard it rains, from drizzle to downpour. 0 is dry. Used when the preset is Custom |
+| Snow Intensity | 0 to 1 | 0 | How hard it snows, from flurries to blizzard. Used when the preset is Custom |
+| Snow Build-up Seconds | 1 to 7200 | 90 | Seconds of steady snow for the ground to reach about 63 percent of the snowfall's cover |
+| Snow Melt Seconds | 1 to 14400 | 900 | The same measure for melting once it stops snowing |
 | Puddle Amount | 0 to 1 | 1 | 0 gives no puddles. 1 fills the basins to their authored level |
 | Wetting Seconds | 1 to 3600 | 45 | Seconds of steady rain for a dry surface to reach about 63 percent wet |
 | Drying Seconds | 1 to 7200 | 240 | The same measure for drying once the rain stops |
@@ -39,19 +50,69 @@ Add one Weather actor to the level. It has no visible shape. Its properties set 
 
 Only the first enabled Weather actor counts. With none placed, the level keeps the older look: the analytic sway from the `r.Wind.*` variables, no rain and dry surfaces. Removing the actor dries the ground at once.
 
-Rain Intensity is the input you change over time. The surfaces lag behind it, as described below.
+Rain Intensity and Snow Intensity are the inputs you change over time. The surfaces lag behind them, as described below.
+
+## Presets and the schedule
+
+A preset is a whole sky in one setting. Pick one in **Weather Preset**, or switch at run time with Visual Scripting. Changing the preset blends from the weather you have now to the new one over **Transition Seconds**, easing in and out, so a storm builds instead of switching on. A level that opens on a preset starts on it with no fade.
+
+| Preset | Precipitation | Wind | Sky |
+|---|---|---|---|
+| Custom | The Rain and Snow Intensity above | Your values | Your sky |
+| Clear | None | Your values | Your sky |
+| Rain | Moderate rain | 1.3 times your speed, at least 0.45 gusty | Heavier clouds, 1.6 times the fog |
+| Snow | Moderate snow | 0.8 times your speed | Heavier clouds, 1.8 times the fog |
+| Storm | Full rain | 2.5 times your speed, at least 0.85 gusty | Full cloud cover, 2.2 times the fog |
+
+A preset scales and floors your wind rather than replacing it, so the heading and the base speed you set still count. It raises the placed Volumetric Cloud actor's coverage but never lowers it, so an overcast sky you authored stays overcast under Clear. It multiplies the placed Exponential Height Fog actor's density. With no cloud or fog actor placed, those two parts have nothing to act on.
+
+### Schedule
+
+Turn on **Use Schedule** and the Day Night actor's clock chooses the preset. Write one `hour=preset` entry per change, separated by semicolons, with hours from 0 to 24 (`6`, `06:00` and `6.5` all work) and presets `clear`, `rain`, `snow` or `storm`:
+
+```
+06:00=clear; 14:30=rain; 20=storm
+```
+
+Each entry holds until the next, and the list wraps past midnight, so the storm above runs from 20:00 until 06:00. Changes blend over Transition Seconds. A line that does not parse is ignored as a whole and the Weather Preset you picked applies. Without a Day Night actor the schedule has no clock and also falls back to the picked preset.
 
 ## Wind
 
 The wind is one field over the whole level. Its gusts travel across the map, so neighbouring plants move out of step and the motion reads as air rather than as a repeated sway. The field is a texture that follows the camera. Its cells are 2 m by default (`r.Wind.Field.CellSize`).
 
-Three things read the field:
+Six things read the field:
 
 - **Foliage** drawn with the foliage wind. This covers the grass and foliage the engine places, and any material with the foliage-wind flag set.
 - **GPU grass**, which bends in the same field and springs back when pushed (see [Vegetation deflection](#vegetation-deflection)).
 - **Clouds.** Raymarched and 2.5D clouds drift with the Weather wind at four times its speed, because the sky layer moves faster than the air at foliage height. If a Volumetric Cloud actor is placed, its own wind is used instead and the Weather wind does not reach the clouds. Raymarched clouds also write their own motion vectors, so temporal upscalers follow them. See [Sky, fog and reflections](/docs/rendering/sky-and-reflections/#sky-atmosphere-and-clouds).
 
-Particles do not read the wind yet. Cloth and hair do not either. The wind reaches only the renderer's foliage, grass and clouds.
+- **Particles** with a **Wind Force** module (see [Particles, cloth and code](#particles-cloth-and-code)).
+- **Cloth**, which drifts and flutters in the same air.
+- **Hair**, set with the groom's **Wind Scale** (see [Particles, cloth and code](#particles-cloth-and-code)). Skinned hair cards also sway in the field when their material turns on hair card sway (see [Materials](/docs/rendering/materials/#hair-card-sway)).
+
+### Local wind sources
+
+Add a **Wind Source** component to an entity for a local gust: a fan, a rotor wash, a blast, a vent. It is a disc on the ground at the entity's position that adds air velocity to the world wind inside it, falling off smoothly to nothing at the rim.
+
+| Property | Range | Default | Meaning |
+|---|---|---|---|
+| Kind | 0 or 1 | 0 | 0 Directional pushes along the entity's forward heading. 1 Radial pushes away from the centre |
+| Radius | 0.1 to 500 m | 6 | The size of the disc |
+| Strength | -60 to 60 | 8 | Air speed at the centre in metres per second. A negative Radial strength pulls air in |
+| Height Range | 0 to 1000 m | 0 | Limits the source to this many metres above and below the entity. 0 reaches every height |
+| Height Fade | 0 to 1000 m | 2 | Metres beyond the band over which the source fades to nothing. 0 is a hard edge |
+
+Grass and foliage bend to a source, particles and cloth move in it, and so does anything that asks the wind from code. A source is a disc on the ground plane. With a Height Range it also acts only in a band around the entity's height, so a gust can be kept to the ground (entity on the floor, a small range) or to the treetops (entity at canopy height). Particles, cloth, hair and code ask about the real height of each point. The wind texture that grass and foliage read is flat, so it judges the band at one height, 1 m above the ground, the height of grass and shrubs. A treetop-only source therefore moves particles and cloth up there but not the grass below. The first 16 enabled sources count, and they work only while a Weather actor is placed, because that actor is what turns the shared wind on.
+
+### Particles, cloth and code
+
+Add the **Wind Force** module to a particle emitter. It pulls each particle's sideways velocity toward the air's at its position, at the **Coupling** rate per second: about 4 suits a leaf, 0.5 a spark, and 0 a particle the wind cannot move. **Strength** scales the wind the module feels, and **Turbulence** (0 to 1) bends the air sideways by the field's fine flutter so a leaf crosses the wind instead of only following it. The vertical motion stays with gravity, so wind never holds a particle up. The module works on CPU and GPU emitters alike. A GPU emitter reads the wind field texture around the camera and feels still air beyond it.
+
+Cloth is pulled toward the air's sideways velocity in the same way. Pinned and skinned cloth points stay with their anchors.
+
+A groom moves in the wind too. Its **Wind Scale** (0 to 4, default 1) sets how hard the wind pushes the guides: 0 ignores it, and the tips move more than the roots. The roots stay pinned and the strands keep their length.
+
+Game code reads the same wind through the Weather component's Visual Scripting nodes (below).
 
 ## Rain on surfaces
 
@@ -61,6 +122,12 @@ Rain changes surfaces in two steps. The rain falling now is the **intensity**. T
 - **Puddles** start only after the surface is more than half wet. They then fill over about 2 minutes and drain over about 10 minutes, so a puddle outlasts the rain. Puddles show drop ripples while it rains. Puddle Amount scales the water level.
 
 The lag runs in the editor as well as in the game, so the ground wets while you place rain.
+
+## Snow
+
+Snow settles on what faces up. The snow **cover** builds toward the snowfall's intensity over the build-up time and melts slowly afterwards, and rain on snow melts it quicker than clear sky does, at the rate the ground wets. Covered surfaces turn white and rough, patchy at the edge of a thin cover and solid when it is thick, and metal under snow loses its sheen. Walls and slopes stay mostly bare. The same cover map as for rain keeps a roofed floor free of snow.
+
+Falling flakes fill a box around the camera at high intensity, with up to 6000 (`r.Snow.Flakes.Count`). They drift with the wind and sway on their way down. Snow cover builds whether or not flakes are drawn.
 
 ### Cover
 
@@ -91,6 +158,21 @@ The rain bed is a 2D sound that plays in the game while it rains. It is not play
 - **Without a clip**, the engine synthesizes the bed from filtered noise and sparse droplets. The engine ships no rain file, and the bed does not repeat audibly.
 - **With a clip**, the clip loops. If it cannot load, the engine logs a warning and uses the synthesized bed.
 - **Under cover**, the bed fades to 45 percent of its level and loses its highs, so it sounds as if heard from inside. The test is a physics ray straight up from just above the listener, 30 m long. Any collider overhead counts, so a roof must have collision to muffle the sound.
+
+## Visual Scripting
+
+The Weather actor's component has these nodes:
+
+| Node | Does |
+|---|---|
+| Set Weather Preset | Switches to a preset (0 to 4) and blends over the seconds you give |
+| Get Weather Preset | The preset currently selected |
+| Set Wind | Sets the mean wind speed and heading in degrees |
+| Get Rain Intensity, Get Snow Intensity | What is falling right now, after any blend |
+| Get Surface Wetness, Get Snow Cover | How soaked and how snowed-over the ground is |
+| Get Wind At Location | The air velocity at a world position: the mean wind plus the travelling gusts. Local wind sources are not included |
+
+The getters answer 0 until the level has ticked once.
 
 ## Vegetation deflection
 
@@ -128,10 +210,14 @@ GPU grass is set per terrain grass type with the **GPU Scatter** option. See the
 | `r.Rain.Shelter.CellSize` | 0.5 | Metres per cell of the cover map, from 0.1 to 4 |
 | `r.Rain.Streaks` | 1 | 0 hides the falling drops. Surfaces still get wet |
 | `r.Rain.Streaks.Count` | 8000 | Streaks at full intensity. Lighter rain draws fewer |
+| `r.Snow.Flakes` | 1 | 0 hides the falling flakes. Snow cover still builds |
+| `r.Snow.Flakes.Count` | 6000 | Flakes at full intensity. Lighter snow draws fewer |
 
 ## Limitations
 
-- **Particles, cloth and hair do not read the wind.** The wind drives the renderer's foliage, grass and clouds only.
+- **Local wind sources need a Weather actor placed**, and the wind texture judges their height band at a single height, so grass and foliage cannot tell a canopy-only source from a ground-level one.
+- **A GPU particle emitter feels the wind only near the camera**, within the wind texture's window (256 m by default).
+- **Cloud and fog parts of a preset need the matching actor.** Without a Volumetric Cloud or Exponential Height Fog actor, a preset changes the rain, snow and wind only.
 - **Only the first enabled Weather actor counts.** Two Weather actors do not blend.
 - **One wind and one rain for the whole level.** A Weather actor has no area, so a storm over part of a level is not possible yet.
 - **Cover comes from individually drawn static meshes only.** Instanced foliage, grass and terrain do not shelter.

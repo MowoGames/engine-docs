@@ -14,7 +14,7 @@ sources:
   - Engine/Source/Gameplay/AssetSystem/Api/AssetSystem/AssetPackageMigration.h
   - Engine/Source/Core/Core/Api/Core/ProjectLayout.h
   - Engine/Source/Simulation/ML/Api/ML/OnnxSession.h
-verifiedAt: 233639d72
+verifiedAt: 1c61d8908
 ---
 
 Importing turns a file from a content tool into a project asset. The editor builds the file, from where it lies, into [asset packages](/docs/content-pipeline/asset-formats/) in the `Assets/` folder you import into: a model into mesh, skeleton, animation, texture and material packages, a texture into a `.tex`, a sound into a `.sound`. Each package records its source and the options you chose, so a reimport replays them.
@@ -55,6 +55,10 @@ Click **Import all** (or **Import N remaining** once part of the batch is done).
 
 Your last-used options for each kind are saved per user in `.Mowo/Saved/Config/Editor/ImportPrefs.mdfb` and pre-fill the next import. That includes the hard-edge angle, the max bone influences, the mesh optimisation and the import of authored LODs, as well as presets.
 
+## Import without the editor
+
+`mbt asset import <source> --project <p>.mproject` runs the same translators from the command line, for build machines and scripts. It writes the model package next to the source (or into `--out`), prints each file it wrote and each warning, and exits non-zero when the import fails. Formats that come from a Feature or Kit, such as Alembic, work once that Feature or Kit is enabled in the project.
+
 ## What a model import writes
 
 For a model named `Rock` imported into a folder, the import writes:
@@ -89,6 +93,7 @@ Reimporting the same source into the same folder keeps every package's id, so re
 | | **Search path** | Folder for the materials |
 | | **Import textures** | Package the textures the materials use |
 | Skeleton | **Import** / **Skip (static mesh)** | Keep the skeleton and clips, or import the geometry as a static mesh |
+| Animation | **Bind to a skeleton** | For an animation-only file: the `.skel` the clips are bound to. The import writes `.anim` assets and no mesh; see [IK and retargeting](/docs/gameplay/ik-and-retargeting/) |
 
 ### Lightmap UVs, more UV channels and more bone influences
 
@@ -235,6 +240,17 @@ kind=Model
 
 A project's older `ImportPresets.mdf` is converted on first use and the original moved to `.Mowo/Saved/MigratedSources/Config/`.
 
+## Character Creator characters
+
+A Character Creator export ships its model (`Hero.fbx`) with a `Hero.json` beside it. The FBX carries only plain PBR slots; the json describes what makes the skin and eyes look right, and the model import reads it when it sits next to the source with the same name. Per material it maps:
+
+- skin shaders (head, body, tongue) to the **Subsurface** model, with the json's scatter Lerp as strength, its Falloff colour as the SSS reach tint and its Radius calibrated to metres (8 mm per unit);
+- the SSS map and Transmission map, with the roughness map, into one packed metallic-roughness texture (see Skin maps in the Materials guide);
+- AO, the micro-normal mask and roughness into a mask map, and the micro normal as the detail normal with the json's tiling and strength;
+- eye materials (`Std_Eye_*`) to the **Eye** model. Cornea, tear line and eye-occlusion materials stay blended surfaces.
+
+Images are looked up relative to the json, then by file name beside it or under `textures/`. A material the json does not name keeps the plain mapping. Wrinkle, region-mask and skin-colour-preset maps are not used.
+
 ## Reimport
 
 Right-click a package in the Asset Browser (one or a selection) and choose **Reimport**. The package rebuilds from the source it recorded, with the settings it was imported with, under its own file name, with every id kept. A mesh reimports its whole set: its Material packages that exist are bound, not rewritten, and a slot without one gets one. A Skeleton or Animation Sequence reimports the mesh it came with. A Material package has no source to reimport from.
@@ -250,6 +266,26 @@ Projects created before packages kept sources and `.mdfmeta` sidecars in `Assets
 ## The loose-file path
 
 Setting `editor.ImportModelsAsPackages 0` (models) or `editor.ImportAsPackages 0` (textures and sounds) restores the older import: the source is copied into `Assets/` with a `.mdfmeta` sidecar that holds its id and options. That path, and the **Reimport With New File** and **Reimport From Original Source** commands that go with it, are described in [Sidecars and UUIDs](/docs/content-pipeline/sidecars-and-uuids/).
+
+## Large projects
+
+Opening a project with thousands of models and textures queues a lot of background work: models whose cache entries are missing are built, textures are compressed, distance fields are baked and thumbnails are rendered. The editor keeps that work from taking over the machine:
+
+- Background builds share one pool of helper threads, half the CPU cores by default, and run below normal priority, so the editor's own threads always get the CPU first.
+- Finished work is applied to the scene a few milliseconds per frame, not all at once, so the viewport and panels keep a steady frame rate while the queue drains.
+- Level thumbnails wait until the import queue is short, and render no faster than one every quarter second.
+- Built results are kept in the [Derived Data Cache](/docs/content-pipeline/derived-data-cache/), so the next open reads them instead of building them again.
+
+| Console variable | Default | Effect |
+|---|---|---|
+| `asset.BuildHelperThreads` | `0` | Helper threads all background builds share. `0` uses half the CPU cores |
+| `asset.FinishBudgetMs` | `4` | Milliseconds per frame spent applying finished background work. At least one item always applies |
+| `editor.AsyncImportThreads` | `0` | Imports that run at once. `0` picks a quarter of the cores, between 2 and 4 |
+| `editor.HydrateIntervalMs` | `250` | Minimum time between viewport refreshes for models that finished loading while more are pending |
+| `editor.Thumbnails.LevelRenderMaxPendingImports` | `8` | Level thumbnails wait while more imports than this are pending. Negative never waits |
+| `editor.Thumbnails.LevelRenderIntervalMs` | `250` | Minimum time between two level thumbnail renders |
+
+Raise `asset.BuildHelperThreads` to finish a first open sooner when you are not using the editor meanwhile; lower it to keep more of the machine free.
 
 ## Related
 

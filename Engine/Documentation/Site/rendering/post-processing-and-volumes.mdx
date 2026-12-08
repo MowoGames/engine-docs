@@ -13,7 +13,7 @@ sources:
   - Engine/Source/Gameplay/SceneRenderer/Api/Renderer/AcesOutputTransform.h
   - Engine/Source/Gameplay/SceneRenderer/Api/Renderer/KhronosNeutralTonemap.h
   - Engine/Source/Render/Renderer/Api/Renderer/RenderFrameData.h
-verifiedAt: e771938fc
+verifiedAt: 6967790a0
 ---
 
 The post-processing chain turns the lit HDR image into the final frame: depth of field, motion blur, auto-exposure, bloom, tonemapping, color grading, lens flare and sharpening. Each scene has a baseline set of post-process values. **Volumes** override those values in regions of the world, or everywhere, and blend between each other as the camera moves.
@@ -77,7 +77,7 @@ Manual exposure is a multiplier, default 1.8. Turn on the **physical camera** in
 
 The **Exposure Method** setting (Auto or Manual, in the Auto Exposure group of the scene's post-process settings and of a volume profile) chooses who decides. Auto, the default, adapts to the frame. Manual skips adaptation and uses the authored multiplier or physical camera as is, which suits a scene lit for one fixed look: adapting over a small bright area under a large sky otherwise lifts exposure to its ceiling and clips. The metering, compensation, EV100 and speed settings below apply only in Auto. A volume can switch the method; it switches at once and is never blended. Returning to Auto starts adapting from a fresh measurement of the frame rather than from the exposure the view had before.
 
-In Auto, auto-exposure is on at every tier. It meters the scene's absolute luminance over about 30 stops (2^-10 to 2^20 cd/m2), so a scene lit in lux or lumens meters correctly: a white wall under a 100000 lux sun and the same wall under moonlight both settle on mid-grey with one camera setup. Metering is average, spot, center-weighted or a histogram percentile window (`r.AutoExposure.Metering`). The histogram percentile window is the default for a scene that never chose a mode: it ignores the darkest half and the brightest 5 percent of the pixels by default, so a sky filling the frame as the camera looks up does not drag the whole image's exposure with it. A scene saved with an explicit metering mode keeps it. Adaptation advances by the smoothed frame time, capped at 1/30 second, so a frame hitch (a shader or asset stall, a sky recapture) moves exposure no further than a slow frame would. The renderer keeps the HDR image pre-scaled to a safe range and reads the adapted exposure back a few frames late; it pairs each read-back with the pre-scale it was written under, and only starts or stops following the exposure once it leaves or re-enters a band with separate edges, so the pre-scale does not hunt around a threshold.
+In Auto, auto-exposure is on at every tier. It meters the scene's absolute luminance over about 30 stops (2^-10 to 2^20 cd/m2), so a scene lit in lux or lumens meters correctly: a white wall under a 100000 lux sun and the same wall under moonlight both settle on mid-grey with one camera setup. Metering is average, spot, center-weighted or a histogram percentile window (`r.AutoExposure.Metering`). The histogram percentile window is the default for a scene that never chose a mode: it ignores the darkest half and the brightest 5 percent of the pixels by default, so a sky filling the frame as the camera looks up does not drag the whole image's exposure with it. Sky pixels (at the far plane) also count at a reduced weight, `r.AutoExposure.SkyWeight`, so a sky that is dark but not black and fills the frame does not outvote the lit geometry and lift the exposure until the geometry clips to white; a frame that is all sky still meters on the sky. A scene saved with an explicit metering mode keeps it. Adaptation advances by the smoothed frame time, capped at 1/30 second, so a frame hitch (a shader or asset stall, a sky recapture) moves exposure no further than a slow frame would. The renderer keeps the HDR image pre-scaled to a safe range and reads the adapted exposure back a few frames late; it pairs each read-back with the pre-scale it was written under, and only starts or stops following the exposure once it leaves or re-enters a band with separate edges, so the pre-scale does not hunt around a threshold.
 
 The limits of the adapted exposure are **Min EV100** and **Max EV100**, on the same scale as the physical camera (exposure = 1 / (1.2 x 2^EV100)). Min EV100 is the darkest scene the adaptation lifts to, Max EV100 the brightest it darkens for. The defaults (about -4.3 and 4.1) reproduce the fixed 0.05 to 16 clamp older scenes used, which suits lights authored in Legacy units; for a scene lit in lux or lumens widen the range (about -6 to 18 covers moonlight to a noon sun). Scenes saved before the range was EV100 are converted on load, so they look the same.
 
@@ -89,6 +89,8 @@ The variables below override the scene's values for testing:
 | `r.AutoExposure.MinEV100`, `r.AutoExposure.MaxEV100` | Limits of the adapted exposure in EV100. Raise the minimum to stop a dark scene being lifted to grey. |
 | `r.AutoExposure.SpeedUp`, `r.AutoExposure.SpeedDown` | Adaptation rates toward brighter and darker scenes |
 | `r.AutoExposure.LowPercent`, `r.AutoExposure.HighPercent` | The percentile window for histogram metering |
+| `r.AutoExposure.SkyWeight` | Weight, 0 to 1 (default 0.125), of sky pixels in the metering; geometry keeps weight 1. 1 makes the sky count like any other pixel |
+| `r.AutoExposure.BlackBucketInfluence` | Weight, 0 to 1 (default 0), of pixels darker than the histogram floor. At 0 a black sky or a dark band is ignored instead of pulling the exposure up |
 
 The exposure limits belong on volumes in a real scene: a dark room can raise the minimum and release it outdoors.
 
@@ -142,7 +144,9 @@ In the editor's **Place Actors** palette, the **Volumes** category has **Post Pr
 | Priority | -100 to 100 | Lower priorities blend first; higher ones override them. With equal priorities the later one wins. |
 | Blend Distance | 0 to 50 | Distance outside the box over which the influence fades to zero, in world units. |
 | Weight | 0 to 1 | A multiplier on the volume's influence. Animate it to crossfade two volumes. |
-| Profile Asset | `.mvolume` | A shared profile. When set, it wins over the inline profile. |
+| Profile Asset | `.mvolume` | A shared profile. When set, it wins over the inline profile. The asset loads in the background, so the first frames after a level opens blend the inline profile. |
+| Override Anti-Aliasing | on/off | Lets this volume set the anti-aliasing method. Off by default. |
+| Anti-Aliasing Method | None, FXAA, TAA, SMAA | The method inside the volume. Greyed while the checkbox is off, and while an upscaler somebody chose owns anti-aliasing. See [Override anti-aliasing in a volume](/docs/rendering/upscaling-and-anti-aliasing/#override-anti-aliasing-in-a-volume). |
 
 ### How volumes blend
 
@@ -164,7 +168,7 @@ The renderer reads the blended `ScenePostProcess` at `BeginScene`, so it needs n
 | Bloom | On/off, intensity, threshold, clamp |
 | SSAO | On/off, radius, intensity, bias |
 | SSR | On/off, intensity, max distance, max steps, thickness, roughness cutoff |
-| Anti-aliasing | Scene AA mode |
+| Anti-aliasing | Scene AA mode. It suspends the upscaler the quality tier picked for None, FXAA and SMAA, never one somebody chose. |
 | Color grading | Contrast, saturation, temperature, lift, gamma, gain, LUT path and strength, post-process material path |
 | Post-process materials | The list of materials with their point, priority and weight; a volume adds entries instead of replacing the list |
 | Vignette, chromatic aberration, film grain | On/off and their parameters |
@@ -182,13 +186,13 @@ Drag a **Post Process Volume** from the **Volumes** category of the Place Actors
 Leave **Global** on for a scene-wide look. Turn it off, then set **Half Extents** to cover a room or area and **Blend Distance** for a soft transition as the camera approaches.
 </Step>
 <Step title="Override the settings you want">
-In the component's profile, switch on the override for each setting you want to change, for example **Bloom intensity** or **Saturation**, and set its value. Everything you leave off falls through to the scene or lower-priority volumes.
+Create a Volume Profile asset, switch on the override for each setting you want to change, for example **Bloom intensity** or **Saturation**, set its value, and assign the asset to **Profile Asset**. Everything you leave off falls through to the scene or lower-priority volumes. The anti-aliasing method has its own **Override Anti-Aliasing** checkbox on the component. The inline profile is not edited in the Details panel; code and saved levels can still fill it.
 </Step>
 <Step title="Set the priority">
 Give the local volume a higher **Priority** than your global volume so it wins inside its box.
 </Step>
 <Step title="Share the profile (optional)">
-Save the profile as a `.mvolume` asset and assign it to **Profile Asset** on several volumes. Opening a `.mvolume` in the Volume Profile editor previews it in the viewport at full weight, above every placed volume.
+Assign the same `.mvolume` asset to **Profile Asset** on several volumes. Opening a `.mvolume` in the Volume Profile editor previews it in the viewport at full weight, above every placed volume.
 </Step>
 </Steps>
 

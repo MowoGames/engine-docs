@@ -9,7 +9,7 @@ sources:
   - Engine/Source/Network/Networking/Api/Networking/NetworkTypes.h
   - Engine/Source/Network/Networking/Api/Networking/GnsTransport.h
   - Engine/Source/Network/Networking/Api/Networking/NetTransportFactory.h
-verifiedAt: b07c2cd4b
+verifiedAt: b7def70b0
 ---
 
 Under the session layer, a transport moves bytes between peers. Mowo has three: **ENet** over UDP for direct and LAN play, **Steam P2P** through the SteamPlatform Feature, and **GameNetworkingSockets** (GNS), Valve's open-source connection library, over IP. By default a composite transport picks between ENet and Steam for each connection, and ENet sessions are encrypted at the application layer.
@@ -82,19 +82,19 @@ All four [network channels](/docs/multiplayer/#channels) exist on both backends.
 
 ## ENet encryption
 
-ENet owns the UDP socket and its own reliability and sequencing, so encryption sits on the packet payload: encrypt before ENet sends, decrypt after it receives <Source symbol="FNetCryptoSession" />. The primitives come from **Monocypher**: X25519 for key exchange, XChaCha20-Poly1305 for authenticated encryption, and BLAKE2b for key derivation. The engine's own layer covers ENet only; traffic on the Steam route goes through Steam Networking Sockets.
+ENet owns the UDP socket and its own reliability and sequencing, so encryption sits on the packet payload: encrypt before ENet sends, decrypt after it receives <Source symbol="FNetCryptoSession" />. The primitives are X25519 and ML-KEM-768 (FIPS 203, from mlkem-native) for key exchange, XChaCha20-Poly1305 for authenticated encryption and BLAKE2b for key derivation; the first three come from **Monocypher**. The engine's own layer covers ENet only; traffic on the Steam route goes through Steam Networking Sockets.
 
 ### The handshake
 
-One ephemeral X25519 exchange per connection, on the reliable channel:
+One ephemeral exchange per connection, on the reliable channel. It is hybrid: the session key needs both an X25519 shared secret and an ML-KEM-768 shared secret, so a recording of the traffic stays private unless an attacker breaks both the curve and the lattice problem later. (There is no standardized hash-based key exchange to add as a third leg; the suite byte in the handshake lets another KEM be added later.)
 
 <Steps>
-<Step title="Hello">The client sends its public key.</Step>
-<Step title="Reply">The server sends its public key and a confirmation tag.</Step>
+<Step title="Hello">The client sends its X25519 public key and its ML-KEM-768 encapsulation key (1,219 bytes in all).</Step>
+<Step title="Reply">The server sends its X25519 public key, the ML-KEM ciphertext and a confirmation tag (1,139 bytes).</Step>
 <Step title="Confirm">The client sends its own confirmation tag.</Step>
 </Steps>
 
-Both sides hash a label, the optional pre-shared key, the X25519 shared secret and both public keys with BLAKE2b, then expand the result into a key and nonce salt per direction plus a confirmation key. A peer that derived different material cannot produce the tags. A peer is announced as connected only after confirmation, and a handshake that does not finish within 5 seconds drops the peer <Source symbol="FNetCrypto" />. A second Hello on an established session is ignored rather than resetting its keys.
+Both sides hash a label, the optional pre-shared key, both shared secrets and a hash of the whole Hello and Reply with BLAKE2b, then expand the result into a key and nonce salt per direction plus a confirmation key. A peer that derived different material cannot produce the tags. A peer is announced as connected only after confirmation, and a handshake that does not finish within 5 seconds drops the peer <Source symbol="FNetCrypto" />. A second Hello on an established session is ignored rather than resetting its keys. A peer that speaks the earlier, X25519-only handshake is refused by its version byte: there is no fallback, because a fallback is what a downgrade attack asks for.
 
 ### Data frames
 

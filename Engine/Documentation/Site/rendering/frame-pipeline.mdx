@@ -8,7 +8,7 @@ sources:
   - Engine/Source/RHI/RHI/Api/RHI/RenderGraph.h
   - Engine/Source/RHI/RHI/Api/RHI/ProjectRenderFeatures.h
   - Engine/Source/Gameplay/SceneRenderer/Api/Renderer/ShadingPath.h
-verifiedAt: 0e77abe6b
+verifiedAt: 6967790a0
 ---
 
 `SceneRenderer` is a deferred renderer. Opaque geometry writes a G-Buffer, lighting runs once per pixel over it, translucent surfaces are drawn forward afterward, and post-processing finishes the frame. It records a whole frame in `SceneRenderer::RenderFrame`, after the host has called `BeginScene`, submitted its draws and called `EndScene`. This page walks through that function in the order the passes run. Use it to find where an effect happens, what it depends on, and what replaces it on another tier.
@@ -59,7 +59,7 @@ The mobile frame shares the setup above (culling, uniforms, cascades, light list
 
 | Stage | What it does |
 |---|---|
-| G-Buffer | Draws opaque geometry into four color targets plus depth, after an optional depth prepass (High and up). The projection is jittered when a temporal resolve consumes the jitter. At Epic and Cinematic, eligible meshes use the meshlet (mesh-shader) path where the GPU supports it. |
+| G-Buffer | Draws opaque geometry into four color targets plus depth, after an optional depth prepass (High and up). The projection is jittered when a temporal resolve consumes the jitter. At Epic and Cinematic, eligible meshes use the meshlet (mesh-shader) path where the GPU supports it. A mesh beyond its Draw Distance is dropped from every pass, shadows included (`r.Cull.DrawDistanceScale` scales the distance). |
 | **`AfterGBuffer`** | Extension point. |
 | Custom depth | Draws only meshes that opted in, into a depth plus 8-bit stencil pair that post-process materials can read. |
 | Velocity | Writes motion vectors for moving objects whenever a temporal resolve or a per-effect temporal filter needs them. The target is RGBA16F: the screen motion, the spinning-object id that rotational motion blur reads, and the depth each surface had in the previous frame, which TSR and the reactivity mask test disocclusion against. |
@@ -87,9 +87,10 @@ The albedo target is the one sRGB-format entry of the G-Buffer, and a graph reso
 
 - **`BeforeLighting`** extension point runs first.
 - **Ray-traced sun shadow** cone-samples the sun disc through the scene's acceleration structure before lighting reads it. See [Shadows](/docs/rendering/shadows/).
+- **Ray-traced local shadows** trace the shadows of the top-N local lights (`r.RTShadows.LocalLights`, 0 to 4) inline. Lighting reads their masks in place of the atlas samples. Epic and Cinematic use 4. The pass needs ray query support.
 - **MegaLights** shades the shadow-casting local lights that missed the atlas budget, stochastically. The deferred pass skips those lights so nothing counts twice.
 - **Deferred lighting** resolves direct light for every G-Buffer pixel: sun, clustered local lights, area lights, sky lighting and contact shadows. With a Weather actor placed it also applies rain wetness and puddles, skipped under cover. See [Lights](/docs/rendering/lights/) and [Weather and wind](/docs/rendering/weather-and-wind/).
-- **Global Illumination** gathers indirect diffuse, traces SDF reflections, denoises and composites onto the HDR image. The composite weights the indirect light by the non-metal part of the albedo, so metals take no diffuse fill. A frame in which neither gather wrote the GI buffer (for example when the probe field is not ready) skips the denoise and composite rather than add whatever the buffer last held. See [Global Illumination](/docs/rendering/global-illumination/).
+- **Global Illumination** gathers indirect diffuse, traces SDF reflections, denoises and composites onto the HDR image. The composite weights the indirect light by the non-metal part of the albedo, so metals take no diffuse fill. With the Cinematic tier and ray tracing, a path-traced ReSTIR GI pass (`r.GI.ReSTIR`) replaces the screen-probe gather wherever the GPU supports ray query, and the gather runs everywhere else. A frame in which neither gather wrote the GI buffer (for example when the probe field is not ready) skips the denoise and composite rather than add whatever the buffer last held. See [Global Illumination](/docs/rendering/global-illumination/).
 - **SSGI** is a screen-space one-bounce term. No tier enables it; `r.SSGI 1` forces it.
 - **SSS** blurs diffuse light on subsurface pixels once direct and indirect light are both in the HDR target.
 - **`AfterLighting`** extension point.
@@ -116,7 +117,7 @@ The albedo target is the one sRGB-format entry of the G-Buffer, and a graph reso
 <Flow steps={["DoF", "TAA", "Motion blur", "Auto-exposure", "Bloom", "Temporal upscale", "Tonemap + grading", "Post-process material", "Lens flare", "Spatial upscale", "FXAA / CAS / Final", "Point clouds", "Grid + debug draw", "Selection outline"]} highlight={[5, 6]} caption="The post chain. A temporal upscaler (TSR, FSR, DLSS, XeSS, MetalFX) resolves before the tonemap; built-in TAA runs after it." />
 
 - **Depth of field, translucency, motion blur, auto-exposure and bloom** run on the HDR image. When depth of field is on, translucent surfaces composite onto its result, so in-focus glass stays sharp over a blurred background. Auto-exposure runs before bloom, because the bloom threshold works on exposed luminance.
-- **Temporal upscale** consumes the linear HDR scene after depth of field and motion blur. After it, the rest of the chain runs at output resolution.
+- **Temporal upscale** consumes the linear HDR scene after depth of field and motion blur. After it, the rest of the chain runs at output resolution. A volume that sets an anti-aliasing method (FXAA, SMAA or TAA) replaces the upscaler the quality tier picked, and the render scale stays at the dynamic-resolution ceiling until the volume lets the upscaler resume.
 - **Tonemap** applies the operator and the grading chain.
 - **`AfterTonemap`** extension point.
 - **Post-process material** is a PostProcess-domain material evaluated as a fullscreen pass.

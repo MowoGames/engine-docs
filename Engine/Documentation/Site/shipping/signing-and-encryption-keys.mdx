@@ -9,7 +9,7 @@ sources:
   - Engine/Source/Platform/Filesystem/Api/Filesystem/FModuleSignature.h
   - Engine/Source/Platform/Filesystem/Api/Filesystem/EmbeddedCryptoKeys.h
   - Engine/Source/Core/Core/Api/Core/ModuleIntegrity.h
-verifiedAt: 1fd6d4508
+verifiedAt: 67ab7958c
 ---
 
 A game project has two keys of its own, made once with one command, and nothing else to manage. This page lists them, says where each lives and what happens when you replace one. [Content protection](/docs/shipping/encrypted-archives/) explains how a package and the game use them.
@@ -19,8 +19,10 @@ A game project has two keys of its own, made once with one command, and nothing 
 | Key | Algorithm | Protects | Where it lives | Commit it? |
 |---|---|---|---|---|
 | Encryption key | XChaCha20, 32 bytes | The content in your `.meaf` archives | `EncryptionKey=` in `Config/DefaultCrypto.ini`; the packager also writes it into the staged game host | Yes. It is shipped inside the game by design. |
-| Signing public key | EdDSA (Monocypher, over BLAKE2b) | Lets the game check archives, modules, mods and live-ops config | `SigningPublicKey=` in `Config/DefaultCrypto.ini`; embedded in the staged host | Yes |
-| Signing private key | EdDSA | Makes those signatures | The per-user key store, or the `MOWO_SIGNING_PRIVATE_KEY` environment variable on a build machine | **Never.** |
+| Signing key fingerprint | BLAKE2b-256 of the hybrid public key (Ed25519, ML-DSA-65 and SLH-DSA-SHAKE-192s) | Names the one key the game trusts; the game checks archives, modules, mods and live-ops config against it | `SigningKeyFingerprint=` and `Suite=` in `Config/DefaultCrypto.ini`; embedded in the staged host | Yes |
+| Signing private key | Three seeds, one per algorithm (a `mowo-sk1.` line) | Makes those signatures | The per-user key store, or the `MOWO_SIGNING_PRIVATE_KEY` environment variable on a build machine | **Never.** |
+
+Signatures are hybrid so they survive a quantum computer: every one is made with Ed25519, ML-DSA-65 and SLH-DSA-SHAKE-192s together and valid only when all three verify. A signature envelope is 21,677 bytes (public key 2,032, signatures 19,597, plus a 48-byte header), so signed files and tokens carry about 21 KB each. Signing takes seconds per signature in a build; checking is fast.
 
 Make them:
 
@@ -28,7 +30,7 @@ Make them:
 ./mbt.cmd crypto generate --project D:/Projects/MyGame/MyGame.mproject
 ```
 
-The command writes `Config/DefaultCrypto.ini` (the encryption key, its id, the signing public key and the `bEncryptPaks` / `bSignPaks` switches) and stores the private key under its public key's name in the key store: `%LOCALAPPDATA%\MowoEngine\SigningKeys` on Windows, `$XDG_CONFIG_HOME/MowoEngine/SigningKeys` (default `~/.config`) on Linux, `~/Library/Application Support/MowoEngine/SigningKeys` on macOS. Commit the INI. Copy the private key file to offline storage: a lost key means you can never sign a patch, DLC or mod update for a build you shipped.
+The command writes `Config/DefaultCrypto.ini` (the encryption key, its id, the signing key fingerprint and the `bEncryptPaks` / `bSignPaks` switches) and stores the private key under its fingerprint in the key store: `%LOCALAPPDATA%\MowoEngine\SigningKeys` on Windows, `$XDG_CONFIG_HOME/MowoEngine/SigningKeys` (default `~/.config`) on Linux, `~/Library/Application Support/MowoEngine/SigningKeys` on macOS. Commit the INI. Copy the private key file to offline storage: a lost key means you can never sign a patch, DLC or mod update for a build you shipped.
 
 `--encryption` or `--signing` makes only that key. Keys that exist are kept. `--force` replaces them.
 
@@ -42,7 +44,7 @@ A build made with a new encryption or signing key cannot open archives an older 
 | `mbt crypto import-signing-key --project <p> --file <key>` | Put the private key on another machine's key store. It is refused unless it belongs to the project's public key. |
 | `mbt crypto migrate --project <p>` | Move a private key out of a `DefaultCrypto.ini` that still has a `SigningPrivateKey=` line. |
 
-On a build machine, set `MOWO_SIGNING_PRIVATE_KEY` to the 128 hex digits of the private key as a CI secret instead of importing it. The variable is only used when it belongs to the INI's public key. `MOWO_SIGNING_KEYSTORE` moves the key store folder.
+On a build machine, set `MOWO_SIGNING_PRIVATE_KEY` to the private key line (`mowo-sk1.` followed by three seeds) as a CI secret instead of importing it. The variable is only used when it belongs to the INI's fingerprint. `MOWO_SIGNING_KEYSTORE` moves the key store folder.
 
 ### What `mbt package` needs
 

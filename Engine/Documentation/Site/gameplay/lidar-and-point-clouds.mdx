@@ -14,6 +14,11 @@ sources:
   - Engine/Source/Gameplay/Game/Api/PointCloud/ScanBvhWorld.h
   - Engine/Source/Gameplay/Game/Api/PointCloud/ScanRange.h
   - Engine/Source/Gameplay/Game/Api/PointCloud/LidarTrace.h
+  - Engine/Source/Gameplay/Game/Api/PointCloud/LidarScannerPreset.h
+  - Engine/Source/Gameplay/Game/Api/PointCloud/LidarScanEvents.h
+  - Engine/Source/Gameplay/Game/Api/PointCloud/LidarScannerControl.h
+  - Engine/Source/Gameplay/Game/Api/Game/MLidarStatics.h
+  - Engine/Source/Gameplay/Game/Api/Game/MLidarScannerPresetAsset.h
   - Engine/Source/World/PointCloud/Api/PointCloud/PointCloudScannerComponent.h
   - Engine/Source/World/PointCloud/Api/PointCloud/ScanMeshComponent.h
   - Engine/Source/World/Scan/Api/Scan/ScanResponse.h
@@ -21,7 +26,7 @@ sources:
   - Engine/Source/Gameplay/Game/Api/Gameplay/AttentionProfile.h
   - Engine/Source/Gameplay/Game/Api/Gameplay/AttentionSystem.h
   - Engine/Source/Gameplay/Game/Api/Game/MAttentionStatics.h
-verifiedAt: 228c38b32
+verifiedAt: 6967790a0
 ---
 
 Mowo can reveal a dark world with a LiDAR scanner: each shot traces rays into the level and leaves points behind as screen-space splats. The cloud persists, can fade with age, is reproducible from a seed, and is shared between players by sending shots, not points.
@@ -38,7 +43,7 @@ A `PointCloud` component (on actors, `MPointCloudComponent`, or place an `APoint
 
 <Source symbol="MPointCloudComponent" />
 
-The accumulator chunks points by 8 m sectors, pages them into a GPU pool, removes duplicates and keeps within a point budget. Clouds are saved with world-state save slots and stream with world-partition cells. <Source symbol="FPointCloudAccumulator" /> See [Save games](/docs/gameplay/save-games/).
+The accumulator chunks points by 8 m sectors, pages them into a GPU pool, removes duplicates and keeps within a point budget. Clouds are saved with world-state save slots and stream with world-partition cells. A saved cloud carries a format version: clouds saved before the per-point colour ramp existed still load, with no tint and every other field as saved. A cloud holds at most about 67 million points (16,383 pages of 4,096); a larger budget, whether on the point cloud component (its Max Points field stops at 67,104,768) or a scanner, is clamped to that cap and a warning is logged once, well past the 4 million a scanner preset allows. <Source symbol="FPointCloudAccumulator" /> See [Save games](/docs/gameplay/save-games/).
 
 With `r.PointCloud.GpuStore` on (off by default; needs 64-bit buffer atomics), the cloud lives in a GPU hash table instead of the CPU chunks. A scene or save-game save reads that store back and writes it together with the CPU chunks, so no GPU-held point is lost. <Source symbol="FPointCloudAccumulator::SaveToMemoryWithGpuStore" />
 
@@ -53,10 +58,42 @@ Add a `PointCloudScanner` component and set `firing` while the player holds the 
 | `densityFalloff` | 1 | How density drops with distance |
 | `cloudMaxPoints`, `sharedShare` | 2,000,000, 0.2 | Point budget, and the share kept for other players' scans |
 | `fillRays`, `fillRange`, `waveSpeed` | 12000, 25, 18 | The **fill**: set `fillRequested` to fire one sphere of rays that spreads as a wave |
+| `pattern` | 0 | 0 cone, 1 sphere, 2 fan |
 | `rangeBand` | 2 | The scan range, see below |
 | `traceBackend` | 0 | 0 automatic (the deterministic scan hierarchy), 1 physics colliders, 2 the Embree Feature or Kit, 3 the deterministic scan hierarchy |
 
 Each machine holds two clouds: what this player scanned and what other players scanned. <Source symbol="FLidarScanService" />
+
+### Scanner presets
+
+A **LiDAR Scanner Preset** (`.lidarscanner`, New asset menu) holds a scanner's whole character in one asset: pattern, cone, rays per shot, range, shots per second, density falloff, range band, the Fill, the point budget and shared share, how long a point lives, point size and a colour ramp. A sweep, a tight long beam and a room-flooding burst are three presets, not three code paths. <Source symbol="FLidarScannerPreset" />
+
+The asset editor shows a preview beside the values: a drawing of the scan pattern (one dot per ray, as the trace places it, coloured by the ramp), rays per second, the points the own budget holds, how long holding the trigger takes to fill it, and a warning for every setting a session would throttle or refuse (rays per shot, shots per second and range above the host's `lidar.*` limits). A file edited by hand loads clamped into the scanner's ranges, with a log line, rather than refused. The preset loads from the packaged game's assets the same way.
+
+The same preset is also a data asset, `MLidarScannerPresetAsset`: make one from New Data Asset, pick it where an asset reference is asked for, and a script gets it from `Load Data Asset` and hands it to `ApplyScannerPresetAsset`. In C++ it is a `TDataAssetRef<MLidarScannerPresetAsset>`, resolved through the data asset store like any other. The `.lidarscanner` file stays readable, and a path that is not a `.data` file loads as one. The data asset keeps a ramp as four stops, and its pattern preview is not drawn in the editor yet (open the `.lidarscanner` form for that). <Source symbol="MLidarScannerPresetAsset" />
+
+### Colour ramp
+
+A preset's colour ramp is baked into each point at the moment its shot lands: `rampBy` 1 reads the ramp along the hit's distance over the shot's range, 2 along how squarely the ray met the surface (a return off a surface facing the scanner is strong, a grazing one weak). The point stores the colour as one byte, so the cost is nothing per point beyond the record it already had, and the shader shows it with no extra constants. A ramp cannot follow a point's age, because a baked colour does not change afterwards; the age fade already shows age. A point stored with the GPU hash table (`r.PointCloud.GpuStore`) carries no ramp.
+
+The player's accessibility palette always wins: while `r.PointCloud.Palette` is anything but 0 (authored), the ramp is not shown and points keep the palette's material colours and shapes. The other players' owner tint is still blended over a ramp colour, so you can tell whose scan it is.
+
+### Visual Scripting
+
+`MLidarStatics` is the scanner's node set. Commands are queued and applied at the start of the scanner system's next update, so a script never writes a component in the middle of its iteration. <Source symbol="MLidarStatics" />
+
+| Nodes | What they do |
+| --- | --- |
+| `StartScan`, `StopScan`, `FireFill` | Hold and release the trigger of the scanner on an actor, and fire one Fill |
+| `SetScanPattern`, `SetScanRate` | Pattern, cone angle, rays per shot and range; shots per second, density falloff and range band |
+| `ApplyScannerPresetAsset`, `ApplyScannerPreset` | Apply a preset data asset (or, by path, a `.data` preset or a `.lidarscanner` file) to the scanner; its lifetime and size go to the scan clouds and its colour ramp to the points of later shots |
+| `SetPointLifetime`, `SetPointSize`, `ClearScanPoints` | Style or erase the scene's scan clouds. Clearing is local: the host's shot history stays, so a late joiner still sees those scans |
+| `GetOwnPointCount`, `GetSharedPointCount`, `GetPointBudget`, `IsScanActive` | Read what the clouds hold. The clouds exist from the first shot on |
+| `GetScanHitSerial`, `GetLastScanHitCount`, `GetLastScanOrigin`, `GetLastScanOwner`, `GetLastScanSampleCount`, `GetLastScanSample` | The scan-hit event: remember the last serial, and when it changes read where the scan came from, whose it was (0 yours, 1 to 7 another player's) and up to 32 evenly spaced hit positions |
+| `GetPatternCompleteSerial`, `WasLastPatternAFill` | The pattern-complete event: at once for a shot, and for a Fill once its wave has reached the last hit |
+| `IsScanSessionRelayed` | Whether the session runs over the platform relay |
+
+In C++, `FLidarScanEvents` takes handlers for the same two events, and `FLidarScannerControl` is the mailbox the nodes post to. The events fire for every scan this machine applies, other players' included, so a creature can turn toward a scan a teammate fired. <Source symbol="FLidarScanEvents" />
 
 ### What the scanner sees
 
@@ -99,6 +136,14 @@ Moving bodies and animated characters are at a different pose on every machine. 
 | `lidar.MaxRaysPerShot`, `lidar.MaxShotRange` | 16384, 120 | Caps on one shot |
 | `lidar.MaxOriginDistance` | 4 | How far a shot may start from the shooter |
 | `lidar.HistoryMaxShots`, `lidar.CatchupShotsPerTick` | 50000, 64 | Late-joiner history |
+
+### Five players
+
+The `lidar-five-players-perf` test row follows one machine through five players scanning at once in a furnished house with the Sweep preset: every shot goes through its wire form and the host's admission caps, is re-traced into a budgeted own cloud and shared cloud, and a late joiner is replayed the whole history. It asserts that a shot stays a few dozen bytes, that the wire is far smaller than the points the shots make, that both clouds stay inside their budgets, and, in dev and release builds, that a frame stays under 6 ms mean and 12 ms at the 99th percentile. The mean, 99th percentile and bytes per shot go to the perf trends. A debug build records and does not assert the frame time.
+
+### No address to share
+
+Shots travel the session like everything else, so no scanner flow needs a player's IP address. A session hosted while the platform relay is up is carried by it, and only a LAN or direct-IP game opens the direct listener (and shows `GetJoinKey`). See [Sessions and hosting](/docs/multiplayer/sessions-and-hosting/) for the session routes.
 
 ## Player settings
 

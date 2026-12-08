@@ -1,0 +1,110 @@
+---
+title: World-space UI, minimap and markers
+sidebarTitle: World-space UI and HUD
+description: Put a widget in the 3D world or at a world position on screen, and add a minimap, edge-clamped objective markers, a compass and distance labels.
+order: 8
+sources:
+  - Engine/Source/Gameplay/MiriGraphics/Api/MiriGraphics/ECS/Components/UIWorldWidgetComponent.h
+  - Engine/Source/Gameplay/MiriGraphics/Api/MiriGraphics/ECS/Components/UIMarkerComponent.h
+  - Engine/Source/Gameplay/MiriGraphics/Api/MiriGraphics/FMiriGraphicsHud.h
+  - Engine/Source/Gameplay/MiriGraphics/Api/MiriGraphics/FMiriGraphicsHudMath.h
+  - Engine/Source/Gameplay/MiriGraphics/Api/MiriGraphics/FMiriGraphicsWorldWidgetMath.h
+  - Engine/Source/Gameplay/MiriGraphics/Api/MiriGraphics/Statics/MHudStatics.h
+  - Engine/Source/Gameplay/MiriGraphics/Api/MiriGraphics/CMiriGraphicsScreenStack.h
+  - Engine/Source/Gameplay/Game/Api/Game/Components/SceneCaptureComponent.h
+  - Engine/Source/Gameplay/GameHost/Api/GameHost/FMinimapCapture.h
+  - Engine/Source/Gameplay/GameHost/Api/GameHost/FHudOcclusion.h
+verifiedAt: 6967790a0
+---
+
+Some UI belongs to the world, not to the screen: a nameplate over a character, a terminal on a wall, an objective marker that follows a quest target. Mowo has two ways to put a widget at a world position, plus a set of HUD helpers (minimap, edge-clamped markers, compass strip, distance labels) for games that point the player at things.
+
+## A widget that lives in the world
+
+Add a `UIWorldWidget` component to an entity and give it a `.ui` asset. It has two modes, chosen with `world_space`.
+
+| Mode | What you get | Use it for |
+|---|---|---|
+| World space quad (`world_space` on) | The widget is rendered to a texture and drawn as a real quad in the scene, depth-tested so geometry hides it. With `face_camera` it is a billboard; without, it follows the entity's transform like a plaque. | Nameplates, signs, in-world screens. |
+| Screen space (`world_space` off) | The widget is drawn on the 2D overlay at the entity's projected position, every frame. | Markers and prompts that must stay readable and unoccluded by the scene. |
+
+Common fields: `offset` (world offset from the entity), `scale`, `distance_scale` and `reference_distance` (the widget shrinks with distance past the reference), `draw_distance` and `fade_distance` (it fades out and disappears), and `visible`.
+
+World-space quads size themselves with `world_width` and re-render only when their content changes or the distance level of detail steps, so an idle nameplate costs nothing per frame. `interactive` makes the quad clickable: a ray from the pointer is intersected with the quad, mapped to the widget's own coordinates and delivered as a click. A single-sided quad ignores clicks on its back.
+
+### Screen-space extras
+
+Two fields apply to the screen-space mode:
+
+- `clamp_to_edge` keeps a widget that is off-screen, or behind the camera, on the screen edge instead of letting it leave. `edge_margin` is the inset in pixels.
+- `test_occlusion` hides the widget while geometry blocks the line from the camera to it. By default the player and Play in the editor trace the Visibility collision channel, the one gameplay line-of-sight checks use, so a wall that lets Visibility through does not hide the widget either. The trace skips the widget's own entity and the pawns of the players looking at the world (every local player in split-screen: the game gives each local player its own controller and pawn), because a first-person camera sits inside its pawn's collision capsule and would otherwise hide everything. A game can replace the test with `FMiriGraphicsHud::SetOcclusionQuery`; with no query installed the option does nothing.
+
+## HUD markers
+
+A marker points the player at something. One marker can show up to three ways, each switchable:
+
+- **On screen**, with a distance label. While the target is in view the marker sits over it. When it is off-screen or behind you, it sticks to the screen edge with an arrow showing which way to turn.
+- **On the minimap** as an icon. A target outside the map's range stays pinned to the rim, or is dropped if you turn pinning off.
+- **On the compass strip** as a tick, while its bearing is inside the arc the strip shows.
+
+### Markers from an actor
+
+Add a `UIMarker` component to any entity. It follows the entity with no script. Fields: `label`, `icon` (a short glyph such as `!`; empty draws a dot), `color`, `offset`, `show_distance`, `clamp_to_edge`, `on_minimap`, `on_compass`, `test_occlusion`, `max_distance` (0 = never hidden), `reference_distance` (above 0 the marker shrinks with distance) and `visible`.
+
+Tick `minimap_focus` on the player's entity so the minimap centres on it; without one the minimap follows the camera. `focus_only` makes an entity a focus anchor that draws nothing.
+
+### Markers from Visual Scripting or C++
+
+Markers that are not entities, such as a waypoint on the map, go through the HUD nodes. Each marker has an id: setting the same id again moves or restyles it.
+
+| Node | What it does |
+|---|---|
+| Set Marker | Adds or replaces a marker: id, label, icon, position, colour. |
+| Move Marker, Set Marker Visible, Set Marker Options, Remove Marker, Clear Markers | Change one marker or all that were set this way. |
+| Set Minimap Enabled, Configure Minimap, Set Minimap Corner | Show the minimap and set its size, range, rotation, shape and corner. |
+| Set Minimap Focus, Clear Minimap Focus | Centre the minimap on a position, or return to the camera. |
+| Set Compass Enabled, Configure Compass | Show the compass strip and set its width and the arc it covers. |
+| Format Distance, Get Heading Degrees | The same distance text and heading the HUD draws, for your own labels. |
+
+From C++, the same state is `CMiriGraphicsScreenStack::GetHud()` (markers, `Minimap()`, `Compass()`, the occlusion query).
+
+## The minimap
+
+The minimap is a square or round panel in a screen corner, with range rings, a north tick, marker icons and an arrow for the player. Configure it with `Configure Minimap`:
+
+- **Size**: its side in pixels.
+- **Range**: the world distance in metres from its centre to its edge.
+- **Rotation mode**: *north up* keeps north at the top and turns the player's arrow; *player up* turns the map so the camera's heading is always up; *fixed* turns it by a fixed angle, for an arena that is not axis-aligned.
+- **Shape and corner**: round or square, in any of the four corners.
+
+North is the negative Z direction and headings run clockwise from it. The map is flat: it uses X and Z and ignores height.
+
+### Showing the world on the map
+
+By default the HUD draws the minimap frame, icons and arrow over a translucent backdrop. To show the level itself, turn on the top-down capture with `Configure Minimap Capture`:
+
+1. Call `Configure Minimap Capture` with enabled on, a refresh interval in seconds (default 0.5) and a camera height in metres (default 150).
+2. Optional: pass a render target asset (`.mrt`, square) to use your own. Leave it empty and the game makes a temporary square target sized from the map's width in pixels when the capture starts. An asset you name always wins.
+
+The game then keeps an orthographic top-down scene capture over the minimap focus, as wide as the map's range, turned with the map's rotation, and draws its image inside the map. The capture is a full scene render, so a longer interval is cheaper; between captures the icons move and the picture lags by up to one interval. Anything higher than the capture height, and farther than twice that below it, is cut off by the capture's clip planes.
+
+The temporary target is not an asset on disk and goes away with the renderer; it is named under `Transient/`, a name that never loads from a file. It costs four bytes per pixel (a 200 pixel map is about 160 KB), and the capture itself renders the scene into its own full set of buffers at the same size, so a larger map costs memory and GPU time with the square of its side; keep the map and the refresh interval modest. The size is fixed when the capture starts; to change it, name an asset of the size you want.
+
+A captured image fills the square map, so the map is square while capture is on, whatever shape you chose. Until the first capture lands the backdrop shows.
+
+The capture camera is an ordinary scene capture with `orthographic` on and `ortho_width` set to the map's width in metres, so you can also place your own capture and show its target in a `.ui` screen.
+
+## The compass strip
+
+The compass is a strip at the top of the screen showing the heading in degrees and a cardinal label, a tick every 15 degrees, a label every 45, and a tick for every marker whose bearing falls inside the arc. `Configure Compass` sets its width in pixels and the arc in degrees.
+
+## Distance labels
+
+Marker labels show the distance from the camera in whole metres under a kilometre ("42 m") and in kilometres above ("1.5 km"). Turn them off per marker with `show_distance`.
+
+## Notes
+
+- The HUD sits under your menus: a screen pushed on the stack covers it.
+- The HUD never takes input.
+- The HUD and the capture run in the player and in Play in the editor.
+- The projection, edge clamp, distance scaling, minimap transform and compass maths are plain functions in `FMiriGraphicsHudMath`, so you can reuse them for your own widgets.
