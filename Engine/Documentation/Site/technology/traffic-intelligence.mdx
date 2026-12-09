@@ -1,0 +1,234 @@
+---
+title: Mowo Traffic Intelligence (MTI)
+description: Road networks, signals and lane routing, with vehicles and pedestrians simulated in Near, Mid, Far and Dormant tiers that follow the Simulation Lattice.
+order: 14
+status: partial
+sources:
+  - Engine/Source/Gameplay/MTI/Api/MTI/RoadTypes.h
+  - Engine/Source/Gameplay/MTI/Api/MTI/RoadComponent.h
+  - Engine/Source/Gameplay/MTI/Api/MTI/RoadIntersectionComponent.h
+  - Engine/Source/Gameplay/MTI/Api/MTI/TrafficSettingsComponent.h
+  - Engine/Source/Gameplay/MTI/Api/MTI/TrafficVehicleComponent.h
+  - Engine/Source/Gameplay/MTI/Api/MTI/MMtiSettings.h
+  - Engine/Source/Gameplay/MTI/Api/MTI/MTrafficStatics.h
+  - Engine/Source/Gameplay/MTI/Api/MTI/TrafficLattice.h
+  - Engine/Source/Gameplay/MTI/Api/MTI/TrafficSystem.h
+  - Engine/Source/Gameplay/MTI/Api/MTI/TrafficVehicleAgent.h
+  - Engine/Source/Gameplay/MTI/Api/MTI/TrafficEventLog.h
+  - Engine/Source/Gameplay/MTI/Api/MTI/TrafficAggregator.h
+  - Engine/Source/Gameplay/MTI/Api/MTI/PedestrianFlowSystem.h
+  - Engine/Source/World/WorldEvents/Api/MUWI/WorldEvent.h
+verifiedAt: f2764f487c
+---
+
+A city needs thousands of vehicles on its roads and only a few that the player can touch. Mowo Traffic Intelligence (MTI) simulates each vehicle and pedestrian at the detail its distance from the camera needs, so cost falls with distance and nothing pops into view. You draw the roads and junctions in the editor. MTI routes, drives, signals and tiers the rest.
+
+<Callout type="warning">
+**Status.** New in this build and off by default for games: tick **Mowo Traffic Intelligence (MTI)** on the **Features** tab of **Window ▸ Features & Kits** (category Engine Features) so your game loads and packages it, then restart. The editor always has the Roads mode. Available: the Roads mode, road and intersection components, lane connections, priority rules and signal plans, route planning, the driver model, the four tiers with the district aggregate, pedestrians, scripted vehicles, accidents, validation, debug views, Visual Scripting nodes and the project settings page. Its cost per tier has not been measured on a large city yet. A vehicle archetype with no model drives as a box. Not built: overtaking across the oncoming lane, and pedestrians that leave the sidewalk network.
+</Callout>
+
+## What you'll see in your game
+
+- **A busy street that costs little.** The player drives down an avenue. Cars around them drive with physics. Cars a block away follow their lanes as simple moving meshes. Cars across the district exist only as positions on the road graph, and the far side of the city is a count per district.
+- **Nothing pops.** A vehicle appears only out of view or beyond the materialize distance, and it becomes a physics body only where its box is free. A district the player left busy is busy when they return.
+- **Signals and crosswalks that work.** Cars stop at red, give way on yield rules and wait at all-way stops. Pedestrians cross a signalized crosswalk only while no traffic along the crossed road is green.
+- **A crash the world reacts to.** A script reports an accident. The vehicles there stop, the lane stays blocked for the time you chose, the crowd reacts through a world event, and the accident is saved with the game.
+
+## How it works
+
+### Tiers
+
+Every traffic vehicle and pedestrian is an agent of [Mowo Simulation Lattice (MSL)](/docs/technology/simulation-lattice/), so traffic shares one tier policy, one set of tier caps and one CPU budget (`msl.BudgetMs`) with crowds and everything else the lattice runs. MTI registers three profiles: `MTI.Vehicle`, `MTI.VehicleKept` for scripted and adopted level vehicles, which never go Dormant, and `MTI.Pedestrian`. Their rings come from the level's tier radii, measured from the main camera. Importance for traffic is proximity alone, so the rings land where the level put them. Every vehicle keeps a stable 64-bit id through every tier change, a stream-out and a save.
+
+| Tier | What runs |
+|---|---|
+| Full | The player's own vehicle, or one you pin there. Traffic never promotes a vehicle to it by distance. |
+| Near | A physics vehicle driven by the driver model through the Vehicle component's throttle, brake and steering. Capped by **Max Physics Vehicles**. |
+| Mid | A kinematic entity following its lane, with no physics body. Capped by **Max Kinematic Vehicles**. |
+| Far | A position on the lane graph with no mesh, stepped under the lattice budget every `mti.FarStepSeconds`. |
+| Dormant | No agent: each district keeps a vehicle count, mean speed and flow, stepped every `mti.DormantStepSeconds`. |
+
+A vehicle is promoted to Near only at a free spot on its lane, and a new vehicle or a dormant district's traffic only appears out of view. A vehicle demoted from Near keeps the position, speed and route its body had. When the player's rings reach a dormant district, its count is handed back as agents. Scripted vehicles and vehicles in an accident never fold into a district count.
+
+Pedestrians use smaller rings: their Near radius is the vehicles' Near radius, their Mid ring is half the vehicles' Mid radius, and their Far ring is 0.8 times it. They walk every frame near the camera, ten times a second in the middle ring and twice a second beyond it. The crowd system draws Near and Mid walkers but leaves their tiers to MTI.
+
+With `msl.Enable` at 0, every vehicle and pedestrian keeps the tier it has and MTI steps all of them each frame, as the lattice does for its other agents.
+
+<Flow steps={["Road and junction entities", "Road graph", "Route and driver", "Lattice tier", "Near, Mid, Far or Dormant"]} highlight={3} caption="From authored roads to a vehicle at the right detail." />
+
+### The road network
+
+| Piece | What it is |
+|---|---|
+| **Road** component | A spline through its control points with lanes laid across it. **Lanes** are listed left to right: type (Car, Bus, Bike, Sidewalk, Parking), direction, width and an optional speed limit. Empty lanes mean a two-lane street with a sidewalk on each side. It has a **Road Class** (Highway, Arterial, Street, Alley), a **Speed Limit** and a **Sample Spacing** |
+| **Road Intersection** component | A junction. Every road whose start or end lies within **Radius** joins it as an arm. It holds lane connections, priority rules and signal phases |
+| **Traffic Settings** component | The traffic of one level: density, rings, caps and vehicle archetypes |
+| **Traffic Vehicle** component | Marks an entity as a traffic vehicle. **Scripted** hands a level vehicle to the traffic drivers while keeping it yours |
+
+Roads and intersections are entities in your level: they are saved with it, cooked into its streaming sectors and streamed with them. The traffic system builds its lane graph from whatever roads are resident. The road class decides how many vehicles a road carries and who has right of way when two meet at an unsignalized junction: the higher class wins.
+
+### Signals and priority
+
+Each lane connection has a rule: Right Of Way, Yield, Stop, All Way Stop or Signal. A signalized intersection runs its phases in turn. Each phase makes some signal groups green for its **Green** seconds, then amber, then all red. A connection's **Signal Group** says which group lets it go. -1 means never signalled, such as a free right turn past the lights.
+
+With **Auto Connect** on and no connections listed, the junction derives its lane connections, turn types, priority rules and, when **Traffic Signals** is on, a two-axis signal plan from its arms. **Bake Layout** writes that layout into the lists so you can edit it. **Reset To Auto** clears them again.
+
+Pedestrians cross a signalized crosswalk only while no traffic along the crossed road is green, and vehicles turning across a crosswalk give way to anyone on it.
+
+### Drivers
+
+Cars follow each other with the Intelligent Driver Model and change lanes with MOBIL on the lane's left and right neighbours. They handle the amber dilemma and steer by pure pursuit. A vehicle plans a route over the lane graph. At the end of its trip it parks with the **Parking Chance** you set, or despawns out of view.
+
+### Accidents and scripted vehicles
+
+An accident stops the vehicles at its position, blocks their lane until a clear time, and sends a Traffic Reaction world event so the crowd reacts. Accidents and scripted vehicles are kept by stable id while their agents come and go, and are saved with the game.
+
+## Set it up in the editor
+
+<Steps>
+<Step title="Turn MTI on for your game">
+Open **Window ▸ Features & Kits**, go to the **Features** tab and tick **Mowo Traffic Intelligence (MTI)**. It needs **AI and Navigation**, which is on by default. Restart the editor. The editor always has the Roads mode, so you can try traffic in Play before you tick it. The box is for the game you package.
+
+<Screenshot id="technology-traffic-intelligence-features-tab" alt="The Features & Kits window on the Features tab with Mowo Traffic Intelligence (MTI) ticked in the Engine Features category and AI and Navigation ticked above it" caption="Enabling MTI for a game." />
+</Step>
+<Step title="Draw the roads">
+Open the **Roads** mode on the viewport's modes bar. In the mode's panel pick the **Lanes** layout (Street, Avenue, One Way, Highway, Bus Avenue), **Road Class** and **Speed Limit** before drawing. Choose **Draw Road** and click the road's control points on the ground. <Kbd>Enter</Kbd> or <Kbd>Shift</Kbd>+click finishes it, <Kbd>Backspace</Kbd> removes the last point and <Kbd>Esc</Kbd> cancels. A point near another road's end snaps to it within **Snap To Road Ends**. The mode only edits the level, not a Play copy.
+
+<Screenshot id="technology-mti-roads-mode" alt="Level viewport with the Roads mode active: a crossroads of two avenues drawn with lane arrows, a signalized intersection circle, and the Roads settings panel open on the right." caption="The Roads mode draws every lane, connector, crosswalk and intersection over the level." />
+</Step>
+<Step title="Place the intersections">
+Choose **Intersection** and click to place one. Every road that ends inside its circle joins it. With **Auto Intersections** on, the mode places one wherever three road ends meet. **Intersection Radius** sets the circle's size and **Traffic Signals** gives new junctions a signal plan.
+</Step>
+<Step title="Adjust and check the layout">
+Choose **Edit Points** to drag a road's control points. <Kbd>Alt</Kbd>+click or <Kbd>Delete</Kbd> removes one. Select an intersection and press **Bake Layout** to write its connections and phases into its lists, or **Bake All Intersections** for the whole network. In Details, the **Signal Phases** rows have a check box per group for each phase, **Add Phase** and **Remove Last**. **Cycle Offset** shifts one intersection's cycle so a corridor forms a green wave. **Validate** (or **Validate Road Network** in the **Mowo Traffic Intelligence (MTI)** section of the **Tools** menu) reports dangling lanes, intersections no road reaches, connections naming missing lanes, signals with no phases and signal groups no phase turns green. Issues are marked in red in the viewport when **Show Issues** is on and logged under `LogMTI`.
+
+<Screenshot id="technology-traffic-intelligence-intersection-details" alt="The Details panel for a signalized intersection with the Road Intersection component expanded and the Mowo Traffic Intelligence (MTI) group showing Arms, Layout, Cycle, the Bake Layout and Reset To Auto buttons, and the Signal Phases rows with Phase 1 and Phase 2 group check boxes" caption="An intersection's layout and signal phases." />
+</Step>
+<Step title="Add a Traffic Settings component">
+Select any entity, choose **Add Component** and add **Traffic Settings** (category Traffic). Without one, the level runs with the project defaults. Set **Vehicles**, **Pedestrians**, the density per road class, **Pedestrian Density**, the **Time Of Day Curve** (hour 0 to 24 against a density factor, driven by the level's Day Night component, or noon without one), the three radii and the caps. Add **Vehicle Archetypes**: a model, body size, mass, speed, acceleration, braking, **Uses Bus Lanes** and a **Spawn Weight**. **Reset To Project Defaults** copies the project values and keeps your archetypes, curve and seed.
+
+<Screenshot id="technology-traffic-intelligence-traffic-settings" alt="The Details panel for an entity with the Traffic Settings component expanded: Vehicles and Pedestrians ticked, the four density fields, the Near, Mid and Far radii, the caps, and one Vehicle Archetype row opened with a model, mass and spawn weight" caption="The Traffic Settings component." />
+</Step>
+<Step title="Set the project defaults">
+Open **Project Settings ▸ Game ▸ Mowo Traffic Intelligence (MTI)**. It holds the simulation values (**Enabled**, **Density Scale**, **Far Step Seconds**, **Dormant Step Seconds**, **Debug Radius**) and the level defaults for a level with no Traffic Settings component. It is saved to `Config/DefaultGame.ini`.
+
+<Screenshot id="technology-traffic-intelligence-project-settings" alt="Project Settings open on Game ▸ Mowo Traffic Intelligence (MTI), with the simulation values at the top and the level defaults below showing density, radii and caps" caption="The MTI project settings page." />
+</Step>
+<Step title="Press Play">
+Play the level. Vehicles and pedestrians spawn out of view and fill the roads. Turn on the debug views in the next section to see tiers, lanes and signals.
+</Step>
+</Steps>
+
+## Inspect it while it runs
+
+| Where | What |
+|---|---|
+| **Tools** menu, **Mowo Traffic Intelligence (MTI)** section | **Validate Road Network**, **Bake All Intersection Layouts** (not while traffic runs), **Print Traffic Stats** (while traffic runs), **Simulate Traffic** (the `mti.Enable` switch) and the **Debug Views** group |
+| Debug views | Each is a bit of `mti.Debug`: Lanes and Connectors (1), Signal States (2), Vehicle Tiers (4), Routes (8), Districts and Flow (16). The toolbar's car button turns the first, second and third on together |
+| Viewport badge | In Play, `MTI  Near n  Mid n  Far n  Dormant n  \|  x ms`. Outside Play, the number of road network issues after a validation |
+| **Traffic Settings** Details | While Play runs, **Live** rows: vehicles, pedestrians and milliseconds per tier (Full, Near, Mid, Far, Dormant), and the total cost with lanes and districts |
+| **Traffic Vehicle** Details | The agent id, the tier, the **Lattice Tier** (with importance and distance) and **Lattice Profile**, the state, speed and the lanes left on its route |
+| Road and Road Intersection Details | A road's length and lanes, with **Assign Id**, a lane preset and **Reverse Road**. An intersection's arms, whether its layout is derived or authored, its cycle length and, in Play, **Signal Now** |
+| Console | `mti.Stats` prints the vehicles and pedestrians per tier, the cost of each tier this frame and the session counters. `mti.Accident [seconds]` reports an accident at the vehicle nearest the camera (default 60 s) |
+
+<Screenshot id="technology-traffic-intelligence-debug-views" alt="The viewport in Play on a city street with MTI debug views on: lanes and connectors drawn over the road, signal heads coloured, vehicles tinted by tier, and the MTI badge at the top of the viewport showing the per-tier counts and milliseconds" caption="The debug views and the viewport badge." />
+
+The Simulation Lattice panel under **Window ▸ Debug & Profiling ▸ Simulation Lattice** lists the MTI agents with the other agents. [Mowo Trace (MTR)](/docs/technology/mowo-trace/) records the frame's CPU zones as for any system. MTI adds no trace counters of its own, so read its cost from the per-tier milliseconds above.
+
+## Visual Scripting
+
+**Traffic Statics** (`MTrafficStatics`) gives these nodes:
+
+| Node | What it does |
+|---|---|
+| Get Traffic Vehicle Count | Vehicles in a tier: 1 Near, 2 Mid, 3 Far, 4 Dormant (the dormant districts' count) |
+| Get Traffic Pedestrian Count | Pedestrians |
+| Set Traffic Density Scale, Get Traffic Density Scale | The multiplier on every density |
+| Spawn Scripted Traffic Vehicle | A scripted vehicle on the lane nearest a position, driving to the lane nearest a destination, with an archetype index. Returns its id, or 0 when no lane is near |
+| Get Traffic Vehicle Position, Get Traffic Vehicle Speed, Is Traffic Vehicle Active | Read a vehicle by id |
+| Report Traffic Accident | Stops the vehicles at a position and blocks their lane for a number of seconds. Returns the accident's event id |
+
+Put a **Traffic Vehicle** component with **Scripted** on a level vehicle to hand it to the traffic drivers while keeping it yours. It is never despawned, keeps its identity, route and state through every tier, and is saved.
+
+Worked example: a rush hour and a pile-up.
+
+1. On a quest event, call **Set Traffic Density Scale** with 2 to double every density.
+2. On the player's arrival at the junction, call **Report Traffic Accident** with the junction's position and 90 seconds.
+3. Store the returned event id in a variable if the quest needs to refer to it.
+4. When the quest ends, call **Set Traffic Density Scale** with 1.
+
+## C++
+
+`MTrafficStatics` is the same set of functions for C++. The running system is `FTrafficSystem`: `GetActive()` returns the system of the world being played, and it exposes the statistics, the road graph, the agents by stable id (`FindAgent`), `SpawnScriptedVehicle` and `ReportAccident`. An accident also goes out on the Traffic Reaction channel of the [Mowo Unified World Interaction (MUWI)](/docs/technology/unified-world-interaction/) router.
+
+<Source path="Engine/Source/Gameplay/MTI/Api/MTI/TrafficSystem.h" /> <Source path="Engine/Source/Gameplay/MTI/Api/MTI/MTrafficStatics.h" /> <Source path="Engine/Source/Gameplay/MTI/Api/MTI/TrafficSettingsComponent.h" /> <Source path="Engine/Source/Gameplay/MTI/Api/MTI/RoadComponent.h" />
+
+```cpp title="TrafficReport.cpp"
+#include <Logging/Logger.h>
+#include <MTI/TrafficSystem.h>
+
+void ReportTraffic() {
+	Mowo::FTrafficSystem* traffic = Mowo::FTrafficSystem::GetActive();
+	if (!traffic) {
+		return;
+	}
+
+	const Mowo::FTrafficStats& stats = traffic->GetStats();
+	MOWO_LOG_INFO("Traffic: %d near, %d mid, %d far, %d dormant, %.2f ms", stats.vehicles[0] + stats.vehicles[1], stats.vehicles[2], stats.vehicles[3], stats.dormantVehicles, static_cast<double>(stats.vehicleMs + stats.pedestrianMs));
+
+	// Block the lane at the origin for a minute.
+	traffic->ReportAccident(Mowo::Vec3(0.0f, 0.0f, 0.0f), 60.0f);
+}
+```
+
+## Settings reference
+
+| Where | Setting | Default | Effect |
+|---|---|---|---|
+| Project Settings, console `mti.Enable` | Enabled | 1 | 0 stops spawning and stepping vehicles and pedestrians |
+| `mti.DensityScale` | Density Scale | 1 | Multiplies every road's vehicle density and every sidewalk's pedestrian density, on top of the time-of-day curve |
+| `mti.FarStepSeconds` | Far Step Seconds | 0.25 | Seconds between steps of a Far vehicle |
+| `mti.DormantStepSeconds` | Dormant Step Seconds | 1 | Seconds between steps of the district aggregates |
+| `mti.Debug` | | 0 | Debug view bit mask: 1 lanes, 2 signals, 4 tiers, 8 routes, 16 districts |
+| `mti.DebugRadius` | Debug Radius | 250 | Metres from the camera the debug views draw |
+| Project Settings and Traffic Settings | Vehicles, Pedestrians | on | Spawn vehicles, spawn pedestrians |
+| | Density Highway / Arterial / Street / Alley | 18 / 14 / 8 / 2 | Vehicles per kilometre of lane at a time-of-day factor of 1 |
+| | Pedestrian Density | 40 | Pedestrians per kilometre of sidewalk |
+| | Near Radius, Mid Radius, Far Radius | 70, 300, 900 m | The tier rings. Past Far a district is Dormant |
+| | Materialize Distance | 220 m | Inside it and in view, nothing appears. A Dormant district within this distance of its edge hands its vehicles back, out of view |
+| | Max Vehicles | 1500 | Upper bound on vehicle agents of every tier |
+| | Max Physics Vehicles | 24 | Upper bound on Near vehicles |
+| | Max Kinematic Vehicles | 200 | Upper bound on Mid vehicles |
+| | Max Pedestrians | 600 | Upper bound on pedestrian agents |
+| | Parking Chance | 0.1 | Chance a vehicle parks at the end of its trip instead of despawning out of view |
+| Traffic Settings only | Seed | 1 | Seed for spawning |
+| Traffic Settings only | Time Of Day Curve | flat 1 | Hour against density factor |
+| Traffic Settings only | Vehicle Archetypes | none | Models and driving numbers of the vehicles spawned |
+
+The project values for the simulation group apply as project settings, so a value typed in the console or passed on the command line wins for that session.
+
+## Performance and budgets
+
+Near vehicles are the costly tier, because each has a physics body: lower **Max Physics Vehicles** on a weaker platform. Mid vehicles are kinematic entities. Far vehicles have no mesh and no body. Dormant districts cost one small record each, so a city of thousands of vehicles costs a struct per district. Read the cost per tier in the Traffic Settings Details or with `mti.Stats`. It has not been measured on a large city yet.
+
+- **Simulation Lattice.** MTI does not run its own scheduler for Far vehicles and pedestrians: they step when the lattice grants their Decision channel, so the bulk of the traffic is paid for out of `msl.BudgetMs`. The lattice trims the least important Near and Mid vehicles first when a cap is reached. MTI still applies two gates the lattice cannot know: a free spot for a physics body and the never-pop-into-view rule, so a vehicle may sit one tier below the lattice's answer until the gate opens. The Vehicle Details show both tiers.
+- **Render Budget Governor.** MTI reads no setting of [Mowo Render Budget Governor (MRBG)](/docs/technology/render-budget-governor/). Its tier rings and caps are fixed by your settings, so lower them yourself on a weaker platform.
+- **Streaming.** Roads stream with their sectors. The graph is rebuilt when resident roads change, and a Far or Dormant vehicle needs no mesh, so streaming a district is cheap. See [Mowo World Cells (MWC)](/docs/technology/world-cells/).
+
+## Limits and known issues
+
+- One focus: tiers follow the main camera.
+- Lane changes follow MOBIL on the lane's left and right neighbours; there is no overtaking across the oncoming lane.
+- Pedestrians walk sidewalks, corners and crosswalks only; they do not leave the network.
+- A vehicle archetype with no model drives as a box.
+- **Bake All Intersection Layouts** is disabled while traffic runs. The Roads mode edits the level, not a Play copy.
+- The cost per tier has not been measured on a large city.
+- MTI adds no trace counters of its own.
+
+## Related
+
+- [Simulation Lattice](/docs/technology/simulation-lattice/) and [the gameplay guide](/docs/gameplay/simulation-lattice-and-environmental-memory/) for tiers, caps and the CPU budget
+- [AI crowds and director](/docs/gameplay/ai-crowds-and-director/) for the crowd that draws the pedestrians
+- [Vehicles and destruction states](/docs/gameplay/vehicles-and-destruction-states/) for the Vehicle component Near cars use
+- [Unified World Interaction](/docs/technology/unified-world-interaction/) for the Traffic Reaction event
+- [World Cells](/docs/technology/world-cells/), [Environmental Memory](/docs/technology/environmental-memory/), [Render Budget Governor](/docs/technology/render-budget-governor/) and [Mowo Trace](/docs/technology/mowo-trace/)

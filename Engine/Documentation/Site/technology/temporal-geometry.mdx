@@ -1,0 +1,243 @@
+---
+title: Mowo Temporal Geometry (MTG)
+description: Ruts, footprints and craters that sink the terrain and its collision, surface marks per World Cell, and the lasting changes kept in Environmental Memory.
+order: 9
+status: partial
+sources:
+  - Engine/Source/Gameplay/MTG/Api/MTG/TemporalGeometrySystem.h
+  - Engine/Source/Gameplay/MTG/Api/MTG/TemporalGeometryComponent.h
+  - Engine/Source/Gameplay/MTG/Api/MTG/TemporalSurfaceProfile.h
+  - Engine/Source/Gameplay/MTG/Api/MTG/DeformationModel.h
+  - Engine/Source/Gameplay/MTG/Api/MTG/PatchPool.h
+  - Engine/Source/Gameplay/MTG/Api/MTG/CollisionRegionQueue.h
+  - Engine/Source/Gameplay/MTG/Api/MTG/MarkStore.h
+  - Engine/Source/Gameplay/MTG/Api/MTG/TemporalGeometryRecords.h
+  - Engine/Source/Gameplay/MTG/Api/MTG/MMtgSettings.h
+  - Engine/Source/Gameplay/MTG/Api/MTG/MTemporalGeometryStatics.h
+  - Engine/Source/Simulation/Destruction/Api/Destruction/DestructibleComponent.h
+verifiedAt: f2764f487c
+---
+
+Mud takes wheel ruts, snow packs under boots, a blast leaves a crater. Mowo Temporal Geometry (MTG) turns what [Mowo Unified Detail Field (MUDF)](/docs/technology/unified-detail-field/) remembers about the ground into real depth: the terrain you see sinks, and on the surfaces that should, so does the collision a car or a character stands on. For the player the ground shows what happened on it. For you there is nothing to model by hand: terrains deform with project defaults, and you tune depth, recovery and marks.
+
+<Callout type="warning">
+**Status.** Available: terrain deformation from the field's Flattening and Damage channels, per-surface depth and recovery, a pooled set of terrain patches around the camera and ahead of each streaming source, collision updates under a per-frame budget, surface marks merged and capped per World Cell, dents and marks kept in [Mowo Environmental Memory (MEM)](/docs/technology/environmental-memory/), a [Mowo Render Budget Governor (MRBG)](/docs/technology/render-budget-governor/) knob, Visual Scripting nodes, a Terrain component, a Project Settings page and an editor panel. Not available: deformation of meshes other than terrain, roads and floors.
+</Callout>
+
+## What you'll see in your game
+
+- **A car crosses a muddy field.** The wheels press ruts up to 0.18 m deep at full flattening. On mud the collision follows, so the wheels drop into their own track and the car feels it. The ground springs back slowly: 0.002 m a second on mud.
+- **A character walks through snow.** Each step packs the snow up to 0.22 m. Snow recovers faster than mud (0.004 m a second), and the footprints fade as the Detail Field's Flattening relaxes.
+- **A grenade lands on dirt.** The blast leaves a crater up to 0.30 m deep, plus a scorch decal and the dark floor of a crater decal when the project sets those materials. The crater is a dent: it stays, and it is saved with the level in Environmental Memory.
+- **A wall falls.** Destruction dents the ground at its foot.
+
+## How it works
+
+MTG runs in Simulate, Play and the game, never in the edited level: a rut is something that happened, and the level on disk must not carry it. Each frame, after the physics step:
+
+<Flow steps={["Change sources", "Patches", "Depth", "Visual", "Collision", "Marks", "Memory"]} highlight={1} caption="Events reach the Detail Field, the patch pool reads the field back as depth, and the same patches update what you see and what you stand on." />
+
+1. **Change sources.** Footsteps, impacts, explosions and wheel tracks reach the field through [Mowo Unified World Interaction (MUWI)](/docs/technology/unified-world-interaction/). MTG adds what that bridge does not take: scrapes, vehicle damage and destruction, which dent the ground at a wall's foot. Every event also marks where patches are needed.
+2. **Patches.** The terrain is split into patches of 32 × 32 height texels. A pool keeps the patches around the camera and around each [Mowo Predictive Streaming (MPS)](/docs/technology/predictive-streaming/) source resident, looking `mtg.Lookahead` seconds ahead along its velocity. A full pool gives the least recently wanted patch's slot to a new one and puts its ground back. A budgeted number of patches re-read the field each frame.
+3. **Depth.** Each surface has a profile: how deep full Flattening presses, how deep full Damage breaks, the deepest it can go, how fast it springs back and how much of the depth the collision follows.
+4. **Visual.** Changed patches are written into the terrain's height texture, at most `mtg.PatchUploadsPerFrame` per frame. Displacement, the Global Illumination distance field and the ray-tracing tiles rebuild those texels; temporal history drops by itself where depth moved.
+5. **Collision.** The same patches, scaled per surface, update the physics height field in place. A change bigger than `mtg.CollisionSamplesPerFrame` finishes over the next frames. Bodies resting on the changed area are woken. Every height field is built with `p.HeightFieldEditHeadroom` (2 m) of room below its lowest sample; a dent deeper than that rebuilds the shape in the same body, so the ground can sink anywhere, including at the terrain's lowest point.
+6. **Marks.** Scorch, cracks, skids and crater floors are decals kept per World Cell ([Mowo World Cells (MWC)](/docs/technology/world-cells/)). A mark near one of its kind strengthens that mark instead of stacking a second decal, every mark fades over `mtg.MarkLifetime`, and a full cell drops its least recently refreshed mark.
+7. **Memory.** Dents (explosions, destruction, gameplay dents) and marks are written per World Cell into Environmental Memory. See [Saving and recovery](#saving-and-recovery).
+
+Releasing a patch, turning MTG off or stopping Play puts the terrain's own heights back in the texture and the collider.
+
+### Surfaces
+
+The surface under the point decides how deep it goes. A terrain reports the surface of each painted layer; a Temporal Geometry component can force one surface for the whole terrain.
+
+| Surface | Full Flattening | Full Damage | Deepest | Recovery | Collision |
+|---|---|---|---|---|---|
+| Mud | 0.18 m | 0.35 m | 0.40 m | 0.002 m/s | yes |
+| Snow | 0.22 m | 0.30 m | 0.35 m | 0.004 m/s | yes |
+| Sand | 0.10 m | 0.30 m | 0.30 m | 0.010 m/s | yes |
+| Dirt | 0.06 m | 0.30 m | 0.30 m | 0.001 m/s | yes |
+| Gravel | 0.04 m | 0.20 m | 0.20 m | 0.003 m/s | yes |
+| Grass | 0.02 m | 0.25 m | 0.25 m | 0.002 m/s | no |
+
+Every other surface is rigid: it takes marks, never depth. Pressing is immediate; recovery follows the field back up at most at the surface's rate.
+
+### Saving and recovery
+
+Each World Cell with a dent or a mark has one Environmental Memory record per level (`Env.TemporalGeometry.<level>.<cell>`, category CellBound, schema version 1). The records are per cell, not one world-memory record per level, so that the journal budget can forget the craters of a far cell one cell at a time; a level-wide record could only be kept or dropped whole.
+
+MTG writes changed cells at most once a second and flushes them to the crash-safe store when one is attached, so a crater is durable when it happens. Every save, cell unload and level travel captures the journal, and the capture writes the cells still waiting for that second first, so nothing made just before a save is lost. A load, a level travel or a crash recovery that applies the journal gives back the dents and marks of the level being entered, and only those: a journal carries every level the run visited. The dents are stamped into the Detail Field again with Max, so a field that kept its own Damage through the same save is not dented twice. Marks come back with the age they had when last written.
+
+Footprints and ruts are not kept: they recover by design, and the Flattening that made them is not saved. A record written by a newer build stays in the journal but is not read. A record from before records named their level cannot say which level it belongs to, so it is removed with a warning in the log instead of being applied.
+
+## Set it up in the editor
+
+<Steps>
+<Step title="Check the terrain">
+Open a level with a terrain. Nothing else is needed: with `mtg.Enable` and `mtg.AutoAdopt` on (both are by default), every terrain deforms with the project defaults while you Play or Simulate. The edited level never deforms.
+</Step>
+<Step title="Set the surfaces">
+Give each terrain layer a surface: Mud, Snow, Sand, Dirt, Gravel or Grass deform, and every other surface only takes marks. Check the table in [Surfaces](#surfaces) for how deep each one goes.
+</Step>
+<Step title="Tune one terrain">
+Select the terrain and add a **Temporal Geometry** component (Terrain category). Turn **Deform** off to keep the terrain's shape, scale **Depth Scale** and **Recovery Scale** (0 makes the ground follow the field exactly), turn **Deform Collision** off to keep the collider flat, or turn on **Override Surface** and pick a **Surface** for the whole terrain.
+
+<Screenshot id="technology-temporal-geometry-component" alt="Details panel with a Terrain actor selected and the Temporal Geometry component added: Deform on, Depth Scale 1, Recovery Scale 1, Deform Collision on, Override Surface off." caption="The Temporal Geometry component on a terrain." />
+</Step>
+<Step title="Set the project defaults and the mark materials">
+Open **Project Settings ▸ Game ▸ Mowo Temporal Geometry (MTG)**. Set depth, budgets and mark limits, and choose the decal materials for scorch, cracks, skids and crater floors. A kind with no material leaves no mark. The page is saved to `Config/DefaultGame.ini`.
+
+<Screenshot id="technology-temporal-geometry-settings" alt="Project Settings window on Game ▸ Mowo Temporal Geometry (MTG) showing the deformation, change source and mark fields, with the four mark material fields at the bottom." caption="The Mowo Temporal Geometry (MTG) project settings." />
+</Step>
+<Step title="Play and look">
+Press Play, drive or walk over soft ground, and open **Window ▸ Debug & Profiling ▸ Temporal Geometry**. Press **Toggle Debug View** to draw the resident patches.
+</Step>
+</Steps>
+
+## Inspect it while it runs
+
+Open **Window ▸ Debug & Profiling ▸ Temporal Geometry**, next to Detail Field. Under **TEMPORAL GEOMETRY** it has these rows:
+
+- **State**: terrains that deform, with auto-adopt and the depth scale.
+- **Patches** and **This frame**: patches resident and deformed, the deepest depth, evictions, and this frame's reads, uploads and patches waiting.
+- **Collision:** rectangles this frame, samples written, samples pending and the budget.
+- **Marks:** marks in cells, the cap, merges and capped removals.
+- **Change sources:** field events fed, skid marks and whether the feed is on.
+- **Environmental Memory:** cells, dents, record writes and restores.
+
+The buttons are **Toggle Deformation** (`mtg.Enable`), **Toggle Debug View** (`mtg.Debug`), **Toggle Event Feed** (`mtg.FeedDetailField`), **Log Stats** (`mtg.Stats`) and **Reset Ground** (`mtg.Reset`).
+
+<Screenshot id="technology-temporal-geometry-panel" alt="Mowo Editor in Play with the Temporal Geometry panel docked beside the viewport; a car has driven across a muddy terrain leaving ruts, mtg.Debug on so the resident patches show as green and grey outlines." caption="The Temporal Geometry panel during Play." />
+
+With `mtg.Debug` on, the viewport draws the resident patches: green where deformed, grey where flat, orange where waiting for an upload. The marks are drawn too.
+
+<Screenshot id="technology-temporal-geometry-debug-view" alt="Viewport in Play with the Mowo Temporal Geometry debug view on: a car stands at the end of two ruts across a muddy slope; patches around the ruts are outlined green, the others grey, and one orange." caption="The debug view: green patches carry depth, grey are flat, orange wait for an upload." />
+
+Console commands: `mtg.Stats` prints the same numbers as the panel; `mtg.Reset` puts every terrain's heights and collision back and removes every mark. The field keeps its values, so patches come back from it while the Detail Field still holds them.
+
+MTG records no [Mowo Trace (MTR)](/docs/technology/mowo-trace/) channel of its own. The Detail Field's `mudf` channel and the `muwi` channels show what feeds it.
+
+## Visual Scripting
+
+**Temporal Geometry Statics** gives these nodes:
+
+| Node | What it does |
+|---|---|
+| **Stamp Temporal Rut** | Presses the ground: a rut or a track `radius` metres wide, `strength` 0 to 1 of the surface's full rut depth. |
+| **Stamp Temporal Dent** | Breaks the ground: a dent or a crater `radius` metres wide, `strength` 0 to 1 of the surface's full crater depth. Damage is saved with the world. |
+| **Get Temporal Depth** | Metres the ground at a position sits below the terrain's own height (0 where nothing is deformed or resident). |
+| **Add Temporal Mark** | A surface mark: kind 0 scorch, 1 crack, 2 skid, 3 crater floor, at a position with a normal, a size and a strength. Returns its id, 0 when the project set no material for that kind. |
+| **Set Temporal Geometry Enabled**, **Is Temporal Geometry Enabled** | Turn deformation on or off, and read it. |
+| **Get Temporal Deformed Patch Count** | Patches carrying depth right now. |
+| **Reset Temporal Geometry** | Puts every terrain's heights back and removes every mark. |
+
+Example: a scripted explosion that leaves a crater.
+
+1. On your explosion event, call **Stamp Temporal Dent** at the blast position with radius 4 and strength 1.
+2. Call **Add Temporal Mark** with kind 0 (scorch) at the same position, normal up, size 5, strength 1.
+3. Call **Add Temporal Mark** with kind 3 (crater floor), size 3.
+4. To check the result, call **Get Temporal Depth** at the position and print it.
+
+The dent goes into the Detail Field like any other change, so it recovers and saves the same way.
+
+<Screenshot id="technology-temporal-geometry-vs-graph" alt="Visual Script editor with an event graph: an explosion custom event feeding Stamp Temporal Dent (radius 4, strength 1), then two Add Temporal Mark nodes (kind 0 and kind 3), then Get Temporal Depth into Print String." caption="A scripted crater from Visual Scripting." />
+
+## C++
+
+`FTemporalGeometrySystem::GetActive()` returns the system of the world Play or the game runs, or null. <Source path="Engine/Source/Gameplay/MTG/Api/MTG/TemporalGeometrySystem.h" />
+
+```cpp title="Crater.cpp" nocompile
+#include "MTG/TemporalGeometrySystem.h"
+
+using namespace Mowo;
+
+// Digs a crater and returns how deep the ground is there now.
+float DigCrater(const FWorldPosition& position) {
+	FTemporalGeometrySystem* mtg = FTemporalGeometrySystem::GetActive();
+	if (!mtg) {
+		return 0.0f;
+	}
+
+	mtg->StampDent(position, 4.0f, 1.0f);
+	mtg->AddMark(ETemporalMarkKind::Scorch, position, Vec3(0.0f, 1.0f, 0.0f), 5.0f, 1.0f);
+
+	return mtg->GetDepthAt(position);
+}
+```
+
+- `StampRut` and `StampDent` take a position, a radius in metres and a strength from 0 to 1.
+- `AddMark` takes an `ETemporalMarkKind` (Scorch, Crack, Skid, Crater) and returns the mark's id, 0 without a decal material.
+- `GetStats` returns an `FTemporalGeometryStats` with the numbers the panel shows, and `ResetAll` puts the ground back.
+- `GetProfiles()` gives the `FTemporalSurfaceProfiles`: the per-surface depth, recovery and collision values the table above lists.
+- The component is `TemporalGeometryComponent`, the project settings class is `MMtgSettings`. <Source path="Engine/Source/Gameplay/MTG/Api/MTG/MMtgSettings.h" />
+
+## Settings reference
+
+**Project Settings ▸ Game ▸ Mowo Temporal Geometry (MTG)** holds the project's values; each one sets its console variable each time a world starts the system, so a value typed in the console or passed on the command line still wins for the session. The same console variables appear on a generated page of the Engine settings under the name Temporal Geometry.
+
+| Console variable | Default | What it does |
+|---|---|---|
+| `mtg.Enable` | 1 | Turns deformation on; 0 puts every terrain's own heights back. |
+| `mtg.AutoAdopt` | 1 | Every terrain deforms unless a Temporal Geometry component turns it off; 0 deforms only terrains with the component. |
+| `mtg.DepthScale` | 1 | Multiplies every surface's depth (0 to 4). |
+| `mtg.Patches` | 96 | Patches that may carry depth at once (1 to 1024). |
+| `mtg.PatchUploadsPerFrame` | 8 | Patches written to the height texture per frame; twice as many re-read the field (1 to 64). |
+| `mtg.PatchRadius` | 40 m | Distance around the camera and each streaming source where patches stay resident (4 to 512 m). |
+| `mtg.Lookahead` | 1.5 s | How far ahead along each streaming source's velocity patches are made resident (0 to 10 s). |
+| `mtg.CollisionSamplesPerFrame` | 4096 | Height field samples rewritten per frame (64 to 262144). |
+| `mtg.FeedDetailField` | 1 | Scrapes, vehicle damage and destruction are stamped into the field. |
+| `mtg.WheelStamps` | 1 | Wheels keep the patches under them resident and leave skid marks on rigid ground. |
+| `mtg.WheelStampSpacing` | 0.3 m | Distance a skidding wheel slides between two skid marks (0.05 to 4 m). |
+| `mtg.MarksPerCell` | 48 | Most marks one World Cell keeps (1 to 4096). |
+| `mtg.MarkMergeRadius` | 0.75 m | A mark this close to one of its kind merges into it (0 to 16 m). |
+| `mtg.MarkLifetime` | 600 s | Time a mark takes to fade; 0 keeps it until the cap removes it (up to 86400 s). |
+| `mtg.Debug` | 0 | Draws resident patches (green deformed, grey flat, orange waiting) and marks. Not on the Game page: set it from the panel, the generated Temporal Geometry page or the console. |
+
+| Mark material field | Leaves |
+|---|---|
+| `ScorchMaterial` | the scorch an explosion leaves |
+| `CrackMaterial` | cracks a hard impact leaves on rigid ground |
+| `SkidMaterial` | the skid a sliding tyre leaves on rigid ground |
+| `CraterMaterial` | the dark floor of a crater on soft ground |
+
+Each is a decal material in the project. An empty field leaves that kind of mark out.
+
+| Temporal Geometry component field | Default | Effect |
+|---|---|---|
+| **Deform** | on | Off keeps this terrain's shape whatever drives over it; marks still land. |
+| **Depth Scale** | 1 | Multiplies every surface's depth on this terrain (0 to 4). |
+| **Recovery Scale** | 1 | Multiplies how fast the ground rises back; 0 makes it follow the field exactly (0 to 10). |
+| **Deform Collision** | on | The collider sinks with the ground on surfaces whose profile allows it. |
+| **Override Surface** | off | Treat the whole terrain as one surface. |
+| **Surface** | Mud | The surface the whole terrain deforms as when Override Surface is on. |
+
+## Performance and budgets
+
+- **Visual cost** is bounded by `mtg.PatchUploadsPerFrame` (8 patches written to the height texture per frame) and by `mtg.Patches` (96 patches resident).
+- **Collision cost** is bounded by `mtg.CollisionSamplesPerFrame`. A big dent finishes over several frames, so the collider can lag the visual by a few frames.
+- **Memory:** a patch is 32 × 32 height texels and the pool holds `mtg.Patches` of them. A full pool recycles the least recently wanted patch.
+- MRBG moves `mtg.PatchUploadsPerFrame`: it lowers it by 2 (not below 2) on frame spikes and gives it back when there is headroom. Deformation then arrives over more frames; nothing else changes.
+- Marks are capped per cell (`mtg.MarksPerCell`) and fade over `mtg.MarkLifetime`, so decals do not accumulate.
+
+## Limits and known issues
+
+- Only terrain deforms. Meshes, roads and floors do not.
+- A dedicated server has no height texture: it deforms collision only.
+- Ruts and footprints do not survive a save or a crash; dents and marks do.
+- Dents are kept per World Cell up to 64; a full cell keeps the dents that moved the most ground.
+- MTG never deforms the edited level. Use Simulate or Play to see it.
+- Every surface that is not in the table above is rigid: it takes marks, never depth.
+
+Structural destruction stays in the [destruction system](/docs/gameplay/destruction/): intact, damaged and destroyed states, fracture and debris are its. MTG only dents the ground at the foot of what fell.
+
+## Related
+
+<CardGrid>
+<Card title="Unified Detail Field" href="/docs/technology/unified-detail-field/" icon="Layers">Where flattening and damage are stored.</Card>
+<Card title="Unified World Interaction" href="/docs/technology/unified-world-interaction/" icon="Layers">The events that press and dent the ground.</Card>
+<Card title="Environmental Memory" href="/docs/technology/environmental-memory/" icon="Layers">Keeps dents and marks across saves.</Card>
+<Card title="World Cells" href="/docs/technology/world-cells/" icon="Layers">Marks are kept per cell.</Card>
+<Card title="Predictive Streaming" href="/docs/technology/predictive-streaming/" icon="Layers">Patches are made resident ahead of each source.</Card>
+<Card title="Render Budget Governor" href="/docs/technology/render-budget-governor/" icon="Layers">Moves the patch upload budget.</Card>
+<Card title="Vehicles and destruction states" href="/docs/gameplay/vehicles-and-destruction-states/" icon="Layers">Wheels and wrecks that feed the ground.</Card>
+</CardGrid>

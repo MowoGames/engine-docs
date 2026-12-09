@@ -1,7 +1,7 @@
 ---
 title: Screen readers
 sidebarTitle: Screen readers
-description: How game UI is exposed to screen readers such as Narrator and NVDA, how widgets get roles and names, and how to announce events like an updated objective.
+description: How game UI is exposed to screen readers such as Narrator, NVDA, VoiceOver and Orca, how widgets get roles and names, and how to announce events.
 order: 8
 sources:
   - Engine/Source/UI/Miri/Api/Miri/Accessibility/CMiriAccessibility.h
@@ -9,13 +9,17 @@ sources:
   - Engine/Source/UI/Miri/Api/Miri/Framework/MWidget.h
   - Engine/Source/Gameplay/MiriGraphics/Api/MiriGraphics/Statics/MUIStatics.h
   - Engine/Source/Platform/Platform/Api/Platform/PlatformScreenReader.h
-verifiedAt: 6967790a0
+verifiedAt: 1c2438886
 ---
 
-A player who uses a screen reader hears the UI instead of seeing it. Miri builds an **accessibility tree** from the widgets on screen and hands it to the operating system. On Windows that is UI Automation, which Narrator, NVDA and JAWS read. There is nothing to switch on: the bridge attaches to the game window at startup and does its work while a screen reader is running.
+A player who uses a screen reader hears the UI instead of seeing it. Miri builds an **accessibility tree** from the widgets on screen and hands it to the operating system. On Windows that is UI Automation, which Narrator, NVDA and JAWS read; on macOS it is NSAccessibility, which VoiceOver reads; on Linux it is AT-SPI, which Orca reads. There is nothing to switch on: the bridge attaches to the game window at startup and does its work while a screen reader is running.
 
 <Callout type="note">
-Windows is the only platform with a bridge today. On macOS and Linux `FPlatformScreenReader::IsSupported()` is false, announcements are dropped and the window exposes nothing inside it. The interface the platforms implement is small (publish a tree, raise focus, announce), so VoiceOver and AT-SPI bridges can follow without touching widgets <Source path="Engine/Source/Platform/Platform/Api/Platform/PlatformScreenReader.h" />.
+On macOS the elements hang off a transparent view over the window, so clicks still reach the game, and VoiceOver's press and focus requests arrive through the same queue as on Windows. On Linux the game registers itself as an application on the desktop's accessibility bus, the way GTK and Qt programs do, and answers Orca's questions from a background thread, so a game busy loading still answers. It needs `libdbus-1` (installed on every desktop distribution) and a desktop session; without either, or with `NO_AT_BRIDGE=1` set, the bridge prints one line saying why and the window exposes nothing inside it. On Android, iOS and the web `FPlatformScreenReader::IsSupported()` is false and announcements are dropped. The interface the platforms implement is small (publish a tree, raise focus, announce, hand back the reader's requests), so another bridge can follow without touching widgets <Source path="Engine/Source/Platform/Platform/Api/Platform/PlatformScreenReader.h" />.
+</Callout>
+
+<Callout type="warning">
+The Linux bridge has not yet been checked against a running Orca. Its roles, states, paths and tree updates are tested on every platform, but these are unconfirmed until a Linux session proves them: that Orca finds the game in its application list, follows focus and speaks the focused control, reads a slider's value and an edit box's text, follows the caret and selection as you type and select, highlights the characters it reads and lets Accerciser's text view locate them, edits a text box through its EditableText interface (insert, delete, cut, copy, paste), sets a slider from its value field and steps it by the slider's own step, and speaks announcements. Announcements use the AT-SPI announcement event, which Orca understands from version 45 on; older versions do not speak them.
 </Callout>
 
 ## What a screen reader sees
@@ -27,17 +31,29 @@ Each widget with a role, or with an accessible label, becomes one element. Every
 | `MButton`, `MHyperlink` | Button, link | Name from its label |
 | `MCheckBox`, `MToggleSwitch` | Check box | On, off or mixed (Toggle pattern) |
 | `MRadioButton` | Radio button | Selected or not (Selection pattern) |
-| `MSlider` | Slider | Minimum, maximum and value (Range pattern) |
+| `MSlider` | Slider | Minimum, maximum and value (Range pattern); the reader can set the value, and steps it as far as an arrow key does |
 | `MProgressBar` | Progress bar | 0 to 100, also spoken as `50%` |
 | `MExpandableArea` | Button | Expanded or collapsed (Expand/Collapse pattern) |
-| `MEditableTextBox`, `MSearchBox`, multi-line box | Edit | The text (Value pattern); a password never leaves the box |
-| `MNumericField` | Spin button | The number with its units |
+| `MEditableTextBox`, `MSearchBox`, multi-line box | Edit | The text (Value and Text patterns), the caret and the selection while focused; the reader can move the caret, select and set the text. A password never leaves the box, and neither does its caret |
+| `MNumericField` | Spin button | The number with its units, its range, and the caret while you type into it; the reader can set the number or type an expression |
+| `MComboBox` | Combo box | The chosen item; the reader can choose another by its text |
 | `MTextBlock` | Text | The text |
+| `MRichTextBlock` | Text | The text without its markup; an inline image is the object replacement character (U+FFFC), as in any accessible text |
 | A container with an accessible label | Group | Its name, with its children inside |
 
 A control is one element: the text inside a button names the button and is not read again as a child. Lists, menus, tab lists, trees, dialogs and groups keep their children.
 
 A screen reader can also act: pressing its "activate" command on a button invokes the widget's own accept, the same as a gamepad's accept, and moving its cursor to a control focuses it. Toggling a check box, expanding a section and selecting a radio button go through the same path.
+
+A reader can also edit. Moving the caret or selecting text in a box (a braille display's routing keys, VoiceOver's text rotor, Narrator's selection commands) moves the box's own caret and selection, focusing it first if needed. Setting a value sets it the way the keyboard would: a slider or numeric field clamps the number to its range and fires its value-changed event (a numeric field also fires its commit), a text box takes the text as one edit and commits it, a combo box fires its selection-changed event. A read-only or disabled control refuses, and says so: the reader reports it read-only. A reader's increment and decrement move a slider or numeric field by the widget's own step, the one its arrow keys take, and by a tenth of the range only for a widget that has none.
+
+On Linux a writable text box also offers Orca the AT-SPI EditableText interface: inserting, deleting, cutting, copying and pasting text at any offset. Each goes through the same path as the keys that make it, so it is one undo step, a read-only box refuses it (copying aside), a password never reaches the clipboard, and the change commits when focus leaves the box, as typing does. Every request is applied on the UI thread between frames, never on the screen reader's thread, so a widget's events run where your code expects them.
+
+The caret and selection count characters the way each reader does (UTF-16 units for UI Automation and VoiceOver, characters for Orca), so an accented letter or an emoji is one step, never half of one. A box holds one selection.
+
+Each reader can also ask where a character is drawn, which is how a magnifier follows the caret, a braille display routes to a letter and a reader highlights what it speaks. The answer comes from the layout the widget paints, for text boxes and for labels (`MTextBlock`, `MRichTextBlock`, with their justification, wrap and ellipsis; the characters an ellipsis hides share its box): one rectangle per line a range is drawn on (a range across a wrap gets two), a thin sliver at the caret for an empty range, nothing for text scrolled or clipped out of view, in screen coordinates at the window's display scale. Pointing at a character works the other way round (Narrator's mouse reading, VoiceOver's pointer, Orca's flat review). A password box reports no positions; neither does a label whose accessible label replaces its text, a lone icon glyph, or rich text still typing itself out, and those answer with the widget's whole rectangle.
+
+Right-to-left text is laid out by the Unicode bidirectional algorithm and shaped per direction, so an Arabic or Hebrew word inside an English line is drawn reversed while offsets still count in reading order. A character's rectangle is where it is drawn. The caret for an offset is the one the text box draws: on the leading edge of the character after it, which for a right-to-left character is its right edge. At a direction boundary that is the far side of the right-to-left word ("abc |" before a Hebrew word puts the caret at the word's right end, not beside the space), and past the end of a line that ends in a right-to-left word it is that word's left edge. A right-to-left paragraph starts at the right edge, and left and right justification swap for it, as they do when it is painted. A custom widget takes part by overriding `GetAccessibleState` (set `Editable`, `CaretOffset`, `SelectionStart` and `SelectionEnd`, in UTF-8 bytes) and `SetAccessibleSelection`, `SetAccessibleNumericValue` or `SetAccessibleText` on `MWidget`; return false from one to refuse. For character positions it overrides `GetAccessibleTextGeometry` (the layout it paints its text with, where and with which justification, or for text it lays out itself the drawn character boxes), for the Linux edits `ApplyAccessibleEdit`, and for its step `RangeStep` in `GetAccessibleState` <Source path="Engine/Source/UI/Miri/Api/Miri/Framework/MWidget.h" />.
 
 ## Name controls well
 
@@ -82,4 +98,6 @@ A screen reader user also navigates with the keyboard or a gamepad, so everythin
 
 ## Check it
 
-Turn on Narrator (<Kbd>Win</Kbd> + <Kbd>Ctrl</Kbd> + <Kbd>Enter</Kbd>), start the game and move through each screen with Tab or the gamepad. Every control should be announced with a name, a role and its state, and nothing hidden should be read. The Accessibility Insights tool shows the same tree the reader gets, element by element.
+Turn on Narrator (<Kbd>Win</Kbd> + <Kbd>Ctrl</Kbd> + <Kbd>Enter</Kbd>), start the game and move through each screen with Tab or the gamepad. Every control should be announced with a name, a role and its state, and nothing hidden should be read. In a text box the reader should speak each character as you type and move the caret, and read the selection as you extend it, and Magnifier set to follow the text cursor should keep the caret in view. Narrator's mouse reading over a label should speak the word under the pointer. With Arabic or Hebrew text, a caret moved across the boundary between an English and a right-to-left word should jump to the far end of that word, where the box draws it. The Accessibility Insights tool shows the same tree the reader gets, element by element.
+
+On macOS turn on VoiceOver (<Kbd>Cmd</Kbd> + <Kbd>F5</Kbd>); on Linux start Orca (<Kbd>Super</Kbd> + <Kbd>Alt</Kbd> + <Kbd>S</Kbd> on GNOME). Accerciser shows the tree Orca reads on Linux.

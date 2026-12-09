@@ -4,7 +4,7 @@ description: The clang toolchain a game module compiles with, the versions Engin
 order: 4
 sources:
   - Engine/Config/Toolchains.ini
-verifiedAt: 6967790a0
+verifiedAt: e227011bed
 ---
 
 `mbt` compiles your C++ modules with Clang. On Windows that is clang-cl, lld-link and llvm-lib, building against the Microsoft C++ standard library, C runtime and Windows SDK; `cl.exe` and `link.exe` never run. The engine's own modules come prebuilt with the install, so the toolchain only has to match them.
@@ -14,11 +14,42 @@ verifiedAt: 6967790a0
 | Platform | `--platform` | Architecture | Status |
 |---|---|---|---|
 | Windows | `win-x64` | x64 | The platform the installed editor build runs on. Builds, runs and packages |
-| macOS | `osx-arm64` | arm64 | <Status /> No installed build yet |
-| Linux | `linux-x64` | x64 | <Status /> No installed build yet; the engine does not link on Linux |
-| Web | `web-wasm32` | wasm32 | <Status /> In development: the game only, built with the Emscripten SDK. See [Ship to the web](/docs/shipping/web-platform/) |
+| macOS | `osx-arm64` | arm64 | Supported; builds natively on a Mac, with Xcode's clang |
+| Linux | `linux-x64` | x64 | <Status /> No installed build yet; nothing windowed has run on Linux |
+| Android | `android-arm64` | arm64 | <Status /> In development; packaged with `mbt package-android` |
+| iOS | `ios-arm64` | arm64 | <Status /> In development; packaged with `mbt package-ios` on a Mac |
+| Web | `web-wasm32` | wasm32 | <Status /> In development: the game only, built with the Emscripten SDK; the test project's main scene renders in Chrome. See [Ship to the web](/docs/shipping/web-platform/) |
 
 The [platforms page](/docs/reference/platforms/) lists the graphics API each platform uses.
+
+### Cross-compiling from one host
+
+`mbt build -p <platform>` for a platform other than the one you run on is a cross-compile and resolves its toolchain first; when it is missing the build stops with a message that names the fix.
+
+| Target | Needs |
+|---|---|
+| `linux-x64` | A glibc sysroot: `MOWO_LINUX_SYSROOT`, or the one `mbt thirdparty sysroot` unpacks (`[LinuxSysroot]` has no published archive yet) |
+| `osx-arm64` | A MacOSX SDK in `SDKROOT` and an osxcross clang on `PATH`; on a Mac it is native |
+| `ios-arm64` | The iPhoneOS SDK: Xcode on a Mac, or `MOWO_IOS_SDKROOT`. `SDKROOT` is deliberately ignored for iOS |
+| `android-arm64` | The NDK r26 or later (`ANDROID_NDK_ROOT` or `Engine/ThirdParty/AndroidNDK`), API 26 unless `MOWO_ANDROID_API` says otherwise |
+| `web-wasm32` | Emscripten 7.0.3 or later |
+
+Signing, notarizing and archiving Apple apps need a Mac with Xcode. See [Platforms and graphics APIs](/docs/reference/platforms/) for which platforms ship today.
+
+### Platform names you can type
+
+`--platform` (and `-p`) accepts the canonical id and a few aliases, case-insensitively:
+
+| Platform | Accepted values |
+|---|---|
+| Windows | `win-x64`, `win64`, `windows`, `win`, `x64-windows` |
+| Linux | `linux-x64`, `linux`, `linux64`, `x86_64-linux`, `x64-linux` |
+| macOS | `osx-arm64`, `macos-arm64`, `macos`, `mac`, `osx`, `arm64-macos`, `darwin` |
+| Android | `android-arm64`, `android`, `arm64-android`, `aarch64-android` |
+| iOS | `ios-arm64`, `ios`, `iphoneos`, `arm64-ios` |
+| Web | `web-wasm32`, `web`, `wasm32`, `emscripten` |
+
+Anything else is a usage error (exit code `2`, see [Exit codes](/docs/build-tool/exit-codes/)). Scripts and CI should use the canonical id.
 
 ## Pinned versions
 
@@ -27,10 +58,23 @@ The [platforms page](/docs/reference/platforms/) lists the graphics API each pla
 | Section | What it pins | Minimum | Preferred |
 |---|---|---|---|
 | `[LLVM]` | clang-cl and lld-link | 20.1 | 23 |
-| `[MsvcToolset]` | The Visual C++ standard library, C runtime and libraries clang-cl compiles against (not the compiler) | 14.38 | 14.51 |
+| `[MsvcToolset]` | The Visual C++ standard library, C runtime and libraries clang-cl compiles against (not the compiler) | 14.38 | 14.52 |
 | `[WindowsSdk]` | The Windows SDK | 10.0.22621.0 | 10.0.26100.0 |
 
 Below the minimum is an error and the build refuses it. Between the minimum and the preferred version builds with a warning. A preferred version given as a prefix (`23`) matches every version under it. A section can also list `+BannedVersions` with a reason, which is an error even above the minimum.
+
+### Other sections in the file
+
+`Toolchains.ini` pins more than the Windows toolchain. The other sections are read only for the platform they serve:
+
+| Section | Used for | Pin |
+|---|---|---|
+| `[AppleClang]` | macOS builds, with Xcode's clang (there is no upstream LLVM pin) | minimum 17.0, preferred 23 |
+| `[Emscripten]` | `web-wasm32` builds; the SDK is found through `MOWO_EMSDK` or `EMSDK`, the section's `Path`, then `PATH` | Emscripten 7.0.3 |
+| `[LinuxSysroot]` | Linking Linux binaries from Windows or macOS without Docker; `mbt thirdparty sysroot` downloads it | empty until one is published |
+| `[LLVMDev]` | An LLVM development tree of the same version as the compiler, used to build the engine's protection plugin | optional |
+
+`[WiX]` pins the installer tool the engine's own launcher uses and does not matter for a game.
 
 ## How mbt finds a toolchain
 
@@ -46,9 +90,13 @@ The Visual C++ toolset and the Windows SDK are found through `vswhere` and the W
 |---|---|
 | A toolchain below the minimum, or none found | Install the pinned LLVM, or set `LLVM_PATH`; run `mbt doctor` |
 | The Visual C++ libraries or the Windows SDK are missing | Add the C++ workload in the Visual Studio installer |
-| `Unknown --platform` | Use `win-x64` |
+| `Unknown --platform` | Use a value from the table above, for example `win-x64` |
+| A Web build says the Emscripten SDK is missing | Set `MOWO_EMSDK` to an emsdk install, or the `Path` under `[Emscripten]` |
+| A Linux build cannot find a sysroot | Set `MOWO_LINUX_SYSROOT`, or run `mbt thirdparty sysroot` once one is published |
 
 ## Related
 
 - [Install Mowo](/docs/getting-started/installing/)
 - [Build configurations](/docs/build-tool/configurations/)
+- [Platforms and graphics APIs](/docs/reference/platforms/)
+- [Exit codes](/docs/build-tool/exit-codes/)

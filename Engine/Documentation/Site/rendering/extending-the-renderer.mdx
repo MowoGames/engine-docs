@@ -6,7 +6,7 @@ order: 18
 sources:
   - Engine/Source/Gameplay/SceneRenderer/Api/Renderer/RenderPassExtension.h
   - Engine/Source/Gameplay/SceneRenderer/Api/Renderer/SceneRenderer.h
-verifiedAt: 55c6d3930
+verifiedAt: 37c95f4067
 ---
 
 A game module or Feature or Kit can add GPU work at a fixed place in the frame without changing `SceneRenderer`. You register a pass at an insertion point, say which scene textures it reads and writes, and record it with the `Renderer::` API. The renderer adds it to its frame graph, so the barriers before and after your pass are handled for you.
@@ -19,7 +19,7 @@ A game module or Feature or Kit can add GPU work at a fixed place in the frame w
 |---|---|---|
 | `AfterGBuffer` | After the G-Buffer pass and GPU foliage | The opaque G-Buffer and depth. Nothing is lit. |
 | `BeforeLighting` | After decals, AO and ray-traced sun shadows | The G-Buffer as lighting will read it. |
-| `AfterLighting` | After direct light, MegaLights, Global Illumination, SSGI and subsurface scattering | `SceneColor` holds opaque lit radiance. The sky is next. |
+| `AfterLighting` | After direct light, MegaLights, Global Illumination and subsurface scattering | `SceneColor` holds opaque lit radiance. The sky is next. |
 | `BeforeTranslucency` | After sky, clouds, fog and reflections | `SceneColor` without glass, water and particles. |
 | `AfterTonemap` | After the tonemap, before lens flare and the final pass (under `r.PostOrder 0` also before TAA) | `PostTonemapColor` holds the display-encoded image. |
 | `BeforeUI` | After the final pass and the editor overlays | `Output` is the presentable image the UI draws over. |
@@ -35,6 +35,7 @@ A pass names the textures it touches with <Source symbol="ESceneTexture" />:
 | `GBufferA` | RGBA8 sRGB: albedo (sampled as linear), metallic | Every point |
 | `GBufferB` | RGBA16F: world normal, roughness | Every point |
 | `GBufferC` | RGBA16F: emissive, AO | Every point |
+| `GBufferD` | RGBA8: clear coat and surface codes, including the precomputed-lighting marker | Every point |
 | `PostTonemapColor` | RGBA8 for SDR, RGBA16F for an HDR display | `AfterTonemap` and `BeforeUI` |
 | `Output` | The presentable image | `BeforeUI` only |
 
@@ -97,6 +98,7 @@ The body receives an <Source symbol="FRenderPassContext" />:
 - `GetTexture(texture)` returns each declared texture, already in the state you asked for.
 - `Width` and `Height` are the active render extent. With dynamic resolution the frame renders into the top-left of a larger allocation, so do not use the texture size.
 - `OutputWidth` and `OutputHeight` are the size of `PostTonemapColor` and `Output` when an upscaler resolved the frame.
+- `PreExposure` is the factor scene color is stored multiplied by; multiply what you add to `SceneColor` by it.
 - `FrameIndex`, `View` and `Projection` describe the current view.
 
 Record with the `Renderer::` API: bind your pipeline and descriptor sets, then draw or dispatch. Whatever runs after your pass gets its own barriers, so a UAV write into `SceneColor` is transitioned back before the sky draws into it.
@@ -109,11 +111,42 @@ Registration is thread-safe. Each registration bumps a generation number; the re
 
 ## Module lifetime
 
-Every entry remembers the module that registered it. When that module unloads, the engine drains the rendering thread and removes its passes, clearing each body while the module is still mapped, so no graph calls into freed code. This is a safety net: still call `Unregister` in your module's shutdown, and destroy your pipelines only after the GPU has finished with them, as the example does with `Renderer::WaitIdle()`.
+Every entry remembers the module that registered it. When that module unloads, the engine drains the rendering thread and removes its passes, clearing each body while the module is still mapped, so no graph calls into freed code. This is a safety net: still call `Unregister` in your module's shutdown, and destroy your pipelines only after the GPU has finished with them, as the example does with `Renderer::WaitIdle()`. `Renderer::WaitIdleFor(milliseconds)` is the same wait with a deadline: it returns false when the GPU is still busy, and then nothing it may read can be freed yet.
 
 ## Drawing through the scene renderer
 
 Most content reaches the renderer through components in a scene, and the scene's render bridge submits it each frame. When you drive a `SceneRenderer` yourself, bracket a frame with `BeginScene(camera, environment)` and `EndScene()`, and submit between them with `SubmitStaticMesh`, `SubmitSkinnedMesh`, `SubmitDirectionalLight`, `SubmitPointLight`, `SubmitSpotLight`, `SubmitRectLight`, `SubmitDecal`, `SubmitReflectionProbe`, `SubmitFogVolume` and `SubmitDebugLines` (). One renderer can drive several views with `CreateView`: each view owns its resolution-sized targets, temporal history and eye adaptation (a screenshot or capture view meters its own exposure), and the scene-wide data (shadow atlases, Global Illumination volumes, pipelines) is shared.
+
+## Choose the insertion point
+
+| You want to | Use | Why |
+|---|---|---|
+| Write extra data into the G-Buffer, or read it before anything is lit | `AfterGBuffer` | The opaque G-Buffer and depth are written and nothing is lit yet |
+| Change what lighting will see (a stain, a mask) | `BeforeLighting` | Decals, ambient occlusion and ray-traced sun shadows are done and the lighting pass is next |
+| Add light or glow to the lit scene | `AfterLighting` | `SceneColor` holds the lit opaque radiance; the sky is drawn next |
+| Draw into the scene under glass, water and particles | `BeforeTranslucency` | Sky, clouds, fog and reflections are in |
+| Draw on the final display image | `AfterTonemap` | `PostTonemapColor` holds the display-encoded image, so a color you write is the color the player sees |
+| Draw over everything the renderer made, including editor overlays | `BeforeUI` | `Output` is the presentable image and the UI draws over it |
+
+If your effect is a fullscreen look driven by the scene color and a few parameters, a [post-process material](/docs/rendering/how-to-author-a-post-process/) needs no C++ and no pass registration. Use an extension pass when you need your own pipeline, your own buffers or compute work.
+
+## Rules of thumb
+
+- **Multiply what you add by `PreExposure`.** Scene color is stored pre-multiplied by `ctx.PreExposure` so bright scenes do not overflow the HDR targets. A pass that adds radiance to `SceneColor` multiplies what it adds by it; a pass that reads `SceneColor` as a physical value divides by it.
+- **Use `Width` and `Height` for the extent, never the texture size.** With dynamic resolution the frame renders into the top-left of a larger allocation, and a pass that covers the whole texture draws garbage into the unused part.
+- **Declare every texture you touch.** A texture the pass does not declare is not in the state your commands expect. The graph orders your pass by what you read and write, so a pass that writes `SceneColor` runs before the pass that reads it.
+- **`GBufferA` is sRGB.** It has no storage view, so you cannot write it as an `UnorderedAccess` texture. Declare it as a `RenderTarget`.
+- **Tonemapped textures arrive late.** `PostTonemapColor` exists from `AfterTonemap`, and `Output` only at `BeforeUI`. A pass that names one earlier is skipped there with one warning.
+- **Keep the body cheap to build.** It runs every frame: reuse pipelines and descriptor sets you created at startup, and create nothing in the body that you could create once.
+
+## Check that your pass runs
+
+`FRenderPassExtensions::Count()` and `CountAt(point)` tell you how many passes are registered in total and at one point, and `RunCount(handle)` how many times the pass body has run. If a pass never runs, check in this order:
+
+1. The registration happened, and your module was still loaded: a module's passes are removed when it unloads.
+2. The point has the textures you declared. A pass is skipped, with one warning in the log, when a declared texture does not exist at its point yet.
+
+`FRenderPassExtensions::Generation()` increases with each registration. The renderer rebuilds the graph of a point when it sees a new generation, so a pass added mid-session appears on the next frame, not in the middle of one.
 
 ## API reference
 

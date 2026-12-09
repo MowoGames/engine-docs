@@ -1,0 +1,98 @@
+---
+title: "How-to: package for Android"
+sidebarTitle: Package for Android
+description: Install the Android toolchain, build an APK or AAB with mbt package-android, put it on a phone with mbt deploy android and read its log.
+order: 14
+status: in-development
+sources:
+  - Engine/Config/BaseDeviceProfiles.ini
+verifiedAt: 38383f8f57
+---
+
+`mbt package-android` builds the game for Android, cooks its content and writes a Gradle project around it. With `--artifacts` it runs Gradle and leaves an APK or an Android App Bundle. `mbt deploy android` then installs the APK over `adb`.
+
+<Callout type="warning" title="Not run on a device yet">
+Android support is in development. The packaging commands exist and are described here from what they do, but the engine team has not run a packaged game on an Android device. Treat every step below as untested on hardware, and expect to find problems. The device profile rows for phones are first guesses, not measurements (see [Platform performance budgets](/docs/shipping/platform-performance-budgets/)).
+</Callout>
+
+## What you get
+
+- One architecture: `arm64-v8a`, with `minSdk` 26.
+- Vulkan only. The shader step compiles SPIR-V and nothing else.
+- A monolithic build: mobile never uses the modular layout, and `libmain.so` is the whole game.
+- The mobile forward render path (`r.ShadingPath 1`), which has its own three quality tiers ([Quality tiers](/docs/rendering/quality-tiers/#mobile-rows)).
+
+## Steps
+
+<Steps>
+<Step title="Build the desktop runtime first">
+
+The cook step shells the desktop `MowoGame` to transcode textures to ASTC and to write the asset registry. Without a desktop `MowoGame` build the command warns and ships textures as raw sources, and it stops with an error when it cannot write the registry, because object references would not resolve on the device. Build the desktop game in `dev` or `debug` before you package.
+
+</Step>
+<Step title="Install the toolchain">
+
+```powershell
+./mbt.cmd android-setup --accept-licenses
+```
+
+This downloads the pinned JDK 17 and the Android SDK (platform 35 and build-tools) that `package-android` builds with. This does not install the NDK. The C++ build of `libmain.so` needs the Android NDK r26 or later, from any host: drop one under `Engine/ThirdParty/AndroidNDK`, install it with Android Studio, or set `ANDROID_NDK_ROOT` to the folder holding `toolchains/llvm`; the build stops with that message when it finds none. Gradle itself only packages Java and the prebuilt libraries. You can also pass `--accept-licenses` to `package-android` itself to install a missing toolchain first.
+
+</Step>
+<Step title="Package">
+
+```powershell
+./mbt.cmd package-android --project D:/Projects/MyGame/MyGame.mproject --artifacts apk
+```
+
+The pipeline logs four steps: build `libmain.so`, compile shaders, cook content and engine content, then generate the Gradle project (and run Gradle when `--artifacts` is not `none`). The project lands in `.Mowo/Saved/Packaged/<Product>-Android` unless you pass `-o`.
+
+</Step>
+<Step title="Install and run">
+
+Connect the phone with USB debugging on, then:
+
+```powershell
+./mbt.cmd deploy android --apk D:/Projects/MyGame/.Mowo/Saved/Packaged/MyGame-Android --run --logcat
+```
+
+`--apk` takes an APK or the package folder (the newest APK under it is used). `--run` starts the app and `--logcat` follows the engine's log lines and crashes; `--all-logs` follows the whole process. After installing, the command grants `RECORD_AUDIO` and `POST_NOTIFICATIONS` unless you pass `--no-grant`.
+
+</Step>
+</Steps>
+
+## Options worth knowing
+
+| Option | Default | What it does |
+|---|---|---|
+| `-c`, `--config` | `dev` | Configuration of the engine `libmain.so` |
+| `--app-id` | `com.mowo.<productname>` | The Android `applicationId`; the project's Android settings in `Config/Packaging.ini` supply it when the flag is absent |
+| `--artifacts` | `none` | `none` writes the Gradle project only; `apk`, `aab` or `both` also run Gradle |
+| `--release` | off | Signs with your release keystore instead of a generated debug key; needs `--artifacts` |
+| `--skip-build`, `--skip-shaders` | off | Reuse the existing `libmain.so` or the build tree's `Shaders.meaf` |
+| `--raw-assets` | off | Skip the ASTC transcode |
+| `--unprotected` | off | Ship plaintext, unsigned content even when the project has keys |
+
+A release-signed build reads `MOWO_ANDROID_KEYSTORE`, `MOWO_ANDROID_KEY_ALIAS` and `MOWO_ANDROID_KEYSTORE_PASSWORD`, or the operating system's credential store. `--release` stops with an error when it cannot find them.
+
+Content protection works as on desktop: the project's `Config/DefaultCrypto.ini` decides, a `release` package refuses to go out without keys, and the keys reach the device only inside `libmain.so`, never as a file in the APK. `--skip-shaders` is refused for a signed package, because the host rejects the build tree's unsigned `Shaders.meaf`. See [Signing and encryption keys](/docs/shipping/signing-and-encryption-keys/).
+
+## Wireless debugging
+
+`mbt deploy connect <host:port>` and `mbt deploy pair <host:port> <code>` use the addresses and the six digit code from Settings, Developer options, Wireless debugging on the phone. `--serial` picks a device when more than one is ready. `--forward` forwards the engine's trace and MCP ports so the desktop profiler can reach the phone ([Profiling](/docs/programming/profiling/)).
+
+## When it fails
+
+| Symptom | Cause |
+|---|---|
+| `libmain.so not found` | You passed `--skip-build` with no earlier build in that configuration |
+| Exit 3 | The shader compiler cannot be found; reinstall the engine |
+| `--release signs the artifacts` | Pass `--artifacts apk`, `aab` or `both` with `--release` |
+| Textures are huge or missing | No desktop `MowoGame` build was found, so textures shipped raw |
+
+## Related
+
+- [Targets and link modes](/docs/shipping/targets-and-modes/)
+- [Platform performance budgets](/docs/shipping/platform-performance-budgets/)
+- [Package for iOS](/docs/shipping/how-to-package-for-ios/)
+- [Platforms](/docs/reference/platforms/)

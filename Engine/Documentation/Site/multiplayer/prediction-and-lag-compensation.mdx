@@ -7,6 +7,8 @@ sources:
   - Engine/Source/Network/Networking/Api/Networking/Replication/CharacterNetDriver.h
   - Engine/Source/Network/Networking/Api/Networking/Replication/CharacterPrediction.h
   - Engine/Source/Network/Networking/Api/Networking/Components/NetMovementStateComponent.h
+  - Engine/Source/Network/Networking/Api/Networking/Replication/VehicleNetDriver.h
+  - Engine/Source/Network/Networking/Api/Networking/Replication/VehiclePrediction.h
   - Engine/Source/Network/Networking/Api/Networking/Replication/ReplicationManager.h
   - Engine/Source/Network/Networking/Api/Networking/Replication/ReplicationPackets.h
   - Engine/Source/Network/Networking/Api/Networking/Session/HitManifest.h
@@ -15,7 +17,7 @@ sources:
   - Engine/Source/Simulation/Physics/Api/Physics/Components/CharacterMovementComponent.h
   - Engine/Source/Gameplay/Game/Api/Game/MCharacterMovementComponent.h
   - Engine/Source/Gameplay/Game/Api/Game/Components/AbilitySystemStateComponent.h
-verifiedAt: 6967790a0
+verifiedAt: c80bbb62b
 ---
 
 Two problems appear as soon as there is latency between a client and the host. Your own movement feels late if the client waits for the host to answer, and your shots miss if the host checks them against where targets are now rather than where you saw them. Mowo solves the first with **client prediction and reconciliation**, and the second with **server rewind**.
@@ -81,12 +83,34 @@ The prediction bookkeeping in `ReplicationManager` is generic. If your pawn is n
 | Call | Side | What it does |
 |---|---|---|
 | `RecordClientInput(tick, body)` | Client | Stores the move in the pending ring and sends it. |
-| `SetInputReceiver(fn)` | Host | Receives each client's `ReplicationInputBody` so you can apply it to that client's object. |
+| `SetInputReceiver(fn)` | Host | Receives each client's character moves (`ReplicationInputBody`) so you can apply them to that client's object. `SetInputReceiverFor(kind, ...)` installs a receiver for another kind of move; see below. |
 | `SetReconcileCallback(fn)` | Client | Called with the new acknowledged tick when the host has moved past inputs you predicted. |
 | `GetPendingInputs()` | Client | The unacknowledged moves to replay. |
 | `TryGetAuthoritativeTransform(id, out)` | Client | The host's latest decoded pose for an object. |
 
 `ReplicationInputBody` carries a client tick, a button mask, the move's duration in tenths of a millisecond, two move axes and two look axes. The pending ring holds up to 128 moves.
+
+### Vehicles
+
+A vehicle is predicted the same way with a model of its own. The Jolt wheeled vehicle is the host's simulation, but it cannot be replayed bit for bit on another machine, so a client replays a deterministic kinematic model instead (`FVehiclePrediction`: speed from throttle, brake, handbrake and drag; heading from speed and steering). One `FVehicleNetController` per vehicle runs both ends of the loop <Source symbol="FVehicleNetController" />:
+
+| Call | Side | What it does |
+|---|---|---|
+| `ClientPredictMove(input, dt)` | Client | Steps the local model, keeps the move until acknowledged and returns the `ReplicationInputBody` to send. |
+| `ServerQueueMove(body)` | Host | Holds a client's move; a duplicate, a stale resend or a move with no time is refused, and the queue is bounded. |
+| `ServerStep(deltaSeconds)` | Host | Steps the queued moves the host's own elapsed time pays for. A move claims at most 125 ms, and a client may run at most 250 ms ahead of the host's clock, so a client cannot drive faster than real time. |
+| `ServerSetState(state)` | Host | Publishes where the real simulation left the vehicle. |
+| `ClientReconcile(ackTick, state)` | Client | Keeps the prediction when it is within 5 cm plus 0.05 rad of the host's state; otherwise snaps to it and replays the moves not yet acknowledged, hiding the jump with a decaying visual offset. |
+
+`NetVehicleStateComponent` carries the host's heading, speed and acknowledged tick beside the replicated transform, and `FVehicleNetState` converts to and from it.
+
+A move names what it drives (`ReplicationInputBody::inputKind`: `kInputKindCharacter`, `kInputKindVehicle`), and the host hands it to the receiver installed for that kind with `SetInputReceiverFor(kind, ...)`. The character receiver stays the one `SetInputReceiver` installs, so existing code is unchanged. Each kind has its own tick space: a driver who gets into a car restarts the move counter, and the host counts the last move it accepted per kind, so the car's tick 1 is not mistaken for a stale resend of the character's tick 400. A move whose kind has no receiver is dropped.
+
+`FVehicleNetDriver` puts the controller on the real vehicle <Source symbol="FVehicleNetDriver" />. It is a scene system that installs the vehicle receiver on the host. When a peer takes the wheel (`ServerEnter(entity, peerId)`), the peer becomes the vehicle's owner, its queued moves are spent against the host's clock, and the input of the newest one is held on the entity's `Vehicle` component (a signed pedal axis becomes throttle, reverse or brake against the host's own speed) until the next move arrives; a driver who stops sending lets go of the pedals after a quarter of a second. After the physics step the driver reads the pose and speed the Jolt vehicle actually reached and publishes them with the move it had acknowledged one update earlier, so the acknowledged tick never names a move the physics step has not run. `ServerExit` parks the car on its handbrake and gives the previous owner back.
+
+The model turns the way the Jolt vehicle does: steer +1 is right, and in the vehicle frame (+Z forward, +X the vehicle's left) a right turn swings the heading toward -X and lowers the yaw the host publishes. The Jolt state is the authority and the kinematic model is only the client's tool: it predicts the next frames, replays the unacknowledged moves on top of a snapped state and drives the smoothing offset. When the model and Jolt disagree the client is corrected to Jolt, and the tolerance of that check grows by about a thirtieth of a second of travel at the vehicle's speed, because the two poses come from different physics steps. A client never simulates a networked vehicle: its Jolt body is made kinematic, the driving client's driver writes the predicted pose and every other client shows the interpolated snapshot. On the client, `ClientEnter(entity)` and `ClientExit()` switch the driver, and `ClientSetInput` carries what the player asks for. `net.VehiclePrediction` (default on) turns the whole path off and `net.VehicleSendHz` (default 60) sets how often a move is closed and sent.
+
+The Vehicle Kit's `AVehiclePawn` does this on possession, so a networked vehicle needs no code.
 
 <Callout type="note">
 The same predict, confirm or roll back model is used for ability activation in the gameplay ability system, through `MFUNCTION(Server)` and `MFUNCTION(Client)` confirm and reject RPCs on the ability state component <Source symbol="AbilitySystemStateComponent" />.
@@ -104,6 +128,7 @@ When a client fires, it aims at ghosts that are drawn about 100 ms in the past, 
 - It keeps **15 entries**, so the window is 500 ms at 30 Hz <Source symbol="ReplicationManager::RewindTo" />. `SetLagCompHistoryTicks` changes the count.
 - A frame hitch advances at most four ticks, so a stall cannot fill the history with copies of one pose.
 - A rewind older than the window clamps to the oldest entry rather than refusing the shot.
+- The tick a client names is a claim, so the host bounds it (see [Bounding the claim](#bounding-the-claim)).
 
 On a dedicated server the tick follows `--tickrate`. The history length in ticks stays 15, so the window in milliseconds scales with the tick rate.
 
@@ -139,6 +164,23 @@ Rewinding is not thread-safe and only makes sense on the host, between physics s
 </Callout>
 
 The Combat Kit's weapons use exactly this path: the client sends its view tick with the fire request, and the host wraps each hitscan in a rewind.
+
+### Rewinding only what a shot can reach
+
+`RewindTo` moves every networked object. For a shot, prefer `RewindForShot(FLagCompShot)` <Source symbol="ReplicationManager::RewindForShot" />: you pass the view tick, the shooter's peer and the shot as a swept segment (origin, direction, length and a sweep radius), and the host moves only the objects whose bounds the segment can touch. Each object's bound is a sphere derived from its collider and scale; an object whose shape has no analytic extent (a mesh, a compound) is always rewound. An object counts if the segment reaches it either at the rewound pose or at its present pose, because a body that is on the ray now but was elsewhere then has to be moved out of the way too.
+
+The result says what happened: `rewound`, the tick verdict, and how many objects were moved or skipped. Pair it with `RestorePresent()` when `rewound` is true. The Combat Kit uses a one metre sweep radius so pellet spread stays inside the broad phase.
+
+### Bounding the claim
+
+The tick a client sends is bounded before anything moves <Source symbol="ClampLagCompTick" />:
+
+- The rewind never exceeds `net.LagComp.MaxRewindSeconds` (250 ms by default).
+- When the shooter's round trip is known, it is further limited to that round trip plus the interpolation delay and 50 ms of slack. A client with a 40 ms ping cannot ask for 250 ms.
+- An older tick is clamped to the oldest allowed one, not refused.
+- A tick one ahead of the server's is clamped to the server's tick. A tick further in the future, or none at all, is rejected: the shot is tested against the present world.
+
+`RewindTo(tick)` applies the server maximum as well, so a trusted caller cannot be talked into a half-second rewind by a stale claim. `GetLagCompClampedCount()` and `GetLagCompRejectedCount()` count both outcomes; a client that is clamped or rejected often is worth a look.
 
 ## Hit manifests
 

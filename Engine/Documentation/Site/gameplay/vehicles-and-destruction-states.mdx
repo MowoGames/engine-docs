@@ -1,0 +1,242 @@
+---
+title: Open-world vehicles and destruction states
+sidebarTitle: Vehicle types, damage, seats
+description: Motorcycles, trailers, boats, aircraft and helicopters; vehicle damage, seats, engine audio, weather grip and Intact, Damaged and Destroyed props.
+order: 11
+sources:
+  - Engine/Source/Simulation/Physics/Api/Physics/Components/VehicleComponent.h
+  - Engine/Source/Simulation/Physics/Api/Physics/Components/VehicleDamageComponent.h
+  - Engine/Source/Simulation/Physics/Api/Physics/Components/VehicleTrailerComponent.h
+  - Engine/Source/Simulation/Physics/Api/Physics/Components/FixedWingComponent.h
+  - Engine/Source/Simulation/Physics/Api/Physics/Components/HelicopterComponent.h
+  - Engine/Source/Simulation/Physics/Api/Physics/VehicleDamageModel.h
+  - Engine/Source/Simulation/Physics/Api/Physics/VehicleSurfaceGrip.h
+  - Engine/Source/Simulation/Physics/Api/Physics/VehicleSystem.h
+  - Engine/Source/Simulation/Physics/Api/Physics/FlightSystem.h
+  - Engine/Source/Gameplay/Game/Api/Game/Components/BoatComponent.h
+  - Engine/Source/Gameplay/Game/Api/Game/Components/VehicleSeatsComponent.h
+  - Engine/Source/Gameplay/Game/Api/Game/Components/VehicleAudioComponent.h
+  - Engine/Source/Gameplay/Game/Api/Game/Components/VehicleDeformationComponent.h
+  - Engine/Source/Gameplay/Game/Api/Game/Components/DestructionStateComponent.h
+  - Engine/Source/Gameplay/Game/Api/Water/BoatSystem.h
+  - Engine/Source/Gameplay/Game/Api/Gameplay/VehicleSeatSystem.h
+  - Engine/Source/Gameplay/Game/Api/Gameplay/VehicleAudioSystem.h
+  - Engine/Source/Gameplay/Game/Api/Gameplay/VehicleDeformationSystem.h
+  - Engine/Source/Gameplay/Game/Api/Gameplay/DestructionStateSystem.h
+  - Engine/Source/Gameplay/Game/Api/Game/MVehicleStatics.h
+verifiedAt: 37c95f4067
+---
+
+This page builds on the `Vehicle` component described in [Vehicles, cloth and ragdolls](/docs/gameplay/vehicles-cloth-and-ragdolls/). It covers the other vehicle types, damage, seats, engine audio and weather grip. It also covers destruction states, which give any prop an Intact, Damaged and Destroyed look. Everything here is a reflected component you add from the Add Component picker and tune in the Details panel. Visual Scripting gets every function on `MVehicleStatics` as a node.
+
+## The vehicle frame
+
+Every vehicle, aircraft and boat uses the physics frame. It is right-handed, with +Z the nose and +Y up, so **+X is the left side and -X the right**. A positive `steer` turns toward -X. Wheel positions, seat and exit offsets, hitch points and damage zones all follow this frame: a front-left wheel sits at positive x. Positive values of `aileron`, `cyclicRoll`, `rudder` and `pedal` roll or yaw to the right, and `leanAngleDegrees` is positive when the vehicle leans right.
+
+## Vehicle types
+
+| Type | How |
+| --- | --- |
+| Car, truck, tank | `Vehicle` with `kind` Car; a truck is a longer wheel table, a tank sets `tracked` |
+| Motorcycle | `Vehicle` with `kind` Motorcycle: two wheels in line, balanced by a lean spring |
+| Trailer | a second `Vehicle` plus `VehicleTrailer` naming its tractor |
+| Boat | `Boat` on a body that floats through `Buoyancy` |
+| Fixed-wing aircraft | `FixedWing` on a dynamic rigid body |
+| Helicopter | `Helicopter` on a dynamic rigid body |
+
+### Motorcycles
+
+A motorcycle leans into a turn instead of rolling over. `maxLeanDegrees` caps the lean. `leanSpringConstant` and `leanSpringDamping` tune how hard the lean spring holds the bike, and `leanSmoothing` sets how quickly the target lean follows the steering. At speed, `countersteer` briefly steers against a fresh input for `countersteerTime` seconds before the bike tips into the turn, as a real rider does. Below walking pace there is no countersteer. The current lean is written to the runtime `leanAngleDegrees`.
+
+### Trucks and trailers
+
+Put a `VehicleTrailer` on the trailer and set `tractorEntityId`. `hitchOffset` is the hitch on the trailer and `tractorHitchOffset` is the fifth wheel or tow ball on the tractor. The trailer couples when the two points come within `coupleDistance`. The hitch limits yaw, pitch and roll to `maxYawDegrees`, `maxPitchDegrees` and `maxRollDegrees`. The trailer brakes with `brakeShare` of the tractor's pedal. Clear `attached` to unhitch, and `parkingBrakeWhenDetached` holds a dropped trailer in place.
+
+### Boats
+
+A `Boat` pushes from its propeller and steers with its rudder, both at hull-local positions. Thrust needs the propeller in the water: it falls off as the propeller rises within `propellerImmersion` of the surface. The rudder steers from the boat's own speed plus `propellerWash`, so a boat at rest still turns under power. Above half of `planingSpeed` the hull starts to plane: it lifts, trims and loses drag, reaching the full effect at `planingSpeed`. Drive it through the runtime `throttle` and `steer`.
+
+### Fixed-wing aircraft
+
+`FixedWing` computes lift, drag and moments from the airflow around the body. Size the wing with `wingArea` and `wingSpan`. `zeroLiftDegrees`, `stallDegrees`, `zeroLiftDrag` and `oswaldEfficiency` shape its lift and drag; past `stallDegrees` lift falls away and drag rises sharply. `flaps` add lift and drag. The controls are `throttle` (up to `maxThrust`), `elevator`, `aileron` and `rudder`. Each control surface has a power setting, and each axis has a stability and a damping term. `p.Flight.AirDensityScale` scales `airDensity` for every aircraft, for high-altitude maps.
+
+### Helicopters
+
+`Helicopter` lifts with `collective`. `thrustToWeight` is the full-collective thrust as a multiple of the weight. `cyclicPitch` and `cyclicRoll` tilt the rotor disc up to `maxCyclicDegrees`, and `pedal` yaws through the tail rotor. The rotor spins up and down at `spoolRate`. A rotor in forward flight gains `translationalLift`. Clear `tailRotorWorking` and the body spins with `rotorTorqueReaction`. `autoLevel` brings the body back to level when the stick is centred.
+
+## Control modes
+
+`controlMode` sets how much the vehicle helps its driver:
+
+| Mode | What it adds |
+| --- | --- |
+| Raw | nothing; the fields you set are used as they are |
+| Simulation | ABS and traction control forced on |
+| Assisted | as Simulation, plus yaw stability and steering that narrows with speed |
+| Arcade | stronger stability and steering narrowing, extra downforce, and levelling in the air |
+
+`stabilityStrength` scales the stability assist. `p.Vehicle.ControlModeOverride` forces one mode on every vehicle for testing.
+
+## Fuel
+
+Set `fuelCapacity` in litres and `fuelConsumption` in litres per second at full throttle and full revs; a capacity of 0 means no fuel model. The tank fills on the first tick, unless a save already set it. The burn grows with throttle and revs, and an idling engine still burns a little. A dead engine burns nothing. When the tank runs dry, `outOfFuel` is set and the engine gives no torque. Read and refill the tank with `GetFuel`, `SetFuel` and `GetFuelFraction`. `p.Vehicle.FuelBurnScale` speeds up or slows down every tank.
+
+## Damage
+
+Add `VehicleDamage` beside `Vehicle` to give a vehicle a physics damage model. It is separate from how the vehicle looks, which `VehicleDeformation` handles below. The model has six body zones (Front, Rear, Left, Right, Roof and Underbody), the engine and every wheel, each with its own health:
+
+- A collision impulse above `impulseThreshold` deals `damagePerImpulse` of damage for each unit over the threshold. The hit point picks the zone inside `bodyHalfExtents`.
+- A hit within `engineRadius` of `enginePosition` also damages the engine. A hurt engine gives less torque, down to `minEngineTorqueScale`, and stalls below `engineStallHealth`.
+- A hit within `wheelDamageRadius` of a wheel damages that wheel. A damaged wheel grips less (down to `minWheelGripScale`) and its suspension softens (down to `minSuspensionScale`). Damaged steering wheels pull the car to one side, up to `maxSteerPull`. At `wheelDetachHealth` the wheel comes off and stops gripping and braking.
+
+Set `invulnerable` to turn damage off on one vehicle, or `p.Vehicle.Damage 0` to turn it off on all of them. Damage from code goes through `DamageVehicleZone`. `RepairVehicle` repairs everything. Read state back with `GetVehicleHealth`, `GetZoneHealth`, `GetEngineHealth`, `GetWheelHealth`, `IsEngineDead` and `IsWheelDetached`.
+
+<Source symbol="FVehicleDamageModel" />
+
+### Visual dents and parts that fall off
+
+`VehicleDeformation` makes the damage visible. Each dent zone names a child mesh of the vehicle. As its zone loses health, the child moves by a dent offset and rotation, or drives a morph target. The dent grows with the square root of the lost health, so the first knock already shows. A detachable part, such as a bumper, door or hood, comes off when its zone drops below `detachBelow`. It then flies off as its own physics body and disappears after `lifetime` seconds. A repair puts every part back.
+
+## Saving and restoring a vehicle
+
+For streaming and save games, a vehicle's position, fuel and damage can be read and written:
+
+- `GetVehiclePosition` and `SetVehiclePosition` (a teleport).
+- `GetFuel` and `SetFuel`.
+- `FVehicleDamageModel::Capture` and `Restore`. A restore also puts the visual dents and detached parts back to match the saved damage.
+
+## Seats
+
+`VehicleSeats` lists the seats. Each seat has:
+
+- a `socketName` on the vehicle's mesh, or a `localOffset` and `localRotation`;
+- an `exitOffset`, the door the occupant gets out at;
+- `enterAnimation` and `exitAnimation` names with their durations;
+- a `driver` flag for the seat that drives.
+
+`FVehicleSeatSystem::RequestEnter` seats an actor in the seat you name or the nearest free one. `EnterVehicle` and `ExitVehicle` do the same from Visual Scripting. An entering actor must be within `maxEnterDistance` of the vehicle. Its character controller, movement and rigid body are parked while it rides, and it is parented to the seat. `SwitchSeat` moves an occupant to another seat.
+
+Getting out is refused while the vehicle is faster than `maxExitSpeed`. Before an occupant gets out, a capsule of `exitClearanceRadius` and `exitClearanceHeight` is tested at the seat's own door. If that is blocked, the other doors are tried, then the roof. The point must have ground within `exitGroundProbe` below it. If every point is blocked, the exit is refused with an `ExitBlocked` event. When the driver gets out and `parkOnDriverExit` is set, the vehicle brakes to a stop.
+
+Every step raises `OnSeatEvent` (EnterBegin, EnterEnd, ExitBegin, ExitEnd or ExitBlocked) with the seat's animation name. Play the animation from that event. `vehicle.InstantEnterExit 1` skips the animation time.
+
+## Engine audio
+
+`VehicleAudio` beside a `MetaSound` component drives that sound every frame through these inputs:
+
+- `RPM`, `RPMFraction`, `Load`, `Throttle`, `Gear` and `Speed`;
+- `Boost`, when `turbo` is set;
+- `Skid`, and `Skid<Surface>` for each surface a tyre slides on, such as `SkidGravel`;
+- `ImpactStrength`.
+
+`rpmSmoothing` and `loadSmoothing` steady the engine note. The component fires one-shot triggers of the same names as these events:
+
+| Event | When |
+| --- | --- |
+| `GearShift` | the gear changes; neutral between two gears is not a shift |
+| `Backfire` | a lift-off or an upshift above `backfireRpm`, with `backfireChance` |
+| `TurboBlowOff` | the throttle closes with more than `blowOffBoost` of boost |
+| `Impact` | a hit above `impactMinImpulse`, full strength at `impactFullImpulse` |
+
+A tyre skids past `skidSlipRatio` or `skidSlipAngle`, weighted by its load. Boats drive the same inputs from their propeller. C++ can listen on `FVehicleAudioSystem::OnVehicleAudio`. `vehicle.Audio 0` mutes every vehicle, and `vehicle.AudioLogEvents 1` logs each event.
+
+## Weather grip
+
+Tyre grip follows the world weather on its own: the weather system hands the vehicle system one grip scale for the whole world, and every tyre multiplies by it. To model weather per surface instead, call `SetWeatherGrip` with wetness and snow cover. Wet tarmac then keeps about 70% of its grip, wet glass and metal lose more, and wet sand firms up. Snow cover makes most surfaces drive like snow, and snow on ice drives better than bare ice. Use one model or the other, because the two scales multiply. `GetSurfaceGripScale` returns the grip a surface has now. `p.Vehicle.WeatherGrip 0` ignores the weather, but keeps any per-surface scales you set by hand.
+
+## Destruction states
+
+`DestructionState` gives any actor three looks, for props that are not fractured into pieces: a lamp post that bends, a window that shatters or a fence that falls. It has its own health:
+
+- Damage takes it to Damaged at `damagedBelow` and to Destroyed at `destroyedAt`, as fractions of `maxHealth`.
+- Collisions above `impactThreshold` deal `damagePerImpulse` per unit over the threshold.
+- A hit on a child is applied to the nearest ancestor with the component.
+
+Each state has a variant in `intact`, `damaged` and `destroyed`:
+
+| Field | Effect |
+| --- | --- |
+| `modelPath`, `materialPath` | the mesh and material to swap to; empty keeps the intact mesh |
+| `hideMesh` | hide the mesh entirely |
+| `childName` | show only this child, hiding its siblings |
+| `collision` | `Keep` the collision as it is, or `Enable` or `Disable` it |
+| `effectSurface`, `effectTag`, `particlePath`, `soundPath` | the impact effect played on entering the state |
+| `hook`, `customHook` | a procedural reaction |
+
+The built-in hooks are `GlassShatter`, `FenceBreak`, `PropTopple` and `Fracture`. They throw `shardCount` pieces of `pieceMass`, push the prop with `hookImpulse`, or break it up through the Destructible component. A `Custom` hook runs the function you register under its name with `FDestructionStateSystem::RegisterHook`.
+
+From code, use `ApplyDamage`, `Repair`, `SetState`, `GetState` and `GetHealthFraction`, and listen on `OnStateChanged`. For streaming and save games, `Capture` returns the state and health and `Restore` puts them back. A restore applies the variant without replaying effects or impulses, so a reloaded broken window stays broken without shattering again. Clear `persistent` on a decorative prop that world persistence need not save. `invulnerable` protects one prop. `destruction.ImpactDamage 0` stops collision damage and `destruction.DamageScale` scales all of it.
+
+<Source symbol="FDestructionStateSystem" />
+
+## Recipes
+
+<Steps>
+<Step title="A boat">
+Give the hull a dynamic rigid body and a `Buoyancy` component so it floats, then add `Boat`. Place the propeller and rudder at hull-local positions and write `throttle` and `steer`. Thrust needs the propeller in the water; if the boat floats but will not move, the propeller sits above the surface. Raise `planingSpeed` for a heavier hull.
+</Step>
+<Step title="A helicopter">
+Add `Helicopter` to a dynamic rigid body. Write `collective` to lift, `cyclicPitch` and `cyclicRoll` to tilt and `pedal` to yaw. Keep `autoLevel` on for a forgiving feel, and turn it off for a simulation. Clear `tailRotorWorking` from a script to make a hit rotor spin the body.
+</Step>
+<Step title="A car that gets damaged">
+Add `VehicleDamage` beside `Vehicle`, then `VehicleDeformation` with dent zones that name child meshes. Set `enginePosition` to where the engine sits so frontal hits hurt it. Watch the zone health live in the Vehicle Setup panel and press **Repair** to reset it.
+</Step>
+<Step title="A passenger car">
+Add `VehicleSeats` with a driver seat first, then passenger seats with their own `exitOffset`. Mark the driver with the `driver` flag. Call `EnterVehicle` and `ExitVehicle` from the interact input.
+</Step>
+<Step title="A breakable lamp post">
+Add `DestructionState` to the actor, set the `damaged` and `destroyed` variants (a bent model, then a fallen one) and pick the `PropTopple` hook for the destroyed state. For props that fracture into pieces use [Destruction](/docs/gameplay/destruction/) instead.
+</Step>
+</Steps>
+
+### When it goes wrong
+
+| Symptom | Check |
+|---|---|
+| Entering does nothing | The actor is farther than `maxEnterDistance` from the vehicle |
+| Exit is refused | The vehicle is faster than `maxExitSpeed`, or every exit point is blocked (`ExitBlocked`); turn on `vehicle.DebugSeats` to see the capsules |
+| A damaged car is not visibly dented | Dents need `VehicleDeformation` zones that name child meshes; the physics model alone shows nothing |
+| An aircraft falls out of the sky | `wingArea` is too small for its mass, or it is under the stall angle limit; draw it with `p.DebugFlight` and look for red |
+| A destroyed prop shatters again after a reload | Restore applies the state without effects; check you load through `Restore` and not by calling `SetState` |
+| Fuel never runs out | `fuelCapacity` is 0, which means no fuel model |
+
+## Tracing vehicle physics
+
+A [Mowo Trace (MTR)](/docs/programming/profiling/) recording carries two vehicle channels:
+
+| Channel | One event per | Fields |
+| --- | --- | --- |
+| `Vehicle.Wheels` | wheel per physics step | `Vehicle`, `Wheel`, `Contact`, `Surface`, `SlipRatio`, `SlipAngleDegrees`, `Load`, `SuspensionLength`, `Abs`, `TractionControl` |
+| `Vehicle.Damage` | collision the damage model sees, including those under the threshold | `Vehicle`, `Zone`, `Impulse`, `Damage`, `EngineDamage`, `WheelDamage`, `EngineHealth`, `OverallHealth` |
+
+Limit a recording to them with `mtr.Channels Vehicle.Wheels,Vehicle.Damage`. A complaint such as "it spun on the wet bridge" can then be read back step by step, tyre by tyre.
+
+## In the editor
+
+- **Vehicle Setup panel.** Open it from **Window ▸ Modes & Tools ▸ Vehicle Setup**, or with the **Open Tuning** button under any vehicle component in the Details panel. It shows the selected vehicle's components grouped the way you tune them:
+  - the vehicle kind, control mode and assists, and the lean controller of a motorcycle;
+  - the engine with its torque curve, and the gearbox with one row per gear: its ratio, its top speed at the limiter and the revs an upshift lands on;
+  - chassis, both tyre friction curves, and every wheel with its position, suspension, brakes and grip;
+  - fuel, damage (with live zone health and a Repair button in play), the trailer hitch, seats with their exit points, and the fixed-wing, helicopter and boat settings;
+  - toggles for the damage, flight and seat debug drawing.
+
+  Outside play each change is one undo step. While the game runs, changes go into the running vehicle at once and the telemetry line shows revs, gear, speed, fuel and each wheel's load, slip and surface. A change to the wheels, suspension, engine, gearbox or tyre curves rebuilds the vehicle on the next physics step. Play changes are thrown away when you stop, so copy the numbers you like before stopping.
+- **Details panel.** Every component on this page, including the seat, dent, part and variant lists.
+- **Project Settings, Physics.** The Vehicles section holds the control-mode override and the damage, weather-grip, fuel, air-density, seat and audio switches. The Destruction states section holds collision damage and the damage scale. Both sections also have the debug-draw toggles below.
+- **Viewport.** Select a vehicle to see:
+  - its seats and their exit capsules;
+  - the damage box and engine sphere;
+  - the trailer hitch;
+  - the boat's propeller and rudder;
+  - an aircraft's wing outline and a helicopter's rotor disc.
+
+  Select a prop with `DestructionState` to see its extents, tinted from green to red by health.
+- **Debug drawing in play.** Each is a console variable and a toggle on the settings page:
+  - `p.DebugVehicleDamage` draws each damaged vehicle's body box tinted by health, its engine and its trailer hitch;
+  - `p.DebugFlight` draws each aircraft's aerodynamic force, red while the wing is stalled;
+  - `vehicle.DebugSeats` draws seats (occupied in red), exit points and the exit capsule, green where it fits and red where it is blocked;
+  - `destruction.DebugStates` draws each prop's extents tinted green, amber or red by state.
+
+<Screenshot id="gameplay-vehicle-setup-visualizer" alt="Editor viewport with a car selected that has VehicleSeats and VehicleDamage: seat markers, exit capsules beside each door, the damage box and the engine sphere visible" caption="Seats, exit points and the damage model shown on a selected vehicle." />
+
+See the [console variable reference](/docs/reference/console-variables/) for every switch on this page.

@@ -1,0 +1,186 @@
+---
+title: "How-to: make a weapon"
+sidebarTitle: "How-to: weapon"
+description: Author a .weapon asset, equip it on the player, pick it up from the world, tune spread and recoil, add a melee weapon, and listen to shots from code.
+order: 44
+sources:
+  - Engine/Kits/Combat/Combat.mkit
+  - Engine/Kits/Combat/Api/Combat/WeaponDefinitionAsset.h
+  - Engine/Kits/Combat/Api/Combat/WeaponSystem.h
+  - Engine/Kits/Combat/Api/Combat/MWeaponStatics.h
+  - Engine/Kits/Combat/Api/Combat/AWeaponActor.h
+  - Engine/Kits/Combat/Api/Combat/AAmmoPickupActor.h
+  - Engine/Kits/Combat/Api/Combat/MeleeWeaponComponent.h
+  - Engine/Kits/Combat/Api/Combat/AMeleeWeaponActor.h
+  - Engine/Kits/Combat/Api/Combat/ATargetDummyActor.h
+  - Templates/TP_FirstPerson/Assets/Weapons/rifle.weapon
+verifiedAt: 37c95f4067
+---
+
+A weapon in Mowo is data. A `.weapon` asset says how it fires, how fast, how accurate, how much it hurts, what sounds it makes and how loud it is to the AI, and the Combat Kit's weapon system does the rest. You make a new gun by writing a new asset, not new code. This guide builds a hitscan rifle, puts it on the player, lets the player pick it up, and then adds a melee weapon and a few lines of C++. Reference tables for every field are on [Weapons and melee](/docs/gameplay/weapons-and-melee/).
+
+<Flow steps={["Enable the Combat Kit", ".weapon asset", "Pickup in the level", "Player fires", "Damage pipeline", "Impact, sound, AI noise"]} highlight={1} caption="What a shot does. The asset defines the first half; the damage pipeline and impact tables handle the rest." />
+
+## Before you start
+
+You need a project with a character the player controls (see [How-to: make a character](/docs/gameplay/how-to-make-a-character/)) and a few target dummies to shoot at.
+
+<Steps>
+<Step title="Enable the Combat Kit">
+Open **Window ▸ Features & Kits**, switch to the **Kits** tab and tick **Combat, Interaction & RPG**. Content mounts and the modules load at once. See [Features & Kits](/docs/editor/features-and-kits-window/). The First Person template enables it for you.
+</Step>
+<Step title="Know the input names">
+With the Kit enabled, every character is bound to the input actions `Fire`, `Reload`, `Melee`, `Block`, `Interact` and `Throw`. Make sure your input mapping context maps keys to those names; the First Person template does.
+</Step>
+</Steps>
+
+## Make the asset
+
+<Steps>
+<Step title="Create it">
+In the Asset Browser click **+ Add** (or right-click a folder), open **More** and choose **Weapon Definition**, listed under the REGISTERED TYPES heading. The entry is listed once the Combat Kit is enabled. Name it `rifle`, so the file is `rifle.weapon`.
+</Step>
+<Step title="Edit the fields">
+A `.weapon` file is text in the engine's data format. Open it in your text editor and set the fields below. Start from the First Person template's `rifle.weapon` if you want a working example to copy.
+</Step>
+</Steps>
+
+```mdf title="Assets/Weapons/rifle.weapon"
+Weapon "rifle" {
+    schema_version: 1
+    name_text: "Assault Rifle"
+    fire_mode: "Hitscan"
+    trigger_mode: "Auto"
+    damage: 22.0
+    damage_type: "Damage.Physical.Bullet"
+    fire_rate: 8.0
+    range: 120.0
+    penetration: 1
+
+    Spread "Spread" {
+        base: 0.5
+        bloom_per_shot: 0.4
+        max: 4.0
+        recovery: 6.0
+    }
+    Recoil "Recoil" {
+        recovery: 12.0
+        Kick "Kick" { value: vec2(1.0, 0.2) }
+        Kick "Kick" { value: vec2(0.9, -0.2) }
+    }
+    Ammo "Ammo" {
+        clip_size: 30
+        reserve: 120
+        reload_time: 1.9
+    }
+    Noise "Noise" {
+        report: true
+        loudness: 10.0
+    }
+}
+```
+
+<Source path="Templates/TP_FirstPerson/Assets/Weapons/rifle.weapon" />
+
+### What each block does
+
+| Field | Default | Effect |
+| --- | --- | --- |
+| `fire_mode` | `Hitscan` | `Hitscan` traces instantly; `Projectile` spawns a swept projectile; `Beam` traces every tick while held; `Custom` fires events with no built-in trace |
+| `trigger_mode` | `Semi` | `Semi` fires once per press, `Auto` repeats while held, `Burst` fires `burst_count` (3) shots `burst_interval` (0.06 s) apart |
+| `damage` | 20 | Base damage per hit |
+| `damage_type` | `Damage.Physical.Bullet` | The [damage type tag](/docs/gameplay/damage-types-and-effects/) |
+| `fire_rate` | 6 | Shots per second |
+| `range` | 200 | How far a hitscan reaches |
+| `penetration` | 1 | Bodies a hitscan can pass through |
+| Spread | base 0.5, bloom 0.3 per shot, max 4, recovery 3 | The cone in degrees: grows with every shot and recovers while the trigger is up |
+| Recoil | recovery 10 | Each `Kick` is a pitch and yaw; they play in order, and the camera recovers toward the original aim at the `recovery` rate |
+| Ammo | clip 12, reserve 48, reload 1.5 s | The clip and the reserve; `ammo_item` takes ammo from an inventory instead |
+| Noise | report on, loudness 8 | AI hearing; `raise_situation` also raises a Gunshot situation for the AI director |
+| Crosshair | base 8, spread scale 12 | HUD crosshair size and how much spread widens it |
+
+A projectile weapon adds a `Projectile` block: `speed` (40), `gravity_scale` (1), `lifetime` (5 s), `radius`, `bounce_count`, `restitution`, `explode_on_impact` and the explosion radii and minimum damage. The explosion is radial damage with falloff; see [Damage types and effects](/docs/gameplay/damage-types-and-effects/#radial-damage).
+
+Effects (muzzle flash, tracer, fire, reload and empty sounds, a reload montage, an impact table and tag) live in an `Effects` block. Impacts come from `.impact` tables that map each surface to a decal, particle, sound and camera shake.
+
+## Put it in the world
+
+<Steps>
+<Step title="Place a pickup">
+Add an `AWeaponActor` to the level and set its `weaponPath` (in the **Weapon** category) to `Assets/Weapons/rifle.weapon`. `destroyOnPickup` (on by default) removes the pickup once it is taken, and `promptTextKey` is the prompt text.
+</Step>
+<Step title="Place ammo">
+Add an `AAmmoPickupActor` for reserve ammo or ammo items.
+</Step>
+<Step title="Add something to shoot">
+Place a few `ATargetDummyActor`s. A dummy has health, falls over when it is shot down, and stands back up after `respawnTime` (3 seconds by default).
+</Step>
+<Step title="Play">
+Walk to the pickup and use the interact key. The weapon is equipped, the `Fire` action shoots it, and `Reload` refills the clip from the reserve. Dummies fall.
+</Step>
+</Steps>
+
+A pawn can also start armed: equip the weapon from `BeginPlay` with the call below, and place no pickup at all.
+
+## Equip and fire from code and graphs
+
+The weapon system is an ECS system. From C++ fetch it from the world and drive it by pawn entity.
+
+```cpp title="EquipRifle.cpp" wrap
+#include "Combat/WeaponSystem.h"
+#include "ECS/World.h"
+
+using namespace Mowo;
+
+World* ecs = nullptr;
+EntityID pawn = INVALID_ENTITY;
+
+FWeaponSystem* weapons = ecs->GetSystem<FWeaponSystem>();
+weapons->Equip(pawn, "Assets/Weapons/rifle.weapon");
+weapons->StartFire(pawn);
+weapons->StopFire(pawn);
+
+const int32_t clip = weapons->GetClip(pawn);
+(void)clip;
+```
+
+From Visual Scripting use `MWeaponStatics`: `EquipWeapon(path)`, `UnequipWeapon()`, `StartFire()`, `StopFire()`, `Reload()`, `GetClip()`, `GetReserve()`, `GetSpread()`, `SetWeaponEnabled(bool)` and `IsWeaponEquipped()`. They act on the player's pawn. <Source path="Engine/Kits/Combat/Api/Combat/MWeaponStatics.h" />
+
+To react to shots in C++, bind `OnWeaponFired()` (pawn, origin, end point). For a beam weapon, `OnBeamHit()` delivers each hit with the entity, position, normal, surface and distance.
+
+### A weapon on the HUD
+
+A HUD widget can bind to `weapon.equipped`, `weapon.clip`, `weapon.reserve`, `weapon.ammotext`, `weapon.spread`, `weapon.crosshair`, `weapon.state` and `weapon.reloading`. See [UI](/docs/ui/).
+
+## A melee weapon
+
+A melee weapon is a `MeleeWeapon` component on the pawn, or an `AMeleeWeaponActor` the player picks up. Hits go through the same damage pipeline as guns.
+
+<Steps>
+<Step title="Add the component">
+Select the character and use **Add Component** to add `MeleeWeapon`.
+</Step>
+<Step title="Set the swing">
+`damage`, `damageTypeTag` (default `Damage.Physical.Slash`), `attackMontage`, `range`, `swingArcDegrees` and `attackRate` shape one swing. `comboLength`, `comboWindow` and `heavyMultiplier` chain swings so the last does extra damage.
+</Step>
+<Step title="Add defence">
+`blockDamageScale` is the damage taken while blocking. A block raised inside `parryWindow` parries and staggers the attacker for `staggerDuration`. `staminaCost` is paid from the `Stamina` attribute.
+</Step>
+<Step title="Play">
+`Melee` swings and `Block` raises the guard. For AI, use the `MeleeAttack` native task in a behavior tree; see [How-to: make an enemy](/docs/gameplay/how-to-make-an-enemy/).
+</Step>
+</Steps>
+
+## Make it feel right
+
+- **Too accurate.** Raise `base` and `bloom_per_shot` in `Spread`; a longer recovery makes spam fire punishing.
+- **Shots feel weak.** Raise `damage`, or make the attacker stronger: the attacker's `DamageMultiplier` attribute scales every hit, and a crit roll uses `CritChance` and `CritMultiplier`. See [Damage types and effects](/docs/gameplay/damage-types-and-effects/#attacker-scale-and-crits).
+- **Enemies ignore the gunshots.** Check that `report` is on in the `Noise` block. `loudness` scales how far hearing carries it.
+- **Multiplayer.** Clients ask the server to fire; the server checks the fire rate and the clip, rewinds other players to where the shooter saw them for a hitscan, and plays effects on every client. See [Multiplayer](/docs/multiplayer/).
+
+## Common problems
+
+- **Fire does nothing.** The Kit is off, the input mapping has no `Fire` action, or no weapon is equipped. `IsWeaponEquipped()` tells you.
+- **The pickup does nothing.** `weaponPath` is empty or wrong. The path is project-relative.
+- **A shot passes through a body.** The target has no physical presence. Characters need one to be hit by traces; see [Character movement](/docs/gameplay/character-movement/).
+- **No impact decals.** The `Effects` block names no impact table, or the table has no entry for the surface and no `Default` entry.

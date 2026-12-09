@@ -97,7 +97,7 @@ The `platform` settings and their defaults:
 
 ## Lobbies, invites and joining
 
-When a Steam-enabled game hosts with `createSteamLobby`, the session creates a lobby and advertises the host's SteamID64 both in the lobby data and in the `connect` rich-presence key. A friend can then join from the friends list, the overlay invite, or a lobby. Each route ends in `FNetSession::JoinSteamHost`, which dials the SteamID64 and so takes the [Steam P2P transport](/docs/multiplayer/transport-and-encryption/#choosing-a-transport).
+When a Steam-enabled game hosts with `createSteamLobby`, the session creates a lobby and advertises the host's SteamID64 both in the lobby data and in the `connect` rich-presence key. A friend can then join from the friends list, the overlay invite, or a lobby. Each route ends in `FNetSession::JoinSteamHost`, which dials the SteamID64 and so takes the [Steam P2P transport](/docs/multiplayer/transport-and-encryption/#choosing-between-enet-and-steam).
 
 To receive invites, a game claims the invite handler with `FNetSession::EnableInviteHandling`. The standalone game does this at startup. An invite that arrives before a world exists is parked; read it with `GetPendingInviteHost` or `ConsumePendingInviteHost` from your menu.
 
@@ -202,6 +202,17 @@ If your game uses the overlay's shortcut itself, tell the launcher: calling `MOS
 - **Cloud saves.** Deleting a save slot deletes its cloud copy too: the slot's manifest first, so a delete that stops half way reads as "no cloud slot", then the document, thumbnail and the large scan files that count against the player's quota. An upload that cannot fit the quota is refused before it writes anything, with the free space in the log. `MPlatformSocialSubsystem::GetCloudQuotaTotal` and `GetCloudQuotaAvailable` let a save screen show the allowance.
 - **Steam Input.** Action sets, the player's own bindings and glyphs per action; see [Steam features](/docs/multiplayer/steam-features/#steam-input). `GetGamepadFamily` and `GetGamepadGlyphPath` still report the controller family (including Steam Deck) and a glyph image per button.
 
+## Selling things: offers and entitlements
+
+A service that sells reports `IsCommerceAvailable()`; `FOnlineServices::CommerceProvider()` returns the first one that does. One set of calls covers every store: `QueryOffers` (what is for sale, with a price in the currency's minor unit and, where the platform formats it, the text to print), `QueryEntitlements` and `GetCachedEntitlements` (what the account owns; `GetOwnedQuantity` counts an item), `PurchaseOffer` (the checkout opens in the platform's overlay, and the result is `Succeeded`, `Cancelled`, `Pending`, `AlreadyOwned`, `NotAvailable` or `Failed`), `ConsumeEntitlement` (spends a consumable) and `RedeemEntitlements` (claims whole entitlements; Epic only). Callbacks arrive from `Update`.
+
+- **Steam.** Steam Inventory: each item definition is an offer, `PurchaseOffer` opens the overlay checkout and finishes when Steam reports the authorization, `ConsumeEntitlement` spends from a stack. Mark a consumable by giving its item definition the property `mowo_kind` with the value `consumable`.
+- **Epic.** Ecom: the catalog is every offer of the sandbox (`QueryOffers` filters by the ids you pass), a checkout buys one unit per entry, and an entitlement is one unit, so consuming one redeems it whole.
+- **Mowo Online.** The commerce calls are wired to the services link, but the Mowo services publish no store endpoint yet, so they report commerce unavailable.
+- **Offline.** `FOfflineOnlineService` is a scriptable store with no network, for tests and for a game's store screen before a platform is attached.
+
+Treat the client's answer as a hint: a game that sells anything of value verifies the purchase on its server with the platform's own API.
+
 ## Authenticating players on a dedicated server
 
 A dedicated server can require every joining player to prove who they are, whichever platform they play through. The server side is a small interface, `IServerAuthVerifier`, that a platform Feature or Kit registers with `FServerAuthRegistry` <Source symbol="FServerAuthRegistry" />; no engine module links a platform SDK. The Steam Feature or Kit supplies two verifiers, Mowo Online one and Discord one.
@@ -242,6 +253,9 @@ Drop the EOS C SDK where `Engine/ThirdParty/EOSSDK/README.md` says (headers, the
 - **Achievements.** Unlocking needs the player's data to have arrived first (the same ready gate as Steam). Achievements cannot be relocked.
 - **Friends and presence.** Needs the Epic account sign-in. Friend ids are Epic account ids, a different namespace from lobby members, so a friend row does not carry a lobby to join.
 - **Cloud saves.** Player Data Storage, mirrored in memory: after sign-in the Feature or Kit lists and downloads the account's files, and `IsCloudAvailable` turns true only when that finished, so a save read before then falls back to the local file.
+- **Commerce.** See [Selling things](#selling-things-offers-and-entitlements); needs the Epic account sign-in.
+- **Sanctions, reports, title storage.** `QueryActiveSanctions` lists what restricts the signed-in player (check it before queueing), `ReportPlayer` sends a behavior report (cheating, exploiting, offensive profile, verbal abuse, scamming, spamming, other) about a lobby member or friend, and `ListTitleFiles`/`ReadTitleFile` read the files you uploaded to the title's storage.
+- **Anti-cheat client.** `BeginAntiCheatSession` starts the Easy Anti-Cheat client module (the game must be launched through the anti-cheat bootstrapper, or the session is refused). The game relays the opaque messages: what `SetAntiCheatCallbacks` hands out goes to your server, and the server's answers go in through `ReceiveAntiCheatMessage`. An integrity violation reaches the same callbacks.
 - **Server checks.** The credential kind is `eos-connect`, the player's Connect ID token. The engine ships no EOS verifier for dedicated servers.
 
 The EOS Feature or Kit was written without the SDK on hand: its SDK calls have not been compiled or run, while the service logic over them is covered by `eos-service-test`.

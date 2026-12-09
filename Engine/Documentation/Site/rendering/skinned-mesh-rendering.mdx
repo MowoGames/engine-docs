@@ -1,0 +1,96 @@
+---
+title: Skinned mesh rendering
+description: How characters are drawn, from the bone palette and the skinning method to shadows, the skin cache, morph targets, Global Illumination and the cost of a crowd.
+order: 29
+sources:
+  - Engine/Source/Gameplay/Game/Api/Game/MSkeletalMeshComponent.h
+  - Engine/Source/Gameplay/Game/Api/Game/Components/MorphComponent.h
+  - Engine/Source/Gameplay/Game/Api/Renderer/MorphSystem.h
+  - Engine/Source/Simulation/Animation/Api/Animation/Components/AnimatorComponent.h
+  - Engine/Source/Gameplay/SceneRenderer/Api/Renderer/SceneRenderer.h
+  - Engine/Source/Core/Core/Api/Core/Constants.h
+verifiedAt: 37c95f4067
+---
+
+A skinned mesh is a mesh whose vertices follow a skeleton. Animation produces one matrix per bone each frame, the renderer uploads those matrices, and the GPU moves every vertex by the bones that influence it. This page covers what happens on the rendering side and the settings that change quality and cost. How the bone matrices are produced (clips, graphs, IK) is on [Animation](/docs/gameplay/animation/).
+
+## What a character is made of
+
+| Part | Asset or component | Role |
+|---|---|---|
+| Skeletal mesh | `.skmesh` | The vertices, their bone weights and the material slots |
+| Skeleton | `.skel` | The bone hierarchy and bind pose |
+| Skeletal Mesh component | `MSkeletalMeshComponent` | Draws the mesh; it is a static mesh component that also takes the bone matrices |
+| Animator | `AnimatorComponent` | Holds the skeleton, the clips and the animation graph, and produces the final bone matrices |
+
+Every frame the scene hands the renderer the mesh, its transform, the bone matrices and the material. The bone count is bounded by `Animation::MaxBones`, 256, so a character with a facial rig, twist chains and prop bones keeps all of them. The renderer's per-frame bone-palette arena is sized for 16 skinned objects and grows on demand past that, so it is a starting allocation and not a limit on how many characters you can draw.
+
+## Skinning method
+
+The Animator's **Skinning Method** decides how the GPU combines a vertex's bone influences:
+
+| Method | Behaviour | Cost |
+|---|---|---|
+| Linear | Averages the bone matrices (linear blend skinning). The default. | Cheapest |
+| Dual Quaternion | Blends the rigid motions on the rotation manifold, so a twisted joint such as a forearm or a hip keeps its volume instead of pinching into a candy-wrapper shape | A per-bone conversion on the palette upload; non-uniform bone scale is blended linearly on the side |
+
+If a wrist or an elbow collapses when it twists, switch that character to Dual Quaternion before reaching for corrective bones.
+
+## Shadows, and the skin cache
+
+By default a skinned shadow caster blends the bone palette in the vertex shader of every pass that draws it: once per sun cascade and once per local-light cube face. A character in a scene with several shadowing lights is skinned many times.
+
+`r.SkinCache 1` skins each animated mesh once into a per-pose vertex buffer with a compute pre-skin, and the shadow passes then draw that buffer through the same pipelines static meshes use. A pose that did not change is not skinned again. The skin cache is **off by default**; turn it on and measure on your target, since it pays off in scenes with many shadow views and many characters. Casters whose material has its own shadow graph, and the virtual shadow map, velocity, selection and decal passes, keep skinning for themselves. See [Skinned casters and the skin cache](/docs/rendering/shadows/#skinned-casters-and-the-skin-cache).
+
+## Virtualized Geometry for characters
+
+On a GPU with mesh shaders, `r.Meshlet.Skinned` routes skeletal meshes through the mesh-shading G-Buffer path: a compute pass pre-skins each instance into its own vertex buffer, and the clusters' bounds are refit every frame. The default, -1, follows `r.MeshletGBuffer`. Without mesh shaders, skinned draws stay on the GPU-skinned raster path. [Virtualized Geometry](/docs/rendering/virtual-geometry/) describes the cluster path.
+
+## Morph targets
+
+Facial poses and corrective shapes use morph targets. The **Morph** component (category Animation) has:
+
+| Field | Default | Meaning |
+|---|---|---|
+| Weights | empty | One weight per morph target |
+| GPU Compute | on | Blend the targets on the GPU |
+| Animation Driven | on | Let the animation's morph channels write the weights; a channel that exists only in a clip the blend has left decays to zero instead of freezing |
+
+The morph system runs in every scene mode, so a facial pose shows while you are editing, and an entity whose weights did not change costs nothing that frame.
+
+## Hair and cloth
+
+Hair has its own path: cards that sway and strands that simulate. The settings are under [Hair](/docs/rendering/materials/#hair-card-sway) in Materials. `r.HairStrands` (default 1) draws strand components into the G-Buffer, and `r.HairStrands.Density` (default 1, range 0.05 to 1) draws a fraction of each groom's strands while the guides keep simulating. Cloth and ragdolls are covered on [Vehicles, cloth and ragdolls](/docs/gameplay/vehicles-cloth-and-ragdolls/).
+
+## Global Illumination and characters
+
+With `r.GI.SkinnedSdf` on (the default), a posed character occludes and bounces light in [Global Illumination](/docs/rendering/global-illumination/): the runtime re-voxelizes the cells around each moved pose, and the baked composite places one rigid field per bone. `r.GI.SkinnedSdfInterval` (default 2) is the number of frames between updates, so a pose change reaches the field within that time. Set `r.GI.SkinnedSdf 0` to leave skinned meshes out of the field; characters then neither cast bounce shadows nor block light in the indirect pass.
+
+## Per-mesh render settings
+
+The skeletal mesh component carries the same render options as a static mesh: **Cast Shadows**, **Receive Shadows**, **Receive Decals**, **Light Channels**, and **Render Custom Depth** with a stencil value for outlines and x-ray effects through a [post-process material](/docs/rendering/how-to-author-a-post-process/#mask-by-object). Turning off **Cast Shadows** on a small accessory removes it from every shadow pass.
+
+## Crowds
+
+A skeleton per agent costs bone evaluation on the CPU and a palette upload each frame. Three tools keep a crowd affordable:
+
+- **Update-rate LOD.** The animation system lowers the update rate of distant or unseen characters (`a.LOD`) and walks the shown pose toward the last evaluation on skipped frames. See [Performance](/docs/gameplay/animation/#performance).
+- **Baked vertex animation.** **Bake Vertex Animation** (right-click a model in the Asset Browser) turns a skinned model and its clips into a `.mvat` of per-frame tables. A baked agent plays by picking a frame, with no bones and no palette, and agents on the same frame and material share one mesh and draw instanced. Use real skeletal meshes for the characters near the camera and baked agents behind them. See [Baked vertex animation for crowds](/docs/gameplay/animation/#baked-vertex-animation-for-crowds).
+- **Fewer shadow casters.** Characters far from the camera rarely need to cast into local-light shadows; the cheapest saving is to leave **Cast Shadows** on only where it is seen.
+
+## Debugging a character
+
+| Symptom | Look at |
+|---|---|
+| The mesh is stretched or collapsed | The pose in the Animation editors; the bone count against 256; the skinning method for twist pinching |
+| The character smears under TAA or an upscaler | The **Velocity** view mode: a moving skinned mesh should draw its own velocity; see [Debug views](/docs/rendering/debug-views/) |
+| A shadow looks wrong only on the character | Try `r.SkinCache 0` and `1`; see [GPU debugging](/docs/rendering/gpu-debugging/) |
+| The character does not bounce light | `r.GI.SkinnedSdf` and the **Global Illumination** view |
+| Hair looks flat or missing | `r.HairStrands` and the material's shading model |
+
+## Related
+
+- [Animation](/docs/gameplay/animation/)
+- [Shadows](/docs/rendering/shadows/)
+- [Mesh LODs and impostors](/docs/rendering/mesh-lods-and-impostors/)
+- [How to optimize a scene](/docs/rendering/how-to-optimize-a-scene/)

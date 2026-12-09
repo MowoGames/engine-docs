@@ -1,12 +1,13 @@
 ---
 title: Animation
-description: Skeletons, clips, the Animator component, animation graphs with state machines and blend spaces, layers, root motion and update-rate LOD.
+description: Skeletons, clips, the Animator component, animation graphs with state machines and blend spaces, layers, root motion, update-rate LOD and animation LOD levels.
 order: 12
 sources:
   - Engine/Source/Simulation/Animation/Api/Animation/Skeleton.h
   - Engine/Source/Simulation/Animation/Api/Animation/AnimationClip.h
   - Engine/Source/Simulation/Animation/Api/Animation/AnimationController.h
   - Engine/Source/Simulation/Animation/Api/Animation/AnimGraph.h
+  - Engine/Source/Simulation/Animation/Api/Animation/AnimGraphPreview.h
   - Engine/Source/Simulation/Animation/Api/Animation/AnimGraphNodes.h
   - Engine/Source/Simulation/Animation/Api/Animation/AnimGraphRegistry.h
   - Engine/Source/Simulation/Animation/Api/Animation/BlendSpace.h
@@ -16,10 +17,13 @@ sources:
   - Engine/Source/Simulation/Animation/Api/Animation/Inertialization.h
   - Engine/Source/Simulation/Animation/Api/Animation/AnimationCompression.h
   - Engine/Source/Simulation/Animation/Api/Animation/Components/AnimatorComponent.h
+  - Engine/Source/Simulation/Animation/Api/Animation/AnimLOD.h
+  - Engine/Source/Simulation/Animation/Api/Animation/Components/AnimLODComponent.h
+  - Engine/Source/Simulation/Animation/Api/Animation/AnimScheduler.h
   - Engine/Source/Gameplay/Game/Api/Animation/AnimationSystem.h
   - Engine/Source/Gameplay/Game/Api/Game/MSkeletalMeshComponent.h
   - Engine/Source/Simulation/Physics/Api/Physics/Components/CharacterMovementComponent.h
-verifiedAt: 6967790a0
+verifiedAt: 63aa33f06
 ---
 
 A skinned character plays animation through an **Animator** component. The Animator holds the skeleton, the clips and an animation graph, and the animation system turns them into one set of bone matrices per frame for the renderer. This page covers the base pipeline. One-shot animations are on [Montages and notifies](/docs/gameplay/montages-and-notifies/), and IK, retargeting and motion matching on [IK, retargeting and motion matching](/docs/gameplay/ik-and-retargeting/).
@@ -125,6 +129,26 @@ For root motion in multiplayer, see [Multiplayer](/docs/multiplayer/).
 
 A clip can carry a curve named `CapsuleHeightScale` (0.3 to 1). While it plays, the character's capsule shrinks to that fraction of its height, which suits a slide or a roll. The shrink goes through the same path as crouching, so growing back under a low ceiling is refused until there is room, and the capsule never ends up inside the geometry. When the curve is absent the capsule keeps its full height.
 
+## Baked vertex animation for crowds
+
+A crowd of hundreds of identical characters does not need a skeleton each. **Bake Vertex Animation** turns a skinned model and its clips into position and normal tables, one texel per frame and vertex, plus the static mesh they animate. A baked agent then plays by picking a frame, with no bones evaluated and no palette uploaded.
+
+In the editor, right-click a model (a source model, skeletal mesh or cooked model) in the Asset Browser and choose **Bake Vertex Animation**: a progress card shows the baked frames and can cancel, and the `.mvat` lands beside the model. It runs the same bake as the command line.
+
+Bake from the command line with the game host, from a project's content:
+
+```
+MowoGame.exe --bake-vertex-animation=Assets/Characters/Zombie.fbx --project=MyGame.mproject --out=Assets/Characters/Zombie.mvat --clips=Walk;Run --fps=30
+```
+
+`--clips` names the clips to bake (all of them when omitted) and `--fps` is the baked frame rate (default 30). A clip over 600 frames at that rate is refused rather than cut; lower the frame rate or trim the clip. The `.mvat` file holds 16-bit tables, so positions are exact to about 1/65535 of the character's range of motion.
+
+At runtime, load the file into a `FVertexAnimationCrowd` and submit each agent with its clip and clock; agents on the same frame and material share one mesh, so the scene batches them into instanced draws, and shadows and lighting behave as for any static mesh. <Source path="Engine/Source/Gameplay/SceneRenderer/Api/Renderer/VertexAnimationCrowd.h" />
+
+- Frames are not blended: an agent plays the nearest baked frame at or before its time. A higher baked frame rate is smoother and costs memory (one decoded mesh per frame in use, bounded by `SetResidentFrameLimit`, default 128).
+- The pose is baked at rest bind weights; blend spaces, IK, montages and ragdolls are not baked, so a baked agent cannot react to the world. Swap to a skeletal mesh for the characters near the camera.
+- There is no vertex-texture fetch in a material: the depth, velocity and shadow passes bind no material textures, so a texture-driven vertex would disagree with its own shadow.
+
 ## Performance
 
 The animation system evaluates animators in parallel and can lower the update rate of distant or unseen characters. Skipped frames bank their time, so playback speed stays correct.
@@ -134,12 +158,63 @@ The animation system evaluates animators in parallel and can lower the update ra
 | `a.LOD` | -1 | Update-rate LOD around the focus: -1 on while a focus is set, 0 off, 1 on |
 | `a.LODNearRadius`, `a.LODNearInterval` | 30, 4 | Beyond 30 m, sample every 4th frame |
 | `a.LODFarRadius`, `a.LODFarInterval` | 120, 16 | Beyond 120 m, sample every 16th frame |
-| `a.OffscreenInterval` | 0 | Frame interval for animators not drawn for two updates; 0 keeps them at full rate |
-| `a.BudgetMs` | 0 | Per-frame evaluation budget; the lowest-priority animators are deferred. 0 means no budget. |
+| `a.OffscreenInterval` | -1 | Frame interval for animators not drawn for two updates; 0 keeps them at full rate, -1 follows the quality tier below |
+| `a.BudgetMs` | -1 | Per-frame evaluation budget; the lowest-priority animators are deferred. 0 means no budget, -1 follows the quality tier below |
 | `a.BudgetMaxDeferFrames` | 8 | Frames one animator may be deferred in a row |
 | `a.LODBoneMask` | 1 | Skips the bones a skeleton LOD removes |
 
+With `a.BudgetMs` and `a.OffscreenInterval` left at -1, the throttle follows `r.Quality`:
+
+| Tier | `a.BudgetMs` | `a.OffscreenInterval` |
+| --- | --- | --- |
+| Low | 1.5 | 4 |
+| Medium | 2.5 | 3 |
+| High | 4, for off-screen and low-significance animators only | 2 |
+| Epic, Cinematic | 0 (unthrottled) | 0 |
+
+At Low and Medium the budget defers the lowest-priority animators, drawn or not. At High it never defers an animator the scene is drawing with significance to spare (a score of 0.25 or more, or no significance component), so a character beside the camera does not step; only the crowd nobody sees and the low-significance background share the budget, and at least one of them still evaluates each frame. Set either variable to 0 or above to override the tier: an explicit `a.BudgetMs` is a budget for every animator. <Source symbol="AnimationSystem" />
+
+### Animation LOD levels
+
+Beyond the update rate, every animator sits on one of four LOD levels, and each level also decides which features run. Level 0 is full detail; each coarser level evaluates less often and drops more:
+
+| Level | Default interval | Runs |
+| --- | --- | --- |
+| 0 | every frame | everything |
+| 1 | every 2nd frame | everything but facial curves |
+| 2 | every 4th frame | hand IK, interpolation |
+| 3 | every 8th frame | interpolation only |
+
+"Everything" is IK goals, foot placement, hand IK, facial (morph-target) curves, spring bones and other secondary motion, look-ats and the control rig, and animation layers. A level that drops facial curves holds the face where it was; one that drops spring bones resets them, so they restart from the animated pose instead of whipping back; one that drops layers keeps their clocks running. In an animation graph, any node with inputs has a **LOD Threshold** (under Level of Detail in its Details): past that level the node passes its first input straight through and its other branches are not evaluated.
+
+Without anything else, the level follows the distance and visibility bands above (full rate is 0, the near band 1, the far band 2). An **importance** replaces them with the ladder: an `AnimLOD` component on the character can pin a level, clamp the range, or carry an importance or tier written by gameplay, and the Simulation Lattice feeds every character it manages (its tier becomes the level), and the [Mowo Animation Scheduler](/docs/technology/animation-scheduler/) judges the rest from the main camera: on-screen size, visibility and significance, with combat, dialogue and player-owned characters forced to full detail and the characters ahead of a fast camera turn raised before they come on screen. `AnimationSystem::SetImportanceProvider` replaces the lattice with a game's own source. Importance from 0 to 1 picks the finest level whose threshold it reaches; a character is demoted only once its importance falls a little below the threshold, so a character on the boundary does not flicker between levels. <Source symbol="AnimLODComponent" /> <Source symbol="IAnimImportanceProvider" />
+
+On a skipped frame the character is not frozen: its shown pose walks towards the last evaluation, one step per frame, so it moves every frame with one interval of latency instead of holding and jumping. A character the camera turns back to, or one promoted to a finer level, evaluates on that frame instead of waiting out its old interval. Off screen nothing is interpolated.
+
+Ground traces (foot placement and foot IK) are capped per frame: the most important characters trace, the rest keep last frame's ground, and a character the cap has passed over for a few frames goes first. Skipped-frame interpolations run in batches on the job system.
+
+| Console variable | Default | Effect |
+| --- | --- | --- |
+| `a.LODFeatures` | 1 | Drop features by level; 0 keeps every feature at every level |
+| `a.LODInterpolate` | 1 | Interpolate skipped frames |
+| `a.LOD.Level0Importance`, `Level1Importance`, `Level2Importance` | 0.75, 0.4, 0.15 | Importance needed for each level |
+| `a.LOD.Level1Interval`, `Level2Interval`, `Level3Interval` | 2, 4, 8 | Frames between evaluations at each level |
+| `a.LOD.Hysteresis` | 0.05 | How far importance must fall below a threshold before a demotion |
+| `a.LOD.IKMaxLevel`, `FootPlacementMaxLevel`, `HandIKMaxLevel`, `FacialMaxLevel`, `SecondaryMaxLevel`, `ProceduralMaxLevel`, `LayersMaxLevel` | 1, 1, 2, 0, 1, 1, 1 | Coarsest level that still runs each feature; -1 never |
+| `a.FootPlacement`, `a.HandIK` | 1 | Turn foot placement or hand IK off project-wide |
+| `a.MaxIKJobsPerFrame` | 64 | Characters that may trace the ground per frame; 0 is no cap |
+| `a.IKMaxCappedFrames` | 4 | Frames in a row the cap may pass one character over |
+| `a.PoseJobBatch` | 8 | Interpolated poses per job |
+
+All of these are in **Project Settings > Animation**, under Animation LOD Ladder, Features by Level, and Foot Placement and Hand IK. The `AnimLOD` component's Details show the level a character is on and the features it is running. `AnimationSystem::GetLastLODStats` reports the characters per level, evaluated, skipped and interpolated (in total and per level), the evaluations the budget deferred, the ground jobs run and capped, and the traces and hands solved in the last frame; **Window > Debug & Profiling > Animation Scheduler** shows them live.
+
+In the **Animation Graph** editor the preview mesh runs the state machine and the pose graph exactly as a character does, driven by the parameter fields beside it. Play, pause and the rate pick the speed, the scrub field pauses on a time, and **Preview LOD** evaluates the graph at a level: the nodes whose LOD Threshold that level passes are dimmed, and the preview shows what a character at that level shows.
+
+### Clip compression
+
 Clips are compressed at import with a per-clip error tolerance and optional per-bone budgets. <Source path="Engine/Source/Simulation/Animation/Api/Animation/AnimationCompression.h" />
+
+Per-track tolerances let joint errors pile up along a chain: a small rotation error at the shoulder moves the fingertip by the length of the arm. `FAnimObjectSpaceCompressor` measures error where it shows, in object space through the bone hierarchy: each bone gets virtual vertices (its origin and three points on a shell around it, so a rotation error counts as well as a position error) and a clip passes when none of them strays more than the tolerance from the original, however many bones sit above it. A bone's tracks are simplified root to leaf and then refined from the ancestors down, so parent error is spent against the budget instead of being added to. `Compress` takes an object-space tolerance; `MeasureError` reports the worst per-bone error of a result. The cook picks the compressor per clip: `compression_codec` in the clip's `.manimmeta` entry (or on an animation asset) is `auto`, `per_track` or `object_space`, with `object_space_tolerance` (default 0.001) and `object_space_shell` (default 0.1) beside it. `auto`, the default, uses object space when an animated bone sits ten or more joints below its root, which a humanoid's fingers do, and per-track otherwise; it needs the skeleton, so an animation cooked without one keeps per-track. Object-space tracks use the bit-packed formats, so a model with them is written as `.mmodel` v22; the codec choice is part of the derived-data key. The loader still hands the editors float keys, but a clip with bit-packed tracks keeps the file's packed bytes at runtime and the sampler decodes them in place, so the saving holds in loaded memory too; a per-track clip is re-encoded at load as before. The codec and the object-space tolerance and shell are set in the Anim Clip editor's Details panel (**Codec**, **Object tol**, **Shell**), which write the same `.manimmeta` keys; the sidecar is part of the model's derived-data input, so changing one re-cooks the model. <Source path="Engine/Source/Simulation/Animation/Api/Animation/AnimObjectSpaceCompression.h" />
 
 ## Related
 

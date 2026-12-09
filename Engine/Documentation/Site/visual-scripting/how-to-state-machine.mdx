@@ -1,0 +1,120 @@
+---
+title: "How-to: a state machine"
+sidebarTitle: "How-to: state machine"
+description: Build a state machine in a Visual Scripting class with a state variable, a Switch On String and timers, and learn when a State Tree fits better.
+order: 16
+sources:
+  - Engine/Source/Gameplay/Game/Api/Game/MTimerStatics.h
+  - Engine/Source/Gameplay/Game/Api/Game/MTriggerComponent.h
+  - Engine/Source/Gameplay/MiriGraphics/Api/MiriGraphics/Statics/MUIStatics.h
+  - Engine/Source/Simulation/AINavigation/Api/AINavigation/MStateTreeStatics.h
+verifiedAt: 37c95f4067
+---
+
+Many things in a game are in exactly one of a few conditions at a time, and what they do depends on the one they are in: a door is closed, opening, open or closing; an alarm is idle, warning, ringing or cooling down. A **state machine** names those conditions and the moves between them, so you stop answering "what is going on?" with a pile of Boolean flags that can contradict each other.
+
+Visual Scripting has no dedicated state machine node. You build one from three parts you already have: a variable that holds the current state, one function that changes it, and a **Switch** that decides what each state does. This guide builds an alarm with four states: `Idle`, `Warning`, `Alarm` and `Cooldown`.
+
+<Flow steps={["Idle", "Warning (player in range)", "Alarm (3 s later)", "Cooldown (5 s)", "Idle"]} highlight={2} caption="The alarm's states. Leaving the trigger during Warning goes straight back to Idle." />
+
+## Plan the states first
+
+Write the table before you open the editor. A state machine you cannot write as a table is usually not one.
+
+| State | Entered when | On entry | Leaves when |
+| --- | --- | --- | --- |
+| `Idle` | The game starts, or Cooldown ends | Show "Quiet" | The player enters the trigger |
+| `Warning` | The player enters from Idle | Show "Warning" and arm a 3 s timer | The timer fires (go to Alarm), or the player leaves (go to Idle) |
+| `Alarm` | The Warning timer fires | Show "ALARM" and arm a 5 s timer | The timer fires (go to Cooldown) |
+| `Cooldown` | The Alarm timer fires | Show "Cooling down" and arm a 2 s timer | The timer fires (go to Idle) |
+
+## Build it
+
+<Steps>
+<Step title="Create the class">
+
+In the Asset Browser, choose **Visual Script Class > Actor** and name it `BP_Alarm`. Click **+** in the **My Visual Script** header, add a **Trigger** component, and set its shape to a Sphere that covers the area you want to guard. See [How-to: a door](/docs/visual-scripting/how-to-door/) for the trigger slot.
+
+</Step>
+<Step title="Add the state variable">
+
+In **Variables**, add a String variable `State` with the default `Idle`, and an Int `StateTimer` with the default `0`. Strings read well in the debugger and in the log, and a Switch On String takes them directly. An enum variable is more robust against typos, because the editor offers only valid names.
+
+</Step>
+<Step title="Write EnterState">
+
+In **Functions**, add `EnterState` with a String input `NewState`. Its steps are:
+
+1. **Clear Timer** with `handle` from `StateTimer`. A state's timer must never outlive the state.
+2. **Set Variable** `State` to `NewState`.
+3. A **Switch On String** on `NewState` with a case for each state:
+
+| Case | What it does |
+| --- | --- |
+| `Idle` | **Set View Model Text** with `model` `Alarm`, `field` `state`, `text` `Quiet` |
+| `Warning` | The same with `Warning`; then **Set Timer By Pin** with `target` **Self**, `pinName` `OnTimer`, `seconds` `3`, `looping` false. Store the handle in `StateTimer`. |
+| `Alarm` | The same with `ALARM`; then the timer with `seconds` `5` |
+| `Cooldown` | The same with `Cooling down`; then the timer with `seconds` `2` |
+
+Everything a state does when it starts lives in this one function. That is the point of the pattern: to find out what happens on entering `Alarm`, you read one case.
+
+</Step>
+<Step title="Write the OnTimer pin">
+
+Add an event graph named `OnTimer`. A name that is not a lifecycle event is an input pin, so the timer can fire it. Switch On String on `State`, and in each case call `EnterState` with the state that follows:
+
+| Current state | Next |
+| --- | --- |
+| `Warning` | `Alarm` |
+| `Alarm` | `Cooldown` |
+| `Cooldown` | `Idle` |
+
+`Idle` has no case, so a late timer in `Idle` does nothing.
+
+</Step>
+<Step title="Handle the trigger">
+
+Add an `OnTriggerEnter` graph. Branch on **Get Variable** `State` equal to `Idle`. On True call `EnterState` with `Warning`. Anything entering during another state is ignored, which is how a state machine rejects moves that do not make sense.
+
+Add an `OnTriggerExit` graph. Branch on `State` equal to `Warning`. On True call `EnterState` with `Idle`.
+
+</Step>
+<Step title="Start in Idle">
+
+In `BeginPlay`, call `EnterState` with `Idle`, so the first thing the screen shows is the same text as every later arrival in Idle.
+
+</Step>
+<Step title="Compile and save">
+
+Click **Compile**, then **Save**. Drop a `BP_Alarm` into the level.
+
+</Step>
+</Steps>
+
+<Screenshot id="visual-script-howto-state-machine-enterstate" alt="Visual Scripting editor with BP_Alarm open on the EnterState function: Clear Timer, Set Variable State, and a Switch On String with cases Idle, Warning, Alarm and Cooldown each ending in Set View Model Text" caption="EnterState: every state's entry actions in one place." />
+
+## Show the state
+
+Add a **Text** to any screen and bind its `text` to `vm.Alarm.state`. See [How-to: a HUD with Visual Scripting](/docs/visual-scripting/how-to-hud/) for the view model pattern. Without a screen, call **Print String** from each case instead.
+
+## Rules that keep a state machine honest
+
+- **One door in.** Change state only through `EnterState`. A second place that sets the `State` variable directly skips the cleanup and the entry actions.
+- **Cancel on exit.** `EnterState` clears the timer first. Without it, a timer from a state you have already left fires into the next one.
+- **Ignore what does not fit.** Check the current state at the top of every event. An `OnTriggerEnter` in `Alarm` should do nothing.
+- **Keep the state in one variable.** If you find yourself adding `IsAlarmed` next to `State`, add a state instead.
+- **Log changes while you build.** A **Print String** at the top of `EnterState` shows every move.
+
+## Debug it
+
+Set a breakpoint on **Set Variable** `State` and open the Debugger to watch the value change, or use **Simulate** to run the class in the editor without playing the level. See [Debugging](/docs/visual-scripting/debugging/).
+
+## When to use a State Tree instead
+
+A variable and a Switch fit a handful of states on one actor. When states nest ("Combat" contains "Chase" and "Attack"), when transitions depend on conditions you want to edit without changing a graph, or when designers should edit the machine in a dedicated editor, use a **State Tree** asset. Visual Scripting talks to it with the State Tree Library: **Send State Tree Event** sends a named event to an actor's tree, **Is In State** and **Get Active State Name** ask where it is, and **Set State Tree Bool** feeds it a condition <Source symbol="MStateTreeStatics" />. See [AI](/docs/gameplay/ai/).
+
+## Related
+
+- [How-to: a timer-driven spawner](/docs/visual-scripting/how-to-timer-spawner/) for timers and handles.
+- [Flow control](/docs/visual-scripting/flow-control/#branching-and-ordering) for the Switch nodes.
+- [How-to: a chasing enemy](/docs/visual-scripting/how-to-enemy-ai/) for the same pattern with flags.

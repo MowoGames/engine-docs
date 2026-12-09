@@ -14,7 +14,7 @@ sources:
   - Engine/Source/Gameplay/Game/Api/Game/MWorld.h
   - Engine/Source/Simulation/Components/Api/Components/TransformComponent.h
   - Engine/Source/Simulation/ECS/Api/ECS/EntityCommandBuffer.h
-verifiedAt: 6967790a0
+verifiedAt: 59395c817
 ---
 
 Underneath actors, Mowo stores scene data in an entity-component system. An entity is an ID, a component is a plain struct, and a system is a class whose `Update` walks every entity with a given set of components. The renderer, physics, animation and most engine subsystems work at this level. You drop down to it when you have data on many entities that you want to process in a tight loop.
@@ -162,7 +162,7 @@ Notes:
 
 ### Phases
 
-`World::Update` runs systems phase by phase, in registration order within a phase. <Source symbol="System" />
+`World::Update` runs systems phase by phase, in registration order within a phase unless a system declares an ordering (below). <Source symbol="System" />
 
 | Phase | Use for |
 | --- | --- |
@@ -171,9 +171,34 @@ Notes:
 | `PostPhysics` | Logic that reads settled poses |
 | `PostUpdate` | Cameras, audio listeners, anything last |
 
+### Ordering within a phase
+
+Registration order breaks as soon as two modules register their systems from different places. State the order instead, in the system's constructor or `Initialize`:
+
+```cpp title="DamageResolveSystem.cpp" wrap
+#include "ECS/System.h"
+
+class FHitDetectionSystem;
+
+class FDamageResolveSystem : public Mowo::System {
+public:
+	FDamageResolveSystem() {
+		RunsAfter<FHitDetectionSystem>();
+	}
+
+	void Update(float deltaTime) override;
+};
+```
+
+`RunsAfter<T>()` and `RunsBefore<T>()` are edges between systems of the same phase. The world sorts each phase so every edge points forward and keeps registration order wherever no edge decides it. An edge to a system the world does not hold is ignored; an edge to a system in another phase is already decided by phase order, and the log says so when it asks for the opposite. A cycle is logged as an error naming the systems on it, and those systems run in registration order. Edges are read when the plan is rebuilt, which adding or removing a system does; call `World::InvalidateSystemPlan()` after changing them later. <Source symbol="System" />
+
+### Systems that start asynchronously
+
+A system that needs something before its first real update (geometry built on a worker, assets loaded in the background) overrides `IsReady()`. The world skips a system while it returns false, so the work it waits for never lands on whichever frame happened to be first. <Source symbol="System" />
+
 ### Parallel batches
 
-A system that declares its read and write masks can run at the same time as other declared systems it does not conflict with. Two systems conflict when either one declares nothing, when both write the same component, or when one writes what the other reads. Undeclared systems always run serially in registration order, so declaring access is purely opt-in. <Source symbol="System" />
+A system that declares its read and write masks can run at the same time as other declared systems it does not conflict with. Two systems conflict when either one declares nothing, when both write the same component, or when one writes what the other reads. Undeclared systems always run serially in registration order, so declaring access is purely opt-in. Ordering edges count too: a system never shares a batch with one it is ordered after. <Source symbol="System" />
 
 A declaration the system does not keep is a data race the scheduler cannot see. In builds with assertions the world checks every component a declared system touches (queries and lookups alike) against its masks while it runs, and logs each undeclared access once with the system's name. `ecs.AccessValidation` is 1 by default, 0 turns the check off and 2 also asserts, for runs that must stay clean. The check is compiled out of release builds. <Source path="Engine/Source/Simulation/ECS/Api/ECS/System.h" />
 
@@ -183,7 +208,26 @@ Declare access only when `Update` does no structural work inline and touches no 
 
 ## Queries
 
-A `Query` caches the archetypes that match its component list and only rebuilds when a new archetype appears, so it is cheap to keep across frames. Its callback receives the `EntityID` followed by one reference per component. <Source symbol="Query" />
+A `Query` caches the archetypes that match its component list and only rebuilds when a new archetype appears, so it is cheap to keep across frames. Its callback receives the `EntityID` followed by one argument per component. <Source symbol="Query" />
+
+| Term | Matches | Callback gets |
+| --- | --- | --- |
+| `T` | Entities that have `T` | `T&` |
+| `TOptional<T>` | Entities with or without `T` | `T*`, null when absent |
+| `.Without<Us...>()` | Drops entities that have any of `Us` | nothing |
+
+All three are part of the archetype match, so an optional or excluded component costs nothing per entity:
+
+```cpp title="MoveUnfrozen.cpp" wrap
+auto query = world->MakeQuery<Mowo::TransformComponent, Mowo::TOptional<FVelocity>>();
+query.Without<FFrozen>();
+
+query.Each([](Mowo::EntityID id, Mowo::TransformComponent& transform, FVelocity* velocity) {
+	if (velocity) {
+		transform.position = transform.position + velocity->value;
+	}
+});
+```
 
 ```cpp title="CountSpinners.cpp" wrap
 #include "Core/Platform.h"
@@ -211,6 +255,28 @@ Every component row remembers the frame it was added in and the frame it was las
 - `world->MarkChanged<T>(entity)` stamps a component you wrote through a pointer; `query.EachMarking(fn)` is `Each` that stamps every row it visits.
 
 Moving an entity between archetypes keeps its stamps, so a component that only changed archetype is not reported as changed. <Source symbol="FChangeTick" />
+
+### Observers
+
+An observer is told when a component is added to or removed from an entity, so code that sets up or tears down state for a component does not have to poll for it:
+
+```cpp title="Observers.cpp" wrap
+const uint32_t handle = world->AddObserver<FVelocity>(Mowo::EComponentEvent::Added, [](Mowo::World& w, Mowo::EntityID id) {
+	// The component is already there and readable.
+});
+world->RemoveObserver(handle);
+```
+
+`Added` fires after the component (and the components it requires) landed. `Removed` fires while the component is still readable: before `RemoveComponent` takes it, and for every observed component before `DestroyEntity` drops the entity. Observers run on the thread making the change, which is the main thread or the end-of-frame flush that replays a command buffer, and they may make structural changes of their own. `RestoreSnapshot` replaces the world wholesale and fires none. <Source symbol="World" />
+
+Code that keeps state across worlds, such as an editor tool that follows whichever level is open, can let a handle own the observer instead. `AddScopedObserver` returns an `FComponentObserverHandle`. When the handle is destroyed or reset, it removes the observer. If the world was destroyed first, the handle does nothing, so it is safe to keep a handle after its level has closed. <Source symbol="FComponentObserverHandle" />
+
+```cpp title="ScopedObserver.cpp" wrap
+Mowo::FComponentObserverHandle observer = world->AddScopedObserver<FVelocity>(Mowo::EComponentEvent::Removed, [](Mowo::World& w, Mowo::EntityID id) {
+	// The component is still readable.
+});
+observer.Reset(); // or let it go out of scope
+```
 
 ## Register a system with the scene
 

@@ -6,35 +6,61 @@ order: 30
 sources:
   - Engine/Source/World/PCG/Api/PCG/PcgGraph.h
   - Engine/Source/World/PCG/Api/PCG/PcgExecutor.h
+  - Engine/Source/World/PCG/Api/PCG/PcgData.h
+  - Engine/Source/World/PCG/Api/PCG/PcgElement.h
   - Engine/Source/World/PCG/Api/PCG/PcgComponent.h
   - Engine/Source/World/PCG/Api/PCG/PcgGeneratedComponent.h
   - Engine/Source/World/PCG/Api/PCG/PcgGeneration.h
   - Engine/Source/World/PCG/Api/PCG/MPcgStatics.h
-verifiedAt: 6967790a0
+  - Engine/Source/World/PCG/Api/PCG/PcgScheduler.h
+  - Engine/Source/World/PCG/Api/PCG/PcgInspector.h
+verifiedAt: b14376f9fa
 ---
 
-A PCG graph (`.pcg`) scatters content over the landscape or through a volume: foliage, mesh actors, gameplay actors and whole level instances. The same seed always produces the same result, on every machine.
+A PCG graph (`.pcg`) scatters content over the landscape or through a volume: foliage, mesh actors, gameplay actors and whole level instances. A Mesh Spawner or Weighted Mesh Spawner that names a model asset places instances (a scatter of thousands of rocks is one component, not thousands of entities); a primitive shape still makes one entity per point and is capped by `maxMeshActors`. The same seed always produces the same result, on every machine, whether the volume runs whole or as partitioned cells.
 
 ## The graph
 
-Every node outputs one set of points. A point has a position, a surface normal, a density, a yaw, a scale and its own seed, plus up to eight named attributes. Nodes that read or write a value name it: `density`, `scale`, `yaw`, `height`, `x`, `z`, the read-only `slope`, `seed`, or an attribute. <Source symbol="FPcgExecutor" />
+Wires carry typed data: points, splines, the landscape, a volume's box, or a single value (Param). Each pin shows its type and a tooltip in the graph editor, and a wire is refused between pins whose types do not meet. Some nodes have several inputs or outputs (Difference's In and Exclude, Branch's True and False); an input drawn with a stack icon takes any number of wires.
+
+A point has a position, a surface normal, a density, a yaw, a pitch, a roll, a scale and its own seed, plus any number of typed attributes: Float, Int, Vector or String. Nodes that read or write a value name it: `density`, `scale`, `yaw`, `pitch`, `roll`, `height` (or `y`), `x`, `z`, the read-only `slope`, `seed`, or an attribute. A node that would write a number into a String attribute (or the reverse) warns, names the attribute, and passes its points on unchanged. <Source symbol="FPcgPointData" />
 
 | Category | Nodes |
 | --- | --- |
-| Input | Landscape Surface, Volume, Grid, Poisson Disk, Spline |
-| Subgraph | Subgraph, Graph Input, Graph Output |
-| Density | Density Noise, Density Remap |
-| Attribute | Attribute Noise, Attribute Math |
-| Filter | Attribute Filter, Random Filter, Spline Distance Filter, Bounds Filter, Density Filter, Slope Filter, Height Filter, Self Pruning, Difference |
-| Set | Merge |
-| Point | Transform (random scale, yaw and height offset) |
+| Input | Landscape Surface, Mesh Surface, Volume, Grid, Poisson Disk, Spline, Spline Interior, Mesh Sampler, Spline Data, Landscape Data, Volume Data |
+| Flow | Subgraph, Graph Input, Graph Output, Loop, Branch, Select, Graph Parameter |
+| Density | Density Noise, Density Remap, Density Mask |
+| Attribute | Attribute Noise, Attribute Math, Attribute Rename, Attribute Delete, Attribute Partition, Attribute Select, Distance To Points, Landscape Layer Weight, Bounds From Mesh |
+| Filter | Attribute Filter, Random Filter, Spline Distance Filter, Bounds Filter, Volume Filter, Density Filter, Slope Filter, Height Filter, Self Pruning, Difference, Exclusion Filter |
+| Set | Merge, Intersection, Union |
+| Point | Transform, Copy Points, Projection |
 | Spawner | Foliage Spawner, Mesh Spawner, Weighted Mesh Spawner, Actor Spawner, Level Instance Spawner |
+| Script | Script Function |
 
+Every node, its pins and its settings are listed in [PCG nodes](/docs/gameplay/pcg-nodes/). Filters have a second output, Outside, with the points they removed. Spawners pass on the points they placed (all of their input unless a placement filter or spacing removes some), so one point set can feed several spawners. A Subgraph node runs another `.pcg`, so you can build a library of reusable scatter rules; C++ code and Visual Scripting can add node types of their own ([Custom PCG nodes](/docs/programming/pcg-custom-nodes/)).
 
+### Graph parameters
 
-Spawners pass their input through, so one point set can feed several spawners. A Subgraph node runs another `.pcg`, so you can build a library of reusable scatter rules.
+A graph can declare parameters, each with a type and a default. Any node setting written `@name` reads the parameter `name`; a Graph Parameter node declares one on the canvas (its Default is used when nothing else sets it) and also outputs it as a value or writes it onto points. A PCG volume overrides parameters by name, so one graph serves many volumes.
 
-Create a graph from the Asset Browser's **New › PCG Graph**. The graph editor shows each node's point count from a preview on 64 m of test ground, refreshed a moment after your last edit. The toolbar and the canvas menu run the graph on demand:
+The graph editor's **Parameters** tab lists the graph's parameters with their name, kind (float, int, bool, string or asset) and default; edit a field and press Enter, **Add Parameter** adds one and **Remove** drops one, each as one undo step. A volume's Details shows a row per parameter of its graph with the graph's default as the hint: type a value to override it, clear it to go back to the default. An override the graph no longer declares stays listed as "(not in graph)" until you clear it. Changing an override regenerates the volume.
+
+### Shared scatter settings
+
+PCG and the Foliage mode's procedural types share one set of scatter settings, with the same names and units: seed, density per square metre, min spacing, scale (uniform, free or with the ground axes locked), align to surface with a maximum angle, random yaw, pitch and roll in degrees, and slope (degrees from upright) and height (metres) filters. A setting copied from a foliage type to a node gives the same result.
+
+- **Mesh Surface** places points on the static meshes that carry a **Scatter Surface** component, spread over their triangles by area. **Surface Sets** limits it to named sets; empty takes every marked mesh. It takes the sampling half of the settings and keeps its min spacing across partition cells.
+- **Density Mask** scales density by one mask: a texture (over a world rectangle or the mesh's UVs), a mesh's vertex colour, a terrain paint layer, noise, or a mask painted with the Foliage mode's Mask brush on the volume's own foliage. **Mode** multiplies, replaces or takes the min or max.
+- **Exclusion Filter** removes points inside Scatter Exclusion boxes, spheres and areas whose **Affects PCG** is on, and with **Soft Edge** scales density across their falloff.
+- Foliage Spawner, Mesh Spawner and Weighted Mesh Spawner take the placement half of the settings: the slope and height filters and min spacing always apply; **Roll Placement** also rolls scale, yaw, pitch and roll there instead of in an upstream Transform. **Dynamic** makes the instances movable from gameplay, and the shadow settings (Cast Shadows, Receive Shadows, Shadow Max LOD, Shadow Cull Distance) are carried onto the foliage the spawner writes.
+
+A node that reads Scatter Surfaces, masks or exclusions reruns when one of them changes inside its bounds, and only then.
+
+### Hand edits of the output
+
+Every instance a spawner places has a stable id made from the spawner and the point, so the next run finds it again. Select a volume and use the Foliage mode's brushes on its output: an erased instance stays erased, a re-applied one keeps its new transform, and an instance painted in stays, through every regeneration. Cleanup keeps the edits for the next Generate. **Reset overrides**, on the volume's row in the PCG mode, drops the hand edits and generates the volume again as one undo step.
+
+Create a graph from the Asset Browser's **New › PCG Graph**. The editor's Palette, Graph, Details, Parameters, Profile and Inspect tabs can be dragged, split and closed; the arrangement is saved for every PCG graph in the project, and the Asset menu's **Show** rows and **Reset Layout** bring a tab or the default back. The graph editor shows each node's point count from a preview on 64 m of test ground, refreshed a moment after your last edit. The preview and Dry Run run on a worker thread, so the editor stays responsive: the status chip shows the run and its time with a **Cancel** button, and another edit cancels a preview still running. A graph with a Script Function node runs on the game thread instead (see [Custom PCG nodes](/docs/programming/pcg-custom-nodes/)). The toolbar and the canvas menu run the graph on demand:
 
 - **Dry Run** (Ctrl+Shift+Enter) runs the graph now and reports the points placed, the time and every node warning. It uses the selected PCG volume that runs this graph (its seed, box, splines and landscape), else the first such volume, else the test ground.
 - **Generate** (Ctrl+Enter) saves the graph, then generates the PCG volumes of the open level that use it, whatever their Generate In Editor flags say, and reports the totals. With no such volume it says so and offers **Place PCG volume**.
@@ -42,7 +68,30 @@ Create a graph from the Asset Browser's **New › PCG Graph**. The graph editor 
 
 Generate and Clear Generated work on the level being edited, not on Play's copy, and mark the level as changed.
 
+The last preview or Dry Run also fills two tabs:
+
+- **Profile** lists every node that ran, slowest first: its milliseconds and share of the run, points in and out, the memory of its output, and cache hits over runs. Nodes run inside a Subgraph or Loop are marked nested.
+- **Inspect** is a table of the points the selected node produced in the last run: one row per point, with **#**, **X**, **Y**, **Z**, **Density**, **Yaw**, **Pitch**, **Roll** (in degrees), **Scale** and **Seed**, then one column per attribute. An attribute a point does not have is blank. See [Inspecting points](#inspecting-points).
+
+Every node's Details ends with two more rows. **Debug** draws that node's points from the last run in the level viewport, sized by density and, for up to 2,000 points, with their normals; it follows each new run until you turn it off, and one node is drawn at a time. **Grid** (metres) runs the node, in a partitioned volume, once per cell of that coarser world-aligned grid and shares the result with the finer cells inside it, for an expensive node whose result changes slowly over the world; 0 uses the volume's own cells. The result is the same either way.
+
 <Screenshot id="gameplay-pcg-graph-editor" alt="Mowo Editor PCG graph editor with Forest.pcg open: Landscape Surface feeding Density Noise, Slope Filter, Self Pruning and Transform into a Foliage Spawner and a Weighted Mesh Spawner; each node shows its point count under the title" caption="Each node shows how many points it produced in the dry run." />
+
+### Inspecting points
+
+The filter box above the **Inspect** table keeps the points that match every term you type, separated by spaces:
+
+| Term | Keeps points where |
+| --- | --- |
+| `Density>0.5` | a column compares with a number: `>`, `>=`, `<`, `<=`, `=`, `!=` |
+| `Kind=Rock` | a text attribute equals the text (case does not matter) |
+| `Kind~ock` | a column contains the text |
+| `has:Biome` | the attribute is set |
+| `oak` | any column contains the text |
+
+Column names ignore case, and angles compare in degrees, as the table shows them. When an attribute has the same name as a point field, the field wins and `@Density` names the attribute. A point without the attribute matches only `!=`. While a term does not parse (`No column 'Hieght'`), the line above the table says why in amber and the table keeps every point, so the table does not go empty while you type.
+
+The level viewport highlights what the table picks out. The points the filter keeps are drawn in orange, and the row selected in the table is drawn larger with a short marker above it. This works whether or not the node's **Debug** is on. With no filter and no selected row nothing is highlighted. The highlight shows the run the table came from: a Dry Run on a volume places points in the level, and the automatic preview places them on its 64 m test ground, which starts at the world origin.
 
 ## A PCG volume
 
@@ -55,17 +104,35 @@ Add a `PCG` component (category **Environment**) to an entity. <Source symbol="P
 | `extents` | The volume around the entity; zero covers the whole landscape |
 | `landscape` | Which terrain to sample; empty uses the first |
 | `generateInEditor`, `generateAtRuntime` | When it runs |
-| `maxPoints`, `maxMeshActors` | Safety caps |
+| `maxPoints`, `maxMeshActors` | Safety caps (`maxMeshActors` limits primitive mesh entities) |
 | `partitioned`, `partitionCellSize` | Generate the volume as a grid of world-aligned cells (64 m by default), each on its own worker, so a large volume regenerates in parallel |
+| `generateAroundViewers`, `generationRadius`, `cleanupRadius` | Generate only the cells within Generation Radius of a viewer and remove those past Cleanup Radius (see below) |
 
-In the editor, a volume regenerates on its own when anything it depends on changes: the graph or a subgraph, the level's splines, the seed, the volume or the terrain (a sculpt counts: scattering reads the sculpted surface, not only the saved heightmap). Before generating, it removes its previous output: foliage goes onto the volume's own painted-foliage component, and every spawned actor carries a `PcgGenerated` component naming the volume, so the next run removes exactly what it made. <Source symbol="PcgGeneratedComponent" />
+In the editor, a volume regenerates on its own when anything it depends on changes: the graph or a subgraph, the level's splines, the seed, a parameter override, the volume or the terrain (a sculpt counts: scattering reads the sculpted surface, not only the saved heightmap). Saving a graph is what tells the volumes; nothing reads the graph files while you work.
 
-A regeneration reruns only the nodes after what changed. Each node's result is cached under a hash of its inputs, parameters, seed, bounds, landscape and splines, and a node whose hash matches a cached result reuses it. In a partitioned volume, each cell's unchanged nodes come from the same cache. <Source symbol="FPcgCache" />
+Generation runs on worker threads, one job per cell, and the game thread only places the finished output: a few cells per frame, within `pcg.ApplyBudgetMs`, so a large volume fills in over several frames instead of stalling one. A newer run of the same volume cancels the one in flight. A partitioned volume replaces only the cells whose output changed. Before generating, it removes its previous output: foliage goes onto the volume's own painted-foliage component, and every spawned actor carries a `PcgGenerated` component naming the volume, so the next run removes exactly what it made. <Source symbol="PcgGeneratedComponent" />
+
+A regeneration reruns only the nodes after what changed. Each node's result is cached under a hash of its inputs, settings (with the graph parameters they read), seed, bounds, landscape, splines and, for a Subgraph or Loop, every graph it runs, however deeply nested; a node whose hash matches a cached result shares it without copying. In a partitioned volume, each cell's unchanged nodes come from the same cache. The cache is bounded in memory: when it passes its budget the least recently used results are dropped. <Source symbol="FPcgCache" />
+
+A partitioned volume places exactly the points the same volume places in one piece. Samplers lay their points on a world-aligned lattice, so a point does not move when the volume or the cell grid does; nodes that look at neighbours (Self Pruning, Poisson Disk, Difference, Distance To Points, a Transform with a horizontal offset) read a margin around their cell, and each cell keeps only the points inside it. Caps (an Actor Spawner's Max Count, the volume's `maxPoints`) keep points spread evenly over the whole volume, not the first ones found.
+
+Large point sets run on worker threads in fixed-size chunks whose results are joined in order, so a graph gives the same result on any number of threads.
+
+These are set in **Project Settings › Engine › Procedural Generation**, or with the console variables:
 
 | Console variable | Default | Effect |
 | --- | --- | --- |
 | `pcg.NodeCache` | 1 | Reuse cached node results; 0 recomputes every node |
-| `pcg.NodeCacheEntries` | 512 | Node results kept across every volume before the least recently used is dropped |
+| `pcg.NodeCacheMB` | 256 | Memory the node cache may hold across every volume before the least recently used results are dropped |
+| `pcg.NodeCacheEntries` | 0 | Node results kept across every volume, whatever their size, on top of the memory budget; 0 sets no limit |
+| `pcg.ParallelNodes` | 1 | Run large point sets on worker threads; 0 keeps every node on one thread |
+| `pcg.ApplyBudgetMs` | 2 | Game-thread milliseconds per frame that placing finished output may take (at least one cell a frame) |
+| `pcg.RuntimeCellsPerFrame` | 4 | Cells of a volume generating around viewers that start per update, nearest first |
+| `pcg.RuntimeRadiusScale` | 1 | Scales every Generation Radius and Cleanup Radius; below 1 generates less around the player on a weaker device |
+
+### Generating around viewers
+
+With **Generate Around Viewers** on, a volume generates only the cells within **Generation Radius** of a viewer (the editor viewport while editing, the player's camera in Play and in a game), nearest first, and takes away the cells past **Cleanup Radius**. The volume runs on its Partition Cell Size whatever Partitioned says, and its output is never saved with the level. Keep Cleanup Radius above Generation Radius (it is kept at least half a cell beyond it), so a viewer pacing on a cell border does not generate and remove the same cell over and over. Zero extents make the volume endless.
 
 ## Placing a PCG volume
 
@@ -85,7 +152,9 @@ When a volume regenerates on its own (a changed seed, box, graph or terrain) the
 
 ### The PCG mode
 
-The **PCG** button on the mode rail (Shift+9) opens the mode's panel and the viewport's PCG mode. The panel lists every PCG volume in the level with its graph and last run, and gives each **Generate**, **Cleanup** and **Bake**; **Generate All** and **Cleanup All** run every volume, and **Place PCG Volume** drops a new one in front of the camera. Clicking a volume's name, or clicking it in the viewport, selects it.
+The **PCG** button on the mode rail (Shift+9) opens the mode's panel and the viewport's PCG mode. The panel lists every PCG volume in the level with its graph and last run, and gives each **Generate**, **Cleanup**, **Bake** and **Reset overrides**; **Generate All** and **Cleanup All** run every volume, and **Place PCG Volume** drops a new one in front of the camera. Clicking a volume's name, or clicking it in the viewport, selects it.
+
+The selected volume's output cells are drawn on the ground of its box: green when they are up to date, amber when the volume is due to regenerate, blue while a cell generates on the workers and white while it is being placed. A volume with zero extents or one generating around viewers shows the cells near the camera.
 
 With a volume selected, the mode shows six handles on the faces of its box. Drag one to resize that half-extent (the box stays centred on the actor; snapping follows the viewport's translate snap, and a half-extent never drops below 0.5 m, or the first snap step above it). The box previews live while you drag, but nothing is written until you release: the new extents are one undo step, and a volume that generates in the editor regenerates its output then, not on every pixel. A volume with zero extents covers the whole landscape and has no handles.
 
@@ -95,7 +164,7 @@ Undo and Redo in the graph editor write the graph to its file on every step (a v
 
 ## At runtime
 
-With `generateAtRuntime`, volumes generate once when play begins, in play-in-editor and in a packaged game. For a different world each run, call `MPcgStatics::RegenerateWithSeed(seed)`; `RegenerateAll()` reruns with the current seeds. `GetVolumeCount`, `GetGeneratedFoliageCount`, `GetGeneratedMeshCount` and `GetGeneratedLevelInstanceCount` report the result. <Source symbol="MPcgStatics" />
+With `generateAtRuntime`, volumes generate once when play begins, in play-in-editor and in a packaged game, over the first frames. A volume whose saved output was made from exactly its current inputs (graph and subgraph text, seed, box, parameters, terrain and splines) keeps that output instead of running the graph again. For a different world each run, call `MPcgStatics::RegenerateWithSeed(seed)`; `RegenerateAll()` reruns with the current seeds. `GenerateVolume(name)` and `CleanupVolume(name)` work on one volume by entity name, `SetVolumeParameter(name, parameter, value)` sets its override (an empty value goes back to the default) and regenerates it, and `IsVolumeGenerating(name)` says whether its output is still on the way. `GetVolumeCount`, `GetGeneratedFoliageCount`, `GetGeneratedMeshCount` and `GetGeneratedLevelInstanceCount` report the result. <Source symbol="MPcgStatics" />
 
 For whole levels built from rooms, see [Level generation](/docs/gameplay/level-generation/). For parametric single props, see [Smart Props](/docs/gameplay/smart-props/).
 

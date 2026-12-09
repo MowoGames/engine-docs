@@ -1,0 +1,136 @@
+---
+title: How to add replays and a kill-cam
+sidebarTitle: Replays and kill-cam
+description: "Step by step with the Replay Feature: record a match, watch it back with seek and speed, and cut to a kill-cam from the killer's side."
+order: 57
+status: partial
+sources:
+  - Engine/Features/Replay/Replay.mfeature
+  - Engine/Features/Replay/Api/Replay/ReplaySession.h
+  - Engine/Features/Replay/Api/Replay/ReplayRecorder.h
+  - Engine/Features/Replay/Api/Replay/ReplayPlayer.h
+  - Engine/Features/Replay/Api/Replay/ReplayKillCam.h
+  - Engine/Features/Replay/Api/Replay/ReplaySpectator.h
+  - Engine/Features/Replay/Api/Replay/MReplayStatics.h
+verifiedAt: e227011bed
+---
+
+This is the hands-on companion to [Replays and spectating](/docs/multiplayer/replays-and-spectating/), which explains how recordings, checkpoints and spectator slots work. Here you turn the Feature on, record a networked match, play it back and add a kill-cam to a shooter. Replays record the replicated stream, so the game you record must run replication: a host (listen or dedicated server) with the objects you care about replicated.
+
+<Callout type="warning">
+The Replay Feature has unit and integration tests, but it has not been run over a real network match yet. Recording, playback, seeking, spectators and the kill-cam are checked on a local host and in tests only. The limits below still apply.
+</Callout>
+
+## Enable the Replay Feature
+
+<Steps>
+<Step title="Open Features & Kits">
+Choose **Window > Features & Kits**. The Replay Feature (friendly name **Replays, Spectators and Kill-Cam**) is on the **Features** tab and is off by default.
+</Step>
+<Step title="Tick it and restart">
+Tick the Feature. It has a C++ module for the game and an editor module, so the window asks for a restart; use **Restart now**. The editor then adds a **Replay Browser** panel (see below).
+</Step>
+</Steps>
+
+## Record a match
+
+Recording happens on the host. In the console of the running host type:
+
+```text
+replay.record warmup-round
+```
+
+The log prints `[Replay] recording`, or `could not start recording` when the world has no replication manager, a recording is already running or the file cannot be opened. The file is written as it grows to `Replays/` under the project's Saved folder, with the label in its name. To finish:
+
+```text
+replay.stop
+```
+
+The log then prints the saved path. From Visual Scripting the same two steps are the `StartRecording` node (takes a label, returns whether it started) and `StopRecording` (returns the path, empty when nothing was recorded).
+
+Drop markers while the match runs so a viewer can jump to them:
+
+| Console | Visual Scripting node | Marks |
+|---|---|---|
+| `replay.bookmark <name>` | `AddBookmark` | A named moment. Without a name the console command uses `Bookmark` |
+| | `RecordKill` | A kill with killer and victim network ids and a weapon name |
+
+The Feature has no automatic hook into your damage code. Call `RecordKill` from the place where your game decides a player died, for example the death branch of your health component.
+
+## Watch it back
+
+<Steps>
+<Step title="Play the file">
+`replay.play <file>` (or the `PlayReplay` node) opens the recording in a spectator scene built from the map the recording names. Your live scene is not touched.
+</Step>
+<Step title="Control playback">
+`replay.pause` toggles pause and resume, `replay.speed 0.25` sets slow motion (the range is 0.05 to 16), `replay.seek 42` jumps to 42 seconds. Seeking restarts from the nearest checkpoint before the target and fast-forwards, so it costs at most one checkpoint interval of playback.
+</Step>
+<Step title="Leave">
+`replay.stopplay` returns to the match. `replay.list` prints the files in the Replays folder.
+</Step>
+</Steps>
+
+The Visual Scripting nodes for the same actions are `PauseReplay`, `ResumeReplay`, `SetReplaySpeed`, `Seek`, `SeekToBookmark`, `GetReplayTime`, `GetReplayDuration`, `GetBookmarkCount`, `GetBookmarkName`, `ListReplays` and `StopReplay`. `IsReplayPlaying` tells a HUD whether to draw the transport bar.
+
+### The Replay Browser
+
+With the Feature on, **Window > Features > Replay Browser** lists the recordings with label, date, map, length, size and engine version. **Play** opens one; **Delete** removes the file. A recording from a build with a different replication protocol is listed but cannot be played.
+
+<Screenshot id="gameplay-replay-browser" alt="The Replay Browser panel docked next to the viewport with three recordings listed, one selected, showing label, map, length and Play and Delete buttons, and the transport bar below." caption="The Replay Browser with the transport bar." />
+
+### Move the camera
+
+The spectator camera has four modes, set with `SetSpectatorMode`: 0 Free, 1 Follow, 2 Orbit, 3 First person (the order of the `EReplayCameraMode` enum). `SetSpectatorTarget` takes a network id and `CycleSpectatorTarget(1)` or `(-1)` steps to the next or previous replicated object that has a transform, wrapping around. The target is a network id, so it stays valid when a seek recreates the object.
+
+## Add a kill-cam
+
+A kill-cam shows the last seconds of the match from the killer's side the moment someone dies. It needs footage, so the recorder must keep a ring of the most recent chunks in memory.
+
+<Steps>
+<Step title="Keep a ring">
+`replay.RingSeconds` (default 15) sets how many seconds are kept. Any recording started while it is above 0 keeps the ring, and 0 turns the kill-cam off. A recording needs a checkpoint inside the ring, so keep the ring longer than `replay.CheckpointSeconds` (default 10).
+</Step>
+<Step title="Start the buffer">
+If you do not want a file, call the `StartKillCamBuffer` node once when the match starts. It records into memory only and refuses to start when `replay.RingSeconds` is 0. If you already call `StartRecording`, you have the ring and need nothing more.
+</Step>
+<Step title="Cut to it on a kill">
+When your game decides a kill, call the `KillCam` node with the killer's and victim's network ids. It returns false when there is no recording or no footage yet.
+</Step>
+<Step title="Hand control back">
+The kill-cam plays to the kill itself and then hands the live scene and its camera back. `IsKillCamActive` tells your HUD it is running and `StopKillCam` ends it early, for example when the player presses a button.
+</Step>
+</Steps>
+
+How it behaves, from the code:
+
+- The ring is copied, loaded into a spectator world and sought to `replay.KillCamSeconds` (default 6) before the end; the window is clamped to at least 0.5 seconds and at most the footage that exists.
+- The camera looks through the killer's eyes (a first-person camera on the killer's network id); when the killer id is 0 it uses the victim's id instead.
+- The live scene keeps running and is untouched; the kill-cam scene is the active scene while it plays.
+
+From C++, `FReplayKillCam` and `FKillCamSettings` expose `WindowSeconds`, `PlaybackSpeed` (1.0), `KillerFirstPerson` (true, false trails the killer instead) and `PresentScene` (true) if you build the shot yourself. The Visual Scripting node uses `replay.KillCamSeconds` and the defaults for the rest.
+
+## Console variables
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `replay.RingSeconds` | 15 | Seconds kept in memory for the kill-cam; 0 turns it off |
+| `replay.CheckpointSeconds` | 10 | Seconds between checkpoints; the longest a seek fast-forwards |
+| `replay.ChunkSeconds` | 1 | Seconds of stream per chunk |
+| `replay.KillCamSeconds` | 6 | Seconds before the kill the kill-cam starts |
+| `replay.MaxSpectators` | 4 | Read-only live spectators the host admits |
+
+## What does not replay
+
+<Callout type="warning">
+Only replicated state is recorded. Particles, sounds, client-side effects and physics props that are not replicated are not in the stream. Multicast RPCs are recorded but do nothing during playback unless your game installs a handler with `FReplayPlayer::SetRpcHandler`. RPCs sent to a single player are never recorded because they are often private.
+</Callout>
+
+## Troubleshooting
+
+| Symptom | Likely cause |
+|---|---|
+| `could not start recording` | No replication manager in the world (a single-player level with no networking), a recording already running, or the Replays folder cannot be written |
+| `KillCam` returns false | Nothing is recording, the ring is 0, or the ring holds no checkpoint yet; wait for the first `replay.CheckpointSeconds` |
+| A replay is refused on play | It was recorded by a build with a different replication protocol or component schema |
+| A prop drifts in the replay | It is simulated locally in the spectator scene and not replicated |

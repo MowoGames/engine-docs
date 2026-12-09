@@ -1,10 +1,10 @@
 ---
 title: Derived Data Cache
 description: Where Mowo caches built textures, meshes and audio, how entries are keyed, how to share a cache through a folder or a server, and how to cap or purge it.
-order: 11
+order: 18
 sources:
   - Engine/Source/Platform/Filesystem/Api/Filesystem/DerivedDataCache.h
-verifiedAt: 1c61d8908
+verifiedAt: 3d80850661
 ---
 
 The Derived Data Cache (DDC) stores the expensive results of processing an asset, such as a texture's compressed mip chain, a decoded audio clip or a cooked mesh, so the work runs once per change instead of once per load. It lives in the project at `.Mowo/Cache/DerivedDataCache`. It is safe to delete at any time and is never committed.
@@ -15,7 +15,7 @@ Every entry's key folds in everything that affects its bytes:
 
 - the type of data, such as a texture cook or an audio decode;
 - a hash of the source file's content;
-- a fingerprint of the import settings;
+- a fingerprint of the import settings — for a texture, every setting that changes the cooked bytes: compression, mip filter, sRGB, mips, max size, the normal-map flag, HDR, alpha coverage, upscale, wrap, the paired normal map for roughness variance, BC7 rate-distortion and encode speed;
 - the producer's version, which the engine bumps when its output changes;
 - a build scope of the form `<platform>/d<N>`, where `d<N>` is the cache's own format revision.
 
@@ -33,7 +33,7 @@ A stale entry is therefore never returned. It simply has a different key. The pl
 
 Each variable takes `-1` for the code default, `0` for off and `1` for on. With the texture cache on, the editor shows a texture from its cooked mip chain, so the max size and compression you set are what you see in the viewport. The first open of a project pays each texture's encode once.
 
-A `.tex` texture package, which a model import writes beside its mesh, is block-compressed as it loads: BC7 for color, BC5 for a normal map. The editor uses the same cache entry as the game's model load, so a texture is encoded once for both. Set the texture's compression to uncompressed to keep its RGBA8 pixels. A large level's first open therefore takes longer while its textures encode, and later opens read them from the cache.
+A `.tex` texture package, which a model import writes beside its mesh, is block-compressed as it loads: BC7 for color, BC5 for a normal map. The editor uses the same cache entry as the game's model load, so a texture is encoded once for both. The encode speed (fast in the editor, full in a cook or with `tex.ForceFinalEncode`) is part of that entry's key, so a fast blob is never served to a request for the full encode. Set the texture's compression to uncompressed to keep its RGBA8 pixels. A large level's first open therefore takes longer while its textures encode, and later opens read them from the cache.
 
 With the mesh cache on, a warm load of an unchanged model skips the translation and the build. A model that embeds its textures, such as a `.glb`, caches them beside the build, so it is not translated again either. Mesh distance fields and GI cards baked after a model loads are cached too.
 
@@ -51,6 +51,8 @@ The cache reads from up to four roots, in this order:
 | Bundled | the `DerivedData` pack in `<Product>.Data/Packs` of a packaged game | No |
 
 A hit from the shared folder or the server is copied into the local cache, so the next read does not cross the network. `mbt cook` and `mbt package` run the cook in an engine process that inherits the environment, so setting the variables once is enough. These are environment variables rather than project settings because the folder or server differs per machine.
+
+The cook uses the project's local cache too, the one the editor fills, so a texture or mesh the editor already derived is not derived again for a package. When the cook runs on several processes ([Cook on several processes](/docs/content-pipeline/cooking/)), all of them share that cache. A determinism check (`mbt cook --verify-deterministic`) is the exception: each of its two cooks gets an empty cache of its own with no shared folder, server or bundled tier, so every derivation runs twice.
 
 ### Share a cache through a folder
 
@@ -89,6 +91,10 @@ Then set `MOWO_DDC_HTTP=http://<host>:8558` and `MOWO_DDC_HTTP_TOKEN=<secret>` o
 | `--max-size <MB>` | Size cap; least recently used entries go first. `0` is no cap. |
 
 After three failed requests in a row, a client skips the server for a minute, so an unreachable server costs one timeout rather than one per asset. A rejected write turns writes off for the rest of the session.
+
+### Batched lookups
+
+An asset with several cached entries asks for them in one batch: a model's build and its embedded textures are one lookup, not one after the other. The local and shared folders answer first, and every key they miss goes to the server tier together, with up to **Remote Requests In Flight** (`ddc.RemoteBatchConcurrency`, default `8`) requests open at once, so a cold model on a remote cache waits about one round trip instead of one per entry. Engine code reaches it through `FDerivedDataCache::GetBatch`.
 
 ## Size cap and eviction
 

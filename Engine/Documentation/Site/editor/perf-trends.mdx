@@ -1,0 +1,92 @@
+---
+title: Perf Trends
+sidebarTitle: Perf Trends
+description: See how benchmark numbers move run after run, set the regression threshold per series, export a report and run the world benchmark scenes from the editor.
+order: 27
+sources:
+  - Engine/Source/Core/Core/Api/Core/PerfTrends.h
+  - Engine/Source/Core/Core/Api/Core/PerfTrendThresholds.h
+  - Engine/Source/Core/Core/Api/Core/BenchSceneCatalogue.h
+  - Engine/Config/BasePerfTrends.ini
+  - Engine/Config/BaseBenchScenes.ini
+verifiedAt: cc13350a01
+---
+
+A benchmark that passes its budget every time can still be getting slower by a few percent a week. Perf Trends keeps every number the benchmark rows measured, run after run, and shows each one as a line with a baseline and a threshold, so the drift is visible before it breaks a budget.
+
+Open it with **Window ▸ Debug & Profiling ▸ Perf Trends**. It opens as a tool document titled **Perf Trends**.
+
+<Screenshot id="editor-perf-trends" alt="The Perf Trends tool document: header with the title, a red '3 regressions since baseline' pill, the baseline commit and store path, and the Run suite, Export report and Bench buttons; the series list on the left with sparklines and latest values; the chart for one series with its baseline band and a draggable threshold line; the Build, Date, Value, Delta Baseline and Note table below." caption="Perf Trends with one regressed series selected." />
+
+## Where the numbers live
+
+The store is a file, `Saved/Perf/Trends.mdfb`, in the open project's `.Mowo` folder. Benchmark test rows append one run per metric each time they pass, and nothing ever rewrites history, so re-running a row cannot hide a regression. Without a project store the panel reads the test host's `TestResults/Perf` store beside the editor instead. A run records the metric's value and unit, the commit it was built from, the date and the build configuration. Runs from different configurations are separate series, because a debug run is two to four times slower than a dev run of the same code: mixing them would report whichever ran last as a regression.
+
+With no store the panel shows **No trend store yet**, and with an empty one **No runs recorded yet**. Run the benchmark rows (for example `miri-bench` or `tick-budget`) and the series appear.
+
+## Reading a series
+
+The list on the left has one entry per row and metric, with the metric and a status word under the name (`ok`, `regressed` or `no baseline yet`), a sparkline and the latest value. The **Filter series** box narrows it by row or metric. The pill in the header counts regressions (`3 regressions since baseline`, or `No regressions`).
+
+Select a series to see:
+
+- A heading with its row and metric, the unit, the direction (`ms, lower is better · 24 runs`; units per second, per millisecond, `fps` and `score` read as higher is better) and the run count.
+- A chart of every run. The shaded band is the spread of the runs the baseline came from; the line is the baseline itself; the draggable line is the threshold. Runs past it are drawn as regressed.
+- A table of runs, newest first: **Build** (the commit), **Date**, **Value**, **Δ Baseline** and a **Note** that reads `Regressed · past +15 %` for a run beyond the threshold. Regressed rows have a red tint.
+
+### How a run is judged
+
+The latest run is compared with the median of up to the eight runs before it, in the same configuration. A baseline needs at least three earlier runs. Until then the series reads **No baseline yet** and tells you how many more runs it needs, with a **Run suite now** button: a first run on a new machine has nothing to regress against and never shows red.
+
+A run regressed when it is worse than the baseline by more than the threshold fraction and by more than a small absolute floor. The floor keeps noise in a fast frame or a small count from reading as a regression. The engine's defaults by unit:
+
+| Unit | Threshold | Floor |
+| --- | --- | --- |
+| `ms` | 15% | 0.05 |
+| `count` | 25% | 1 |
+| `delta` (a perceptual difference) | 100% | 0.5 |
+| any other unit | 20% | 0 |
+
+`Engine/Config/BasePerfTrends.ini` tightens some rows and the world benchmark metrics: `frame.p95Ms` and `frame.p99Ms` may not get worse than the baseline by more than 5% (floor 0.1 ms), and `memory.peakWorkingSetMB` and `memory.peakVramMB` by more than 3% (floor 16 MB).
+
+## Change a threshold
+
+Drag the threshold line on the chart, or type a percentage into the threshold field beside the heading. A value must be above 0 and below 1000; anything else is refused with a "Threshold not changed" notice. A drag is saved once, when you release the handle; while you drag, only the line moves. The panel writes the rule into your project's `Config/DefaultPerfTrends.ini` and keeps every other line of the file. The rule is for that row and metric:
+
+```ini title="Config/DefaultPerfTrends.ini"
+[PerfTrends]
++Rule=(Row="miri-bench",Metric="live-shell-steady",Fraction=0.10,Floor=0.05)
++Rule=(Unit="Mray/s",Fraction=0.15,Floor=0.5,HigherIsBetter=True)
+```
+
+A rule matches when every field it names matches. The most specific wins (row over metric over unit), and among equals the later one, so a project line overrides the engine's. The editor, the test rows and `mbt perf report` all judge through the same rules.
+
+## Run the suite and export a report
+
+- **Run suite** runs the test rows that recorded this store, one after another, each appending a run, behind a progress card. It is disabled while it runs or when the store is empty. It needs the C++ build tools; in an editor installed without them it explains why instead of starting.
+- **Export report** writes every series' verdict to `PerfTrends-<timestamp>.json` in the project's `Saved/Reports` folder, in the form `mbt perf report` reads, and offers **Show in Explorer**.
+
+## World benchmarks
+
+The **Bench** button (also **Tools ▸ World Benchmarks**) runs one of the world benchmark scenes the engine ships, flying a camera path through a generated level and recording frame-time percentiles and memory peaks as new runs:
+
+| Scene | What it measures |
+| --- | --- |
+| Cell Corridor | 4 km corridor, dense props per cell, 8 then 40 m/s |
+| High-Speed Vehicle Route | 6 km road with bends and two junctions, up to 90 m/s |
+| Dense Crowd 100 / 500 / 1000 | A plaza with that many crowd agents, orbit and dive |
+| Forest View | 2 km hillside, one million foliage instances requested |
+| City Intersection | Night junction, 150 vehicles, 300 pedestrians, signals |
+| Interior Transition | Street, door and a hall with 128 lights, 20 cycles |
+| Mud/Snow Surface | A vehicle and 20 walkers on mud and snow for 10 minutes |
+| Destruction Yard | 200 destructibles broken in bursts of 50 |
+| Memory Pressure | Cell Corridor under a forced 512 MB video-memory budget |
+| Long-Session | A four-hour loop through corridor, plaza and hall |
+
+Choosing a scene (the entries read **Run Cell Corridor**, **Run Forest View** and so on) opens Perf Trends, runs `mbt perf bench` at the dev configuration in the background and writes the record into the project's `Saved/Bench` folder, then opens it. One bench runs at a time. **Compare two records…** asks for a baseline record and a run, runs `mbt perf compare` and opens its table. **Open a record…** opens any bench record file. These need a project and the C++ build tools, and the player must be built in dev; the editor says so when it is not.
+
+## Related
+
+- [Profiler and debug views](/docs/editor/profiler/) for looking at one capture in detail.
+- [Automation panel](/docs/editor/automation-runner/) for running the test rows from the editor.
+- [Profiling](/docs/programming/profiling/) for the recorders behind the numbers.

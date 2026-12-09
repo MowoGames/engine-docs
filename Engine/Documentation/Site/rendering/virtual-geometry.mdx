@@ -6,7 +6,10 @@ sources:
   - Engine/Source/Render/Renderer/Api/Renderer/MeshletVirtual.h
   - Engine/Source/Render/Renderer/Api/Renderer/MeshletPageStreamer.h
   - Engine/Source/Assets/AssetFormats/Api/AssetFormats/MeshletPageBuild.h
-verifiedAt: 6967790a0
+  - Engine/Source/Gameplay/SceneRenderer/Api/Renderer/MeshletStreamingPrediction.h
+  - Engine/Source/Gameplay/SceneRenderer/Api/Renderer/AdaptiveWorld.h
+  - Engine/Source/Gameplay/SceneRenderer/Api/Renderer/MeshletShadowFeedback.h
+verifiedAt: 747c734ac3
 ---
 
 A scanned rock or a photogrammetry building can have millions of triangles. Normally the renderer keeps every one of them in video memory even when the object is a few pixels wide. Virtualized geometry keeps only the detail the current view needs: the mesh is cooked into pages, the renderer asks for the finer pages of a mesh as the camera approaches it, and gives them back when the pool needs the room.
@@ -20,7 +23,7 @@ Recook the mesh (a model cooked before format version 20 carries no pages and ke
 | Variable | Default | What it does |
 |---|---|---|
 | `r.Meshlet.Virtual` | 0 | 1 streams cooked pages from disk and drops the full-detail classic buffers of those meshes. 0 is the previous behaviour, kept for comparing. |
-| `r.Meshlet.Virtual.PoolMB` | 0 | Video memory for the pool, in MB. It is fixed at this size and never grows. Read when the renderer starts. 0 sizes it from the graphics card: a thirty-second of its dedicated memory, between 64 and 1024 MB (128 MB on a 4 GB card, 256 MB on 8 GB, 512 MB on 16 GB). A device that reports no dedicated memory keeps the default pool. |
+| `r.Meshlet.Virtual.PoolMB` | 0 | Video memory for the pool, in MB. It is fixed at this size and never grows. Read when the renderer starts. 0 sizes it from the graphics card: a thirty-second of the video memory the driver lets the game use, between 64 and 1024 MB (128 MB with 4 GB, 256 MB with 8 GB, 512 MB with 16 GB). Where the driver reports no such budget, the card's dedicated memory is used instead. An integrated GPU's budget is the shared system memory it draws on, so it gets a real pool rather than the floor. A device that reports neither keeps the default pool. |
 | `r.Meshlet.Virtual.MaxClusters` | 262144 | Cluster records the pool reserves. Read when the renderer starts. |
 | `r.Meshlet.Virtual.MaxPageLoadsPerFrame` | 16 | How many page reads start per frame. Raise it to fill in detail faster. |
 | `r.Meshlet.Virtual.FeedbackDelayFrames` | 1 | Frames a request waits before it is acted on. |
@@ -28,14 +31,58 @@ Recook the mesh (a model cooked before format version 20 carries no pages and ke
 | `r.Meshlet.Virtual.DropClassic` | 1 | Evict the full-detail classic buffers of virtual meshes. |
 | `r.Meshlet.Virtual.FallbackLevel` | -1 | The cooked level those meshes keep for the passes below. -1 is the coarsest. |
 | `r.Meshlet.Virtual.DebugView` | 0 | 1 logs how many pages are resident, loaded and released once a second. |
+| `r.Meshlet.Virtual.Prediction` | 1 | Streams pages ahead of the camera (see below). 0 streams on what is on screen alone. |
+| `r.Meshlet.Virtual.Prediction.HorizonSeconds` | 2 | How far ahead, in seconds, a mesh the camera heads for counts as approached. |
+| `r.Meshlet.Virtual.Prediction.Boost` | 1 | How strongly an approached mesh's pages are ranked ahead of an equally coarse mesh the camera is not heading for. 0 keeps the on-screen order. |
+| `r.Meshlet.Virtual.Prediction.MaxFill` | 0.75 | Pages are fetched ahead of need only while the pool is less full than this. 0 never fetches ahead. |
+| `r.Meshlet.Virtual.ShadowFeedback` | 1 | The shadow cascades and virtual shadow map pages ask for finer pages of the casters they want sharper (see below). 0 lets shadows draw only what the camera streamed in. |
+| `r.Meshlet.Virtual.ShadowFeedback.MaxPerFrame` | 8 | The most page requests the cascades and virtual shadow map pages make together in one frame. |
 
 ## What you will see
 
 - A mesh that comes into view draws through its coarse fallback level for a frame or two while its coarsest pages are read in the background, then switches to the streamed path. No file is read on the render thread, so moving the camera fast does not stall the frame. If a read fails, the mesh keeps its fallback level and the read is retried about two seconds later.
 - A mesh appears at its coarsest level and sharpens over a few frames as pages arrive. A page is never a hole: until it arrives, the next coarser level stands in.
 - Pages are released when another mesh needs the room, least recently used first, never faster than the pool budget demands. Memory for a mesh no longer follows its triangle count: it follows the pool budget.
-- Ray tracing, motion vectors, custom depth, reflection and GI captures, virtual shadow maps and devices without the meshlet path use the coarse level the mesh keeps, not the streamed detail. Shadows and reflections of a scanned object are therefore simpler than the object itself.
+- Page uploads share one per-frame upload budget with textures, virtual texture pages and newly loaded assets (`r.GpuUpload.BudgetMBPerFrame`, see [Loading assets](/docs/content-pipeline/loading-assets/)). When the frame's budget is spent, the remaining pages wait for the next frame and nothing is released to make room for them.
+- The shadow cascades, and virtual shadow map pages when `r.Meshlet.VsmCasters` is on, draw the clusters that are resident. A caster the camera does not see but whose shadow it does keeps its pages for as long as it casts. Shadows also ask for finer pages themselves: when a caster's cut in the finest cascade that holds it, or in the finest virtual shadow map level it has pages in, wants more detail than is resident (a sunlit ridge seen from far below, a caster off screen whose shadow is on screen), the shadow requests the page it needs. These requests rank below everything the camera asks for and above pages fetched ahead of the camera, and the cascades and virtual shadow map pages together make at most `r.Meshlet.Virtual.ShadowFeedback.MaxPerFrame` per frame, so shadows refine with the room the camera leaves. A forced cluster level (`r.MeshletForceLod`) makes no requests.
+- Ray tracing, motion vectors, custom depth, reflection and GI captures, the classic virtual shadow map casters and devices without the meshlet path use the coarse level the mesh keeps, not the streamed detail. Reflections of a scanned object are therefore simpler than the object itself.
+- Streamed meshes take part in both occlusion phases: a cluster hidden behind last frame's depth is tested again against this frame's and drawn if it came into view, instead of popping in a frame late.
+
+## Level of detail
+
+Every cluster picks its level by the same screen-space error rule as the rest of [Mowo Adaptive World](/docs/technology/adaptive-world/): the cut through the cluster hierarchy keeps the coarsest clusters whose error stays under the pixel-error target, `r.LOD.PixelError` times `r.MeshletLodError`. When the [Render Budget Governor](/docs/technology/render-budget-governor/) raises the target under GPU overload, the camera's clusters, the cascade shadow casters and the virtual shadow map casters all coarsen together. `r.Meshlet.ShadowLodError` pins the shadow casters to a fixed error in shadow-map texels instead.
+
+## Streaming ahead of the camera
+
+The GPU asks for a mesh's finer pages once a cluster on screen is already too coarse, so a camera moving toward a dense mesh would see it sharpen a few frames late. The streamer uses the same terms as [Predictive Streaming](/docs/technology/predictive-streaming/) for world cells. It measures how directly the camera heads for each mesh and how soon it reaches the mesh's bounds at the camera's smoothed speed.
+
+- A mesh the camera approaches has its page requests ranked ahead of an equally coarse mesh it is moving away from.
+- A mesh the camera approaches, whose cut already draws its finest resident page, gets the next finer page before it asks. This happens only while the pool is under `r.Meshlet.Virtual.Prediction.MaxFill`, so it never evicts pages the view is drawing. Such a page always sorts after every page the view actually asked for.
+- A camera cut or a teleport reads as no movement, so a jump never fetches pages for the place the camera left.
+
+## Inspecting it
+
+- The **Cluster LOD Levels** [debug view](/docs/rendering/debug-views/) colours each cluster by its hierarchy level. A near surface in a coarse colour is waiting for its pages or held back by the target. **Meshlet Clusters** shows each cluster in its own hue.
+- The **Cluster Streaming** debug view shows where streaming holds detail back. Full-detail clusters are green, and coarser clusters the level-of-detail cut chose are blue. Red marks a coarser cluster standing in because the page with its finer clusters is not resident, either not read yet or released. Red that stays on a near surface means the pool is too small for the view.
+- The **Adaptive World** panel (**Window › Debug & Profiling › Adaptive World**) has a Virtualized Geometry block for the main view, counted apart from scene captures, reflection captures and probes. It shows clusters tested, removed by the level-of-detail cut, by the frustum and by the backface cone, occluded and recovered by the second occlusion phase, drawn clusters and triangles, and clusters drawn per hierarchy level. A last row shows how many views drew clusters that frame, and their clusters and triangles together. With streaming on, it adds resident pages against the pool, loads, evictions and reads in flight, loads the pool had no room for, how many requests the camera's approach boosted or fetched ahead, and how many page requests the shadows made. The counters are read only while the panel is open, a few frames late. The **Cluster Level View** button switches the viewport to Cluster LOD Levels.
+- Per mesh, the static mesh editor's **Virtualized** toolbar toggle and the import dialog's **Build meshlets (Virtualized Geometry)** option decide whether a mesh gets a cluster hierarchy at all.
+
+## Comparing against the classic path
+
+Virtualized Geometry is judged by measurement, not by default. The `fps-gate-meshlet-ab` row runs one A/B pair of console variables on the Sponza and Bistro scenes (`--fps-gate-ab-pair=<pair>`, `--fps-gate-ab-scene=sponza,bistro`; a scene whose project is not installed is skipped) and prints a verdict per scene. The cascade shadow casters follow `r.MeshletGBuffer` because their per-cascade cluster cut measured faster than the classic raster casters; the virtual shadow map caster path (`r.Meshlet.VsmCasters`) stays off until its own pair shows a win.
+
+Meshlet draws are not part of the depth prepass: the mesh-shader path computes its clip position in another shader, and an equal depth test is only safe between two shaders written to agree. The prepass draws the classic geometry only.
 
 ## Limits
 
-The pool reserves one cluster record per cluster of every virtual mesh for as long as the mesh is loaded, so `r.Meshlet.Virtual.MaxClusters` bounds the unique geometry it can hold: about 120 triangles per record, so the default of 262,144 is roughly 25 million triangles in total. Pages stream; the record table does not. Only the main view streams pages, and shadows, software rasterization and instanced groups of a virtual mesh draw the resident part of the mesh through the older path.
+What draws through Virtualized Geometry, and what keeps the classic path:
+
+- **Skinned meshes** draw through the mesh-shading path (`r.Meshlet.Skinned`): they are skinned on the GPU each frame and their cluster bounds refitted. They are never streamed, have no software rasterization and keep their own cluster pass in shadows.
+- **World Position Offset** in a material graph inflates the cluster bounds by the graph's declared bound, so clusters are still culled correctly. An unbounded offset turns per-cluster culling off for that draw. Shadow casters with World Position Offset, foliage wind and terrain splat keep the classic path.
+- **Masked materials** cast cascade and virtual shadow map shadows through the cluster casters, which clip on the albedo alpha and the opacity mask like the classic casters. A skinned masked mesh casts cascade shadows through its cluster caster at its material's own alpha cutoff. A material without an albedo texture keeps the classic caster.
+- **Material graph cutouts** keep the classic shadow casters: the cutout is the graph's Opacity output, which only the classic caster's per-material graph shader can evaluate.
+- **Translucent materials** always cast through the classic casters, which keep a shadow texel with a probability equal to the surface's opacity; the cluster casters only clip at a cutoff.
+- **Two-sided materials** draw through the cluster path and cast cascade and virtual shadow map shadows through it, with both faces rasterized.
+- **Displacement** (`r.Meshlet.Displacement`) moves the cluster vertices in the mesh stage. A displaced draw is not streamed and is not software-rasterized.
+
+The pool reserves one cluster record per cluster of every virtual mesh for as long as the mesh is loaded, so `r.Meshlet.Virtual.MaxClusters` bounds the unique geometry it can hold: about 120 triangles per record, so the default of 262,144 is roughly 25 million triangles in total. Pages stream; the record table does not. Only the main view and the shadows request pages. Software rasterization and instanced groups of a virtual mesh draw its resident part through the older path.

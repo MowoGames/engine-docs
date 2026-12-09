@@ -1,0 +1,126 @@
+---
+title: UI performance
+sidebarTitle: UI performance
+description: What a game screen costs per frame, what makes it repaint, and how to keep menus and HUDs cheap with pushed bindings, pooling and virtual lists.
+order: 13
+sources:
+  - Engine/Source/Gameplay/MiriGraphics/Api/MiriGraphics/CMiriGraphicsScreenStack.h
+  - Engine/Source/Gameplay/MiriGraphics/Api/MiriGraphics/FMiriGraphicsAsset.h
+  - Engine/Source/Gameplay/MiriGraphics/Api/MiriGraphics/FMiriGraphicsCollection.h
+  - Engine/Source/Gameplay/MiriGraphics/Api/MiriGraphics/Widgets/MGraphicsParticleEmitter.h
+  - Engine/Source/UI/Miri/Api/Miri/Framework/MWidget.h
+  - Engine/Source/UI/Miri/Api/Miri/Widgets/MRetainerBox.h
+  - Engine/Source/UI/Miri/Api/Miri/Rendering/CMiriRenderer.h
+  - Engine/Documentation/Generated/console.json
+verifiedAt: 37c95f4067
+---
+
+A game screen is cheap by default: widgets are measured once, painted once and replayed until something changes. Most UI performance trouble comes from a handful of habits that make a screen change every frame for no reason. This page explains what the framework skips, what breaks the skip, and what to measure before you change anything.
+
+## What happens in a frame
+
+<Flow steps={["Apply changed bindings", "Advance animations", "Measure and arrange what changed", "Paint (or replay) widgets", "Merge draw calls", "Upload and record"]} highlight={2} caption="Every stage has a way to do nothing when nothing changed." />
+
+The player paints the UI overlay on the game thread ahead of the render thread, so UI time adds to the game thread's frame, not the GPU's. Each stage has a cache:
+
+| Stage | What it skips | What defeats it |
+| --- | --- | --- |
+| Bindings | A pushed binding resolves only on the tick after its source was written. | A `controller.`, `visualscript.` or reflection-path source, or `mode: "tick"`: read every tick. |
+| Measure | A widget that opted in reuses its desired size. | A bound attribute the widget does not poll, text that elides against its arranged width, children made during arrange. |
+| Arrange | A widget whose arrange depends only on its geometry and children's sizes is skipped. | Scroll offsets, animation clocks and virtual row windows. |
+| Paint | A subtree whose widgets are clean replays its recorded draw data. | A running animation, a blinking caret, a bound getter the widget paints from, rows a view recycles every frame. |
+| Whole window | A window with no invalidation, no input and an unchanged last two paints shows its last batch and skips layout, paint and upload. | A widget whose picture changes with the clock keeps its window painting every frame. |
+
+You rarely touch these directly. They matter because they tell you what to avoid.
+
+## Bindings
+
+Prefer a source that announces its change: a published value, a registered `vm.` view model or a screen's `self.` model. A screen made only of those does no binding work while nothing changes, and three writes in one tick apply once. Reserve polled sources (`controller.`, `visualscript.`) for values that genuinely have no writer. See [Animations and data binding](/docs/ui/animations-and-data-binding/).
+
+- Write a view model field only when its value changed, or batch several writes with `BeginBatch` and `EndBatch`. A write of an unchanged value raises nothing, so the cost of a redundant write is small, but the graph that makes it still runs.
+- A `visualscript.` function runs under a 50,000-step budget each time it is polled, and the stack caches each source's result per tick. Keep a polled function short.
+- A `format` binding re-resolves when any of its placeholders changes; one binding with three placeholders is cheaper than three bindings.
+
+To see where a screen stands, open the **Game UI Inspector** (**Tools > Debug**, <Kbd>Ctrl+Shift+U</Kbd>) in Play-In-Editor. It prints how many bindings are pushed and polled and how many resolves and writes the last tick made. At rest, a screen of pushed bindings shows zero resolves.
+
+## Screens you open often
+
+Building a large screen costs real time. A menu the player opens and closes repeatedly can set `pooled: true` on its root. When it is removed the stack keeps the built instance (up to two per asset and eight in all), and the next push takes it back with no rebuild <Source symbol="CMiriGraphicsScreenStack" />.
+
+What a pooled screen keeps: scroll positions, typed text, check box and slider values, selections and list contents. Drive those from a binding, or reset them yourself when the screen opens. The kept instances are dropped when the asset or anything it embeds is hot reloaded, and when the theme, language, high contrast or a material changes. A HUD that lives for the whole level does not need to pool.
+
+## Lists
+
+A `ListView` is virtual: it builds rows only for the part you can see, plus a margin, and recycles them as you scroll. That makes a list of a thousand items as cheap as a list of twenty, provided the rows are cheap and the height is fixed.
+
+- Set `item_height` to the true row height (the default is 32 for a `ListView` and 22 for a `TreeView`), so the visible window matches what the rows draw.
+- Bind a list to a **collection** (`items_source`) instead of rewriting a static `items` array. Each record has a key, a refresh keeps the rows whose record did not change, and only the changed rows rebuild <Source symbol="FMiriGraphicsCollection" />.
+- Keep a row template small. Every row is built from the template, so a template with its own bindings, animations and nested panels is paid per visible row.
+
+## Painting
+
+| Habit | Cost | What to do |
+| --- | --- | --- |
+| A looping animation on a large panel | The window repaints every frame while it plays. | Animate small widgets. Stop the animation when the screen is not in view. A reduced-motion player gets no decorative animation at all, so a screen that works without motion is also cheaper. |
+| Backdrop blur and material brushes | A backdrop or material draw never merges with its neighbours, and a subtree that contains one cannot be replayed from a recorded slice. | Use them on a few panels, not on every row of a list. |
+| Many large images | More texture memory and more draw calls. | Keep icons small; images load through a shared sprite atlas. |
+| Drop shadows and glows on every widget | More quads per widget. | Give a shadow to the card, not to each item in it. |
+| `Particles` | Up to 512 particles in one draw command per emitter, repainting every frame while any is alive. | An emitter with nothing alive paints nothing. Lower `max` and `rate`, and stop emitters that are not visible. |
+| A minimap capture | The capture is a full scene render at the map's size. | A longer refresh interval is cheaper. Keep the map small. See [World-space UI](/docs/ui/world-space-ui/). |
+
+Draw calls merge when two commands share a pipeline, texture, layer and clip and moving one cannot change a pixel. You cannot count them from the asset alone, but a screen that sticks to atlas icons, one font family and a few custom panels merges to a handful.
+
+### A Retainer Box
+
+A `RetainerBox` renders its child into an offscreen layer and composites it, so the layer's opacity fades the group as a whole. Give it `phase_count` above 1 and the picture is kept between frames: the child is repainted only on the frames its `phase` owns. Use it for a busy but slow-changing subtree, such as a detailed panel behind a HUD, and give neighbouring retainers different `phase` values so they do not all refresh on the same frame. It is wrong for anything the player watches change smoothly.
+
+## Pointer input
+
+Hit testing and mouse-move handling are already optimised by default: `miri.HitTest.Grid` is on (a grid of each subtree's painted bounds, rebuilt once per frame and after an invalidation) and `miri.CoalesceMouseMove` is on (a burst of moves costs one hit test and one hover update). You only change them to compare against the plain behaviour. See [UI console variables](/docs/ui/miri-cvars/).
+
+## Measure before you tune
+
+<Steps>
+<Step title="Turn on the frame stats">
+
+Type `stat fps` or `stat unit` in the console to see the frame and thread times. Compare the same scene with the screen open and closed; the difference is the screen's cost.
+
+</Step>
+<Step title="Log what the window skips">
+
+Set `miri.SkipUnchangedWindows.LogFrames` to a frame count such as `120`. Every that many frames the log prints the main window's average produce time (layout, paint, snapshot) and how many paints and presents the skip saved. A window that saves nothing has something repainting it every frame.
+
+</Step>
+<Step title="Find what is repainting">
+
+Set `miri.RetainedPaint` to `0` to paint every widget every frame. If your frame time does not change, retention was not helping that screen, and the cause is a widget that refuses to be replayed (see the table above). If something looks wrong only with retention on, that is a bug in a widget's invalidation: report it.
+
+</Step>
+<Step title="Count the pointer work">
+
+Set `miri.HitTest.Stats` to `1` to count the widgets each hit test visits. A huge number points at a very large tree under the cursor.
+
+</Step>
+</Steps>
+
+<Callout type="note">
+
+These variables are for diagnosis. Put them back to their defaults before you ship: the defaults are the fast path.
+
+</Callout>
+
+## A checklist for a new screen
+
+- Bind data with `vm.`, `self.` or a published name, not `controller.` or `visualscript.`.
+- Fixed `item_height` on every list, rows from a small template.
+- `pooled: true` on menus opened often; nothing important inside a pooled screen that a binding does not drive.
+- No looping animation on a large panel that is always on screen.
+- Backdrop blur and material brushes on a few panels, not on every row.
+- Particle emitters with a low `max`, off when out of view.
+- Test with **Reduced motion** on, and on the slowest device you support.
+
+## Related
+
+- [Widgets and layout](/docs/ui/widgets-and-layout/) for how measure, arrange and paint caches work.
+- [UI console variables](/docs/ui/miri-cvars/) for every `miri.*` and `ui.*` variable.
+- [Game screens](/docs/ui/game-screens/#pooled-screens) for the details of pooling.

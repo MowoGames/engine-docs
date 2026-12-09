@@ -1,0 +1,140 @@
+---
+title: Movie Render Queue
+description: Render sequences offline at a fixed frame rate with motion blur, anti-aliasing, tiling, the path tracer, EXR and render passes, in batches.
+order: 27
+sources:
+  - Engine/Source/Gameplay/Sequencer/Api/Sequencer/MovieRenderPipeline.h
+  - Engine/Source/Gameplay/Sequencer/Api/Sequencer/MovieRenderService.h
+  - Engine/Source/Gameplay/Sequencer/Api/Sequencer/MMovieRenderStatics.h
+  - Engine/Source/Gameplay/Sequencer/Api/Sequencer/MovieRenderOutput.h
+verifiedAt: e182c87896
+---
+
+The movie render turns a [sequence](/docs/gameplay/sequencer/) into final frames. It never renders in real time: the world steps by exactly one frame (or one sub-frame) per render, so a heavy shot takes longer to render but never drops or doubles a frame, and the same sequence renders the same frames every run. It is Unreal's Movie Render Queue, run from the Sequencer editor, a queue window, Visual Scripting or the command line.
+
+## Render one sequence
+
+Open the sequence in the Sequencer editor and click **Render Movie**. The dialog keeps its settings while the editor is open, so tweaking and rendering again is quick. **Render** starts at once; **Add to Queue** puts the sequence and the current settings in the [queue](#render-a-queue).
+
+While a render runs, a notification shows the frame, the time left and a **Cancel** button. Cancelling keeps every frame already written, and an MP4 is finalized so it still plays.
+
+## Settings
+
+| Section | Setting | What it does |
+|---|---|---|
+| Output | Folder | Where the files go. The default is the project's saved folder, `MovieRenders/<sequence>`, never the assets folder (frames there would be imported as textures). |
+| | Format | MP4 (H.264 with the audio mix), AVI (Motion-JPEG), an image sequence, or images plus a video. |
+| | Image Format | PNG (the displayed, tonemapped picture), EXR half or EXR float (the scene's linear light before the tonemap). Video is always the displayed picture. |
+| | File Names | A pattern with `{sequence}` `{job}` `{shot}` `{camera}` `{pass}` `{frame}` `{frame:N}` `{width}` `{height}`. |
+| Range | Start, End Frame | The frames written; End is exclusive, like the playback range. |
+| | Warm-up Frames | Frames simulated and rendered before the first written one, so particles, eye adaptation and temporal effects have settled. |
+| | Warm Up After Cuts | Every camera cut (a change of camera binding or of shot) resets the view's history and warms up again, so nothing from the previous shot smears into the next. |
+| Samples | Temporal Samples | Renders at sub-frame times inside the shutter, averaged: motion blur. |
+| | Spatial Samples | Renders at sub-pixel offsets at one time, averaged: anti-aliasing. |
+| | Shutter Angle, Timing | 180 degrees exposes half a frame, like film. *Frame open* samples from the frame forward; *Centred* samples around it, and neither crosses a cut. |
+| | Path Tracer, Samples | Every sample is the path tracer converged to this many samples per pixel. |
+| Tiling | Tiles Across, Down | Renders a frame larger than the GPU's biggest view as tiles through off-centre projections, each widened by the overlap and stitched back. See [Tiled renders](#tiled-renders) for what is shared across tiles. |
+| | Automatic Overlap, Tile Overlap | On (the default), the overlap is as wide as the open level's screen-space effects reach, up to `movie.TileOverlapMax`; off, it is the Tile Overlap you type. **Effects at the Seams** shows the overlap and names any effect that reaches past it. |
+| Render Passes | Depth, Normal, Motion Vectors, Base Colour, Object ID | Extra images per frame, written into a folder named after each pass. |
+| Burn-in | Burn In Fades | The fade track is baked into every frame. |
+| | Burn In Text, Text, Corner | A slate on every frame: the file-name tokens plus `{timecode}` and `{date}`. |
+| Quality and Audio | Video Quality | The JPEG quality of each AVI frame. MP4 picks its bit rate from the size. |
+| | Include Audio | The sequence's audio tracks mixed at 48 kHz stereo: into the MP4, or a WAV file beside an AVI or image sequence. |
+| Console Variables | Overrides | `name=value` pairs set for the render and restored afterwards, such as `r.Bloom=0; r.ViewDistanceScale=2`. A name that does not exist stops the render before the first frame. |
+
+A frame costs Temporal x Spatial x Tiles renders, plus the path tracer's accumulation frames when it is on, one data render per tile when a render pass is on, and one exposure meter render per temporal sample when the frame is tiled. The time-left estimate counts all of them.
+
+## Time, simulation and exposure
+
+The level simulates on the render's clock, not the wall clock. Each warm-up frame steps the world by one frame; after that the world steps once to each sub-frame time a temporal sample needs, and every tile and every spatial sample renders that moment without moving it again. Physics, particles, animation and gameplay therefore see exactly one frame of time per frame, whatever the render costs, and pausing the editor's realtime toggle does not stop them.
+
+Eye adaptation follows the same clock: it adapts by the sequence time since that view last rendered, so a frame rendered with 16 samples adapts exactly as much as one rendered with one. The renderer's own motion blur is off during a movie render; motion blur comes from the temporal samples.
+
+Each frame is framed through the camera the camera cut track looks through at that moment: its position, direction and field of view (FOV), keyed FOV included. A range with no cut camera renders through the level viewport's own camera and lens.
+
+## Render passes
+
+| Pass | File | Contents |
+|---|---|---|
+| Depth | EXR float | Linear distance from the camera in world units. |
+| Normal | EXR half | World-space normal, -1 to 1. |
+| Motion Vectors | EXR float | How far each pixel moved since the previous frame, in pixels (x right, y down). Each frame's vectors measure from the pass's own render of the frame before, so they cover exactly one frame of motion; a shot's first frame has no frame before inside the shot and reads zero. |
+| Base Colour | PNG | The surface colour before lighting, encoded on the sRGB curve like the textures it comes from (the G-buffer holds it linear, so the file is converted on write). The PNG carries the `sRGB` and `gAMA` chunks, as every PNG the render writes does. |
+| Object ID | PNG plus JSON | One flat colour per object. The JSON file beside it lists, for each colour, the names of the objects drawn in it, so a compositor can pull a matte by name. There are 255 colours, so two objects can share one; the list names both. |
+
+The passes are read from one render at the frame's own time with no jitter: the world steps to the frame itself for it, before the frame's beauty samples at or after that time. They line up with the beauty pixel for pixel. Each tile reads its passes through a capture view of its own, so the previous frame its motion vectors measure from is the same tile at the frame before, never another tile or a jittered beauty sample.
+
+### Why there are no per-light-group passes
+
+Unreal can write one image per group of lights because its lighting is a sum of separable passes. Here a light group pass would mean rendering the lighting N times with a group mask, and the deferred lighting cannot produce images that add up to the beauty:
+
+- The only per-light filter is **light channels**: four bits each light and each mesh carry, meaning "this light lights only meshes that share a bit". A channel of 0 means *every* channel on both sides, so every unauthored light would fall into every group, and using channels as groups would change which meshes the lights reach in the beauty itself.
+- Only direct lighting is filtered. Global Illumination, reflections, the sky light and emissive surfaces carry every light's contribution in caches built once per frame, so they cannot be split by group; the groups would not sum to the beauty.
+- The sun's shadow cascades, the many-lights sampler's per-pixel light choice and the post chain run once over the whole lit image.
+
+Render the groups as separate takes instead: hide the other lights (or set their channels) with a sequence track or a console variable override per job in the [queue](#render-a-queue).
+
+## Tiled renders
+
+Each tile renders the full frame's projection through an off-centre window of it, and keeps its own capture views, so its history and motion never mix with another tile's. What would differ per tile is made to match:
+
+- **Shadows**: the sun's cascades are fitted to the whole frame, not the tile, so every tile shadows from the same cascades.
+- **Level of detail**: every tile measures a mesh as the untiled frame would: its share of the whole frame's field of view, in the whole frame's pixels. Mesh detail levels, the Virtualized Geometry cut, Adaptive World's picks and the Global Illumination surface cache's card sizes are therefore the same in every tile and the same as a render of the whole frame at that size, so a mesh shows one detail level across the tiles it crosses.
+- **Exposure**: a small render of the whole frame (the *meter*) renders first at every temporal sample, at the moment the world has just stepped to. Its exposure is read back from the GPU before any tile of that moment is issued, so every tile renders at this moment's exposure, never the previous one's. Manual exposure is not needed. The very first warm-up step's first tile renders before any meter has; it adapts on its own and is thrown away like every warm-up render.
+- **Bloom**: the meter renders the frame at 2^k output pixels per pixel, where 2^k is the next power of two at or above the larger tile count (2 tiles: 2; 3 or 4: 4; up to 8: 8). Its bloom levels are therefore a tile's levels from level k up, and each tile takes them through its own window of the frame instead of computing them from its tile alone. The wide part of the glow crosses the tile edges whole; a tile computes only its k finest levels, which reach 4 x (2^k - 1) pixels and are covered by the automatic overlap. When the frame size does not divide by 2^k, the meter's size rounds up and each tile's window is measured on that rounded size, so the far tiles line up to the pixel. A quality tier whose bloom has k levels or fewer has no level for the meter to hand down: an untiled render's whole glow is then within the tiles' own levels, so nothing is shared, each tile runs its whole chain, and that chain's reach (4 x (2^levels - 1) pixels) goes into the automatic overlap and its warning.
+- **Upscaling and frame generation**: tiles render at native resolution with no upscaler, whatever the viewport's upscaling setting, and feed no frame generation. A tile is already the finished image's own pixels and the spatial samples anti-alias it; an upscaler would rebuild each tile from a history and a lens that stop at its edge. The temporal resolve that still runs at native resolution is given the tile's own lens. An untiled render follows the viewport's upscaling setting (native unless **Upscaling** in the viewport opts the editor in).
+- **Screen-position effects**: vignette, chromatic aberration and lens flare are placed around the screen centre, which a tile does not have, so they are off for tiled renders; depth of field focuses on its focus distance instead of autofocusing on the tile's centre. Add vignette in compositing.
+
+### Overlap and its limits
+
+Each tile renders past every inner edge by the overlap, and the extra pixels are thrown away. With **Automatic Overlap** the width is the farthest any active screen-space effect reads from a pixel, at the finished image's resolution:
+
+| Effect | Reach |
+|---|---|
+| Bloom (the levels a tile computes itself) | 4 x (2^k - 1) pixels: 4 with 2 tiles across, 12 with 3 or 4, 28 with up to 8. |
+| Ambient occlusion | 128 pixels, the largest screen radius it samples. |
+| Screen-space reflections | Half the image height divided by tan(FOV / 2): a full-length ray seen side-on. The FOV is the narrowest one the render frames through (every written frame's cut camera, keyed FOV included), because the overlap is one width for the whole render. At 4320 lines a 60 degree lens reaches 3741 pixels and a 30 degree lens 8061; an orthographic cut camera reaches the whole height. |
+
+At least 4 pixels are always kept for the jitter and the reconstruction filter. The overlap is capped by `movie.TileOverlapMax` (256 pixels by default, up to 1024), because a tile's cost grows with it. An effect that reaches farther than the overlap is named in the Render Movie dialog before you start, in the log when the render starts, and on the job's line in the queue (in the warning colour) when it finishes.
+
+What still differs across a seam:
+
+- **Screen-space reflections** almost always reach past the cap. A reflection whose ray leaves the tile's rendered area falls back to the reflection probes and sky where the untiled frame would have found the object on screen. When a reflective surface crosses a seam, use fewer tiles or render the reflective shot with the path tracer, which traces in the scene rather than on screen.
+- **Ambient occlusion** is exact while the overlap is at least 128 pixels; a lower cap shortens it at the seam.
+- **Depth of field** and **local exposure** read as far as their blur, which is not counted in the automatic overlap; a large bokeh across a seam can show a step. Raise the overlap by hand (Automatic Overlap off) or apply depth of field in compositing.
+- **Temporal effects** (temporal anti-aliasing and every other per-view history) run per tile, so their history at a tile's edge is the tile's own; with warm-up frames on they settle the same way in every tile.
+
+## Render a queue
+
+**Window > Play & Preview > Movie Render Queue** (or **Render Queue…** in the Render Movie dialog) opens the queue. Each job is a sequence, an optional level to open first, and its settings, either inline or from a movie render preset (`.moviepreset`). Untick a job to skip it. **Render All** opens each job's level and sequence in turn and renders it; one notification shows the whole queue's progress and time left, and **Cancel** stops after the current frame.
+
+**Save** writes the queue as a movie render queue asset (`.moviequeue`) and **Load** reads one back. Both are text files you can commit and edit.
+
+## From the command line
+
+```
+MowoEditor --project MyGame.mproject --render-queue=Assets/Cinematics/Final
+```
+
+The editor opens the project, renders every enabled job in the queue, and exits with code `0` when every job rendered or `1` when any failed. The render needs the GPU, so it shows the editor window; prompts that would wait for a person are skipped.
+
+## From Visual Scripting and C++
+
+<Source symbol="MMovieRenderStatics" /> exposes the queue to Visual Scripting and C++. These calls only work in the editor; a packaged game has no renderer for them.
+
+| Node | Does |
+|---|---|
+| Enqueue Movie Render | Queues a sequence in a level with a preset and an output folder, and starts the queue if it is idle. |
+| Render Movie Queue | Queues every enabled job in a saved queue. |
+| Is Movie Render Running, Get Movie Render Progress | The queue's state and progress, 0 to 1. |
+| Cancel Movie Render | Stops the queue. |
+
+## Audio
+
+The sequence's own audio tracks are always mixed into the output. When the engine's audio mixer is running, the level's full mix (ambience, effects, music that gameplay plays during the sequence) is also written as `<sequence>_Mix.wav`, 24-bit at the mixer's rate. The mixer is taken off the audio device when the first written frame starts and rendered offline: each time the world steps, the mix advances by exactly the audio that step covers, and frame N ends on sample `round(N x rate / fps)`, so the file is exactly as long as the movie at every frame rate (23.976 and 29.97 included) and never drifts. Warm-up frames are not in it.
+
+## Related
+
+- [Sequencer and cinematics](/docs/gameplay/sequencer/)
+- [Command-line switches](/docs/reference/command-line/)
+- API: [Sequencer module](/docs/api/sequencer/)

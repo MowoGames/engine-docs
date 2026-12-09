@@ -6,7 +6,15 @@ sources:
   - Engine/Source/Gameplay/Game/Api/Game/Components/FoliageComponent.h
   - Engine/Source/Gameplay/Game/Api/Game/Components/FoliageInstancesComponent.h
   - Engine/Source/Gameplay/Game/Api/Terrain/FoliageSystem.h
-verifiedAt: 6967790a0
+  - Engine/Source/Gameplay/Game/Api/Terrain/ProceduralFoliage.h
+  - Engine/Source/Gameplay/Game/Api/Terrain/ScatterOverrides.h
+  - Engine/Source/Gameplay/Game/Api/Game/Components/ScatterSurfaceComponent.h
+  - Engine/Source/Gameplay/Game/Api/Game/Components/ScatterExclusionComponent.h
+  - Engine/Source/Gameplay/SceneTypes/Api/Scatter/ScatterSettings.h
+  - Engine/Source/Gameplay/SceneTypes/Api/Scatter/ScatterMask.h
+  - Engine/Source/Gameplay/SceneTypes/Api/Scatter/ScatterPoisson.h
+  - Engine/Source/Gameplay/SceneTypes/Api/Scatter/ScatterDynamic.h
+verifiedAt: 6a78fa841
 ---
 
 Mowo has two foliage sources. **Painted foliage** is what the Foliage mode puts in a level by hand. A **Foliage component** next to a terrain scatters grass and trees across it procedurally. Both draw through the same GPU path. The painting workflow is on the [World building](/docs/editor/world-building/) page; this page covers the settings and the behaviour.
@@ -23,7 +31,14 @@ Everything the Foliage mode places is stored in one **Painted Foliage** containe
 | Density, Radius | Instances per square metre the brush fills toward, and the minimum spacing between instances of the type |
 | Min / Max Scale, Scaling | The scale roll and how the axes roll: Uniform, Free or Lock XY |
 | Align To Normal, Align Max Angle | Stand on the surface normal, tilting at most this far from upright |
-| Slope Limit, Min / Max Height | Where the brush may place |
+| Random Pitch, Random Roll | Degrees of random tip forward and sideways, on top of the alignment |
+| Slope Min, Slope Limit, Min / Max Height | Where the brush and the generator may place: degrees from upright and metres of world height |
+| Procedural | The type fills its surfaces by itself (see [Procedural types](#procedural-types)) |
+| Seed | The procedural scatter's seed. Two types with the same settings and different seeds do not line up |
+| Surfaces, Surface Sets | Terrain, meshes or both, and the Scatter Surface sets (comma-separated) whose meshes count |
+| Masks | The density mask layers of the type (see [Density masks](#density-masks)) |
+| Dynamic | Instances a game moves or destroys (see [Dynamic instances](#dynamic-instances)) |
+| Cast Shadows, Receive Shadows, Shadow Max LOD, Shadow Cull Distance | Per-type shadow settings, applied in the sun's cascaded and virtual shadow maps and in local-light shadows. Shadow Max LOD is the coarsest mesh LOD still drawn into shadow maps (-1 = every LOD; a GPU-instanced batch draws its shadows with that LOD's mesh); past Shadow Cull Distance (0 = off) an instance stops casting but still draws |
 | Cull Distance | Hide instances past this distance. 0 = never |
 | Use Impostor | Hand off to impostor cards past `r.Foliage.ImpostorDistance`. Off keeps the mesh out to the cull distance |
 | Impostor Resolution | Pixels per side of each view in the type's impostor atlas: 64 (default) for background plants, 128 for hero trees that stay large on screen past the handoff. The atlas costs four times as much at 128 |
@@ -32,7 +47,7 @@ Everything the Foliage mode places is stored in one **Painted Foliage** containe
 
 ### How it draws
 
-A type with a mesh is drawn as GPU batches: one batch per 64 m cell and mesh section, culled per instance on the GPU, with an impostor past the handoff distance. The cull compute rejects whole cells before it looks at an instance. A type falls back to one draw per instance, with a CPU distance test, when it needs something the instance record cannot carry: **Align To Normal** above 0, or a **Scaling** mode other than Uniform.
+A type with a mesh is drawn as GPU batches: one batch per 64 m cell and mesh section, culled per instance on the GPU, with an impostor past the handoff distance. The cull compute rejects whole cells before it looks at an instance. The instance record carries the full placement (the tilt from **Align To Normal**, **Random Pitch** and **Random Roll**, and per-axis **Scaling**), so every mesh type batches; one with no **Cull Distance** draws as far as the camera sees. A type falls back to one draw per instance, with a CPU distance test, only when **r.Foliage.GPU** is 0 or the device cannot run the GPU cull, or for a meshless clump type with its own cull distance.
 
 A grass type (no mesh) is one batch per row under the same rules, except that a **Cull Distance** moves it to the per-instance path.
 
@@ -56,7 +71,62 @@ The container stores its instances in 64 m cells, one entry per occupied cell, i
 - Only cells within the container's **Stream Radius** (768 m by default) of the camera have GPU batches and collision bodies. A cell the camera leaves keeps its data and is built again when the camera returns; a cell is released once it is two cells past the radius. Set the radius to 0 to keep every cell resident. A dedicated server has no camera and keeps them all.
 - Cells build a few per frame, nearest first, so a teleport fills in over a few frames.
 
-A level saved before cells existed stores its instances in one string. It loads unchanged and is converted to cells the first time it is updated or edited; the converted level is saved in the new form and older builds do not read it. Merge Actors and PCG still write the single string, and the container converts it the same way.
+A level saved before cells existed stores its instances in one string. It loads unchanged and is converted to cells the first time it is updated or edited; the converted level is saved in the new form and older builds do not read it. Merge Actors and PCG still write the single string, and the container converts it the same way. Every instance now also stores its pitch, roll, a stable id and whether it was generated; levels saved by earlier builds load with these empty.
+
+## Procedural types
+
+Turn on **Procedural** on a palette row and the type fills its surfaces by itself from its seed, density, **Radius** (the minimum spacing), slope and height filters and masks. The instances are generated in the same 64 m cells the container stores, and a cell is generated again only when something it depends on changes: the type's settings, a sculpt or paint stroke on the terrain under it, a mask texel inside it, a Scatter Surface mesh moved over it, or an exclusion that reaches it. Cells regenerate a few per frame (the container's **Cells per frame**, 8 by default, 0 for all at once), nearest the camera first, so you see the result while you drag a slider. Opening a saved level regenerates nothing that is up to date.
+
+The spacing holds across cell borders: two cells generated at different times never both keep a pair closer than **Radius**, and a cell regenerates to exactly the instances it had.
+
+Turning **Procedural** off freezes what the type generated last: the instances stay and can be edited by hand like painted ones.
+
+### Surfaces
+
+A procedural type grows on the terrain, on meshes, or both (**Surfaces**). A mesh counts when it carries a **Scatter Surface** component whose **Set** is listed in the type's **Surface Sets**; an empty list means every Scatter Surface mesh. Instances are spread over a mesh's triangles by area, so a rock's flank gets as many per square metre as its top, and the filters read the triangle's own slope. Terrain under a Scatter Surface mesh takes no instances. Select meshes in the level and press **Use selected meshes** on the type to add the component in the type's first set.
+
+The brushes paint on terrain and on any static mesh, Scatter Surface or not.
+
+### Density masks
+
+A type's **Masks** are layers multiplied (or combined by Min, Max, Add or Subtract) into its density:
+
+| Kind | Reads |
+| --- | --- |
+| Texture | A channel of an image, over a world rectangle (Origin, Size) or the mesh's UVs (**Surface UV**) |
+| Vertex colour | A channel of a mesh's vertex colour |
+| Terrain layer | A terrain paint layer's weight (0-7) |
+| Noise | Fractal noise with its own scale, octaves and seed |
+| Painted | A mask painted with the **Mask** brush, by name |
+
+Each layer has a **Strength**, an **Invert** switch and a **Range** that remaps its raw value before it applies, so a soft paint layer can be given a hard edge.
+
+The **Mask** brush paints the mask named in **Mask brush** on the surface under the cursor: **Add** raises density, **Subtract** lowers it, **Set** paints toward the set value. A painted mask belongs to one surface (a terrain or one mesh), so the same name can hold a different mask on each. A new mask covers its whole surface at full density with the **Texel size** given, widened on a large surface so it stays under 2048 texels a side. The masks are saved in the container.
+
+### Exclusions
+
+A **Scatter Exclusion** component keeps instances out of a box, a sphere or an area. The area is the closed spline on the same entity, extruded by **Area Depth**. **Falloff** ramps density back in over that many metres outside the shape, **Types** limits it to named types, and **Affects Foliage** and **Affects PCG** say which systems obey it.
+
+### Hand edits survive regeneration
+
+Edits you make with the brushes on generated instances are kept in the container's override layer, keyed by each instance's stable id, and applied again after every regeneration: an erased instance stays erased, a re-applied one keeps its new scale and rotation, and an instance you painted in stays. The same holds for the output of a PCG volume: select the volume, then use the Foliage mode's brushes on its instances.
+
+**Regenerate** rebuilds every procedural cell and keeps the hand edits. **Reset overrides** drops them and regenerates, so the type shows exactly what it generates. Both are one undo step. The **Hand edits** display toggle marks moved and added instances with boxes and removed ones with crosses; **Exclusions** draws the exclusion shapes. **Save** saves the level.
+
+### Dynamic instances
+
+A **Dynamic** type is for instances a game moves or destroys, such as trees that fall. Its instances stay out of the static cell batches and the static collision bodies; they are kept in a separate slot list that is updated in place, so moving one tree does not rebuild its cell. They draw as GPU batches (one per mesh section, without impostor cards): a move re-uploads only that instance's record, and the batch keeps each instance's previous-frame transform, so a moving or falling tree gets correct motion blur and temporal anti-aliasing. From C++, `FoliageSystem::MoveDynamicInstance` and `DestroyDynamicInstance` act on an instance by id, and `GetDynamicInstances` lists them. Editing the container refills the list from the saved instances.
+
+### Brushes
+
+| Tool | Does |
+| --- | --- |
+| Paint | Fills the disc toward the brush density |
+| Erase | Removes instances under the disc through the falloff |
+| Density | Adds where the disc is under the density and thins where it is over |
+| Mask | Paints the named density mask |
+| Reapply | Rolls scale and rotation again |
+| Single, Fill | One instance per click; the whole disc at full density |
 
 ## The Foliage component
 
@@ -64,8 +134,9 @@ A Foliage component on a terrain actor scatters grass (and optionally trees) ove
 
 - **Density** is instances per square metre; **Max Instances** caps the total. A cap that cuts the requested density short is logged as a warning that says how much of the density was kept. The range of **Max Instances** goes to four million, so a large terrain can have an explicit budget instead of a silent one.
 - Every instance is placed from its own seed. Painting a terrain layer or changing a filter moves only the blades it touches, never the rest of the terrain.
+- **Min Spacing** keeps instances at least this many metres apart. The spacing is decided the same way on both sides of every cell border, so streamed cells agree.
 - **Terrain Layer** limits the grass to one weight layer (0-7) above the **Layer Weight Threshold**.
-- **Align To Slope** blends from upright (0) to lying in the surface (1). A tilted scatter is baked into per-cell meshes instead of GPU batches.
+- **Align To Slope** blends from upright (0) to lying in the surface (1). The tilt travels with each instance, so a tilted scatter stays on the GPU batches.
 - Trees use a mesh or a built-in procedural tree and switch to impostor cards past the handoff distance. **Tree Impostor Resolution** sets the pixels per view in their atlas (64 by default, 128 for hero trees).
 
 Grass authored per layer on the terrain's own **Grass Types** list is described on the [Landscape](/docs/editor/landscape/) page. Grass marked **GPU Scatter** there is placed on the GPU rather than by this component.
@@ -75,6 +146,8 @@ Foliage and grass bend in the wind of a placed Weather actor and part around cha
 ## Console variables
 
 `r.Foliage.GPU` turns the GPU path off, `r.Foliage.DensityScale` scales every density, `r.Foliage.GrassDistance` is the far band for grass and `r.Foliage.ImpostorDistance` is the handoff to impostor cards.
+
+The GPU path culls every instance in a compute pass and draws the survivors with indirect draws, on Direct3D 12, Vulkan and Metal alike. A device without compute shaders, or one where the cull could not be built, falls back to the CPU-baked cell meshes that `r.Foliage.GPU 0` selects (the log says why), and terrain grass rows marked GPU Scatter scatter on the CPU there too.
 
 | Variable | Default | Meaning |
 | --- | --- | --- |

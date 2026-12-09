@@ -1,0 +1,182 @@
+---
+title: Serialization and versioning
+description: Pick between the binary archive, MDF and JSON, and learn how the engine versions saved data so an older build never silently damages a newer file.
+order: 17
+sources:
+  - Engine/Source/Core/Serialization/Api/Serialization/FArchive.h
+  - Engine/Source/Core/Serialization/Api/Serialization/JsonDocument.h
+  - Engine/Source/Core/Serialization/Api/Serialization/MdfCompat.h
+  - Engine/Source/Core/Serialization/Api/Serialization/MdfSchemaVersion.h
+  - Engine/Source/Core/Reflection/Api/Reflection/TypeDescriptor.h
+  - Engine/Source/Core/MDF/Api/mdf/mdf_document.h
+  - Engine/Source/Gameplay/AssetSystem/Api/Scene/ContentVersionStamp.h
+  - Engine/Source/Gameplay/Game/Api/Game/ActorSerializer.h
+  - Engine/Source/Gameplay/Game/Api/Game/MSaveGame.h
+verifiedAt: d964d3416e
+---
+
+The engine has three serialization tools and each has one job. This page tells you which to reach for, how to use each from C++, and how versions keep old and new builds from corrupting each other's files.
+
+## Which tool for which data
+
+| Data | Use | Why |
+| --- | --- | --- |
+| Cooked blobs, network packets, in-memory snapshots | `FArchive` | Binary, compact, one `<<` line for both directions. |
+| Game data: levels, prefabs, materials, actors, saves | MDF (`MdfNode`, `MdfDocument`) | Readable, diffable, mergeable, and the format the editor round-trips. See [MDF](/docs/content-pipeline/mdf/). |
+| Tool and manifest files (`.mproject`, `.mfeature`, settings a script must read) | `JsonDocument` | Anything a CI script or outside tool may need to open. |
+| Project and engine settings | INI | See [Settings classes](/docs/programming/settings-classes/) and [Config files](/docs/content-pipeline/config-files/). |
+
+Game data stays on MDF. Do not put scene, prefab, material or save data in JSON.
+
+## FArchive: one line for both directions
+
+`FArchive` is a symmetric binary serializer. The same `ar << field` statement writes when the archive is saving and reads when it is loading, so the two paths cannot drift apart.
+
+```cpp wrap
+#include "Serialization/FArchive.h"
+
+#include <string>
+#include <vector>
+
+struct FPlayerBlob {
+	int32_t level = 1;
+	float health = 100.0f;
+	std::string name;
+	std::vector<uint32_t> unlocked;
+
+	void Serialize(Mowo::FArchive& ar) {
+		ar << level << health << name << unlocked;
+		if (ar.GetVersion() >= 2) {
+			// Fields added in version 2 are read only when the data has them.
+			float stamina = 100.0f;
+			ar << stamina;
+		}
+	}
+};
+
+Mowo::FMemoryArchive writer;
+writer.SetVersion(2);
+FPlayerBlob blob;
+blob.Serialize(writer);
+
+Mowo::FMemoryArchive reader(writer.TakeBytes());
+reader.SetVersion(2);
+FPlayerBlob loaded;
+loaded.Serialize(reader);
+const bool ok = !reader.IsError();
+```
+
+Rules that matter:
+
+- **Check `IsError()` after a load.** `FMemoryArchive` flags an underflow, zeroes the destination and parks the cursor at the end, so later fields do not read stale data. Strings and vectors also reject a length larger than `Remaining()` instead of allocating it.
+- **You carry the version.** The archive does not store one; `SetVersion` before serializing and branch on `GetVersion()` in your read path. Store the version in your own header.
+- **The persistent layout is little-endian.** Arithmetic types and enums are swapped on a big-endian host. A struct taking the trivially-copyable blob overload is copied raw and is not swapped, so write a struct field by field when it must round-trip across endianness.
+- `FMemoryArchive` has `Bytes()`, `TakeBytes()`, `Cursor()` and `AtEnd()`. Derive from `FArchive` and implement `Serialize(void*, size_t)` to write to another sink.
+
+## MDF in C++
+
+An `MdfNode` is `Type "Name" { properties... children... }`. Properties keep their authoring order and are looked up by key; children are other nodes.
+
+```cpp wrap
+#include "Serialization/MdfCompat.h"
+
+using namespace Mowo;
+
+MdfNode root("Quest", "FindTheKey");
+root.SetProperty("schema_version", 1);
+root.SetProperty("title", "Find the key");
+root.SetProperty("reward", FMdfCompat::MakeMdfValue(Vec3(0.0f, 1.0f, 2.0f)));
+
+MdfNode& stage = root.AddChild("Stage", "Search");
+stage.SetProperty("target_count", 3);
+
+const MdfValue* title = root.TryGetProperty("title");
+const MdfNode* found = root.FindChild("Stage", "Search");
+```
+
+`MdfCompat.h` imports the MDF types into `Mowo` and converts `Vec2`, `Vec3`, `Vec4` and `Quat` through `FMdfCompat`. Prefer `TryGetProperty` over a `HasProperty` and `GetProperty` pair. For reading and writing whole files and the text and binary encodings, see [MDF](/docs/content-pipeline/mdf/).
+
+### Reflected data does this for you
+
+You rarely write the node by hand. Every reflected `MPROPERTY` of an actor, component or `MSaveGame` has a stable MDF spelling, and the serializer writes it for you: booleans, integer widths, floats, `Vec2` to `Vec4`, `Quat`, strings, enums by name, vectors, maps and sets of simple keys, `MSTRUCT` members, class references, and references to other actors by their UUID. A field marked runtime-only is never written. A scene or prefab stores only what differs from the class default (the asset form), so raising a class default reaches every asset that never overrode it. An `MSaveGame` stores the full set instead, because a patch that raises a default must not rewrite what the player had.
+
+Custom types register a handler through the property type registry; see [Reflection](/docs/programming/reflection/).
+
+## JsonDocument
+
+`JsonDocument` wraps `nlohmann::json` with dot-path getters. Getters never throw: they return your default when the path is missing or the leaf is the wrong type.
+
+```cpp wrap
+#include "Serialization/JsonDocument.h"
+
+#include <string>
+
+Mowo::JsonDocument doc;
+std::string error;
+if (Mowo::JsonDocument::LoadFromFile("MyTool.json", doc, &error)) {
+	const std::string channel = doc.GetString("engine.version.channel", "stable");
+	const int retries = doc.GetInt("net.retries", 3);
+	const Mowo::Vec3 spawn = doc.GetVec3("level.spawn");
+	doc.SetBool("ui.dark", true);
+	doc.WriteToFile("MyTool.json");
+}
+```
+
+`SetString`, `SetInt`, `SetBool` and `SetDouble` create intermediate objects as needed. Vectors and quaternions are stored as `[x, y, z, w]` arrays. `Json()` gives you the underlying `nlohmann::json` for anything else. On a parse failure `error` holds a `file:offset: reason` message.
+
+## Versioning
+
+Saved data outlives the build that wrote it. Three layers keep that safe.
+
+### Schema version on every asset
+
+An asset root carries `schema_version` and, when written through `FMdfSchemaStamp::Stamp`, an `engine_version` (major and minor). A loader reads them back with `CheckMdfSchemaVersion`:
+
+```cpp
+const EMdfSchemaCompat compat = CheckMdfSchemaVersion(root, kSupportedVersion, "Quest", assetName);
+if (compat == EMdfSchemaCompat::Newer) {
+	return false; // a newer engine wrote it: refuse rather than load it lossy
+}
+```
+
+| Result | Meaning | What to do |
+| --- | --- | --- |
+| `Current` | Stored equals supported. | Load. |
+| `Older` | Stored is lower. | Run your forward migration, then load. |
+| `Newer` | A newer engine wrote it. | Refuse the file. |
+
+An absent `schema_version` means 1. `Newer` matters most: a lenient reader would drop every field it does not know, and re-saving would write that loss back to disk. A loader that must still show the file (a scene opened read-only) refuses to save over it instead. A root whose `engine_version` is newer than this build reads as `Newer` even when the schema number is equal, because a newer build adds fields without bumping every type.
+
+### Scene and prefab stamps
+
+Scenes and prefabs also carry `feature_versions` (`name@version` for each Feature the document uses), written by `FContentVersionStamp::Write`. `NewerReason` returns why saving over a document would lose data: a newer engine stamp, or a Feature stamped newer than the one installed. A Feature that is not installed at all is not a reason; its components are kept verbatim. For documents stamped by this engine or a newer one, keys this build does not know are carried through load and save (`CarriesUnknownKeys`), so a collaborator on a newer Feature does not lose data by opening the level in an older editor.
+
+### Migrating a component or actor class
+
+A reflected component's `TypeDescriptor` has a `version` and a `migrate` function. The serializer writes `_version` into the node. When the stored version is below the descriptor's, `migrate(fromVersion, node)` rewrites the node into the current shape before properties are read:
+
+```cpp
+// Renames and splits happen on the node, before the normal read path.
+static void MigrateLight(uint32_t from, Mowo::MdfNode& node) {
+	if (from < 2) {
+		// move "color" to "tintColor", then:
+		from = 2;
+	}
+}
+```
+
+Actor classes do the same through `FActorSerializer::RegisterClassVersion(className, version, migrate)`. The writer stamps `_version` on the `Actor` node when it is above 1; a node written by a newer class stops the level from being saved over by a build that could not read it. Renamed fields and classes go through redirects; see [Redirectors](/docs/content-pipeline/redirectors/).
+
+<Callout type="tip">
+Add fields freely: a field a saved file lacks keeps its default, and a field the file has but the class removed is ignored. Bump a version only for an incompatible change: a rename, a split, a changed unit or a changed meaning.
+</Callout>
+
+### Save games
+
+`MSaveGame` subclasses with `MPROPERTY` fields are written by name, so adding a field keeps its default on an older save and removing one is ignored. `SaveGameManager::RegisterMigration(from, to, fn)` registers a whole-save migration for world-state slots. The player-facing side is in [Save games](/docs/gameplay/save-games/).
+
+## Where to go next
+
+- [MDF](/docs/content-pipeline/mdf/) for the grammar and the tools.
+- [Reflection](/docs/programming/reflection/) for what `MPROPERTY` makes serializable.
+- [Strings, names and containers](/docs/programming/strings-names-containers/) for the types you will serialize.

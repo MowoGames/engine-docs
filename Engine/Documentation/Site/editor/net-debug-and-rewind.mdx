@@ -1,0 +1,98 @@
+---
+title: Network Debug and Rewind
+sidebarTitle: Network Debug and Rewind
+description: Inspect a local multiplayer session, simulate bad networks, and scrub recorded frames to find where a client parted from the server; also works single-player.
+order: 30
+verifiedAt: 37c95f4067
+---
+
+Two panels help you find out why a networked game misbehaves. **Network Debug** shows a running multiplayer session: who is connected, how many replicated objects there are, which RPCs the server accepted or rejected, and what a bad network does to it. Its **REWIND** tab replays a recorded session frame by frame and marks where a client's view parted from the server's. A separate **Rewind Debugger** does the same kind of scrubbing for a single-player Play session. For the networking model itself, see [Replication](/docs/multiplayer/replication/) and [Prediction and lag compensation](/docs/multiplayer/prediction-and-lag-compensation/).
+
+Open Network Debug with **Window ▸ Debug & Profiling ▸ Network Debug**. It is a dock panel with five tabs across the top: **OVERVIEW**, **ACTORS**, **RPCS**, **BANDWIDTH** and **REWIND**. Start a session first (**Play As Client**, see [Play in editor](/docs/editor/play-in-editor/#multiplayer-sessions)) or the panel reads "No multiplayer session — Play As Client starts one."
+
+<Screenshot id="editor-network-debug-overview" alt="The Network Debug dock panel on the OVERVIEW tab during a Play As Client session: the tab strip OVERVIEW, ACTORS, RPCS, BANDWIDTH, REWIND; the SESSION line 'Server 127.0.0.1:7777 · Client 2: running'; and the TRANSPORT rows Role Client, State Connected, Peers 2 peer(s) · local id 1." caption="Network Debug during a local session." />
+
+## Overview
+
+- **SESSION** names the loopback server address and port and each child process the editor started (`running`, or `exited (code)`).
+- **TRANSPORT** shows **Role** (`Offline`, `Host`, `Client` or `None`), **State** (`Connecting…`, `Connected`, `Disconnecting…`, `Disconnected`) and **Peers** (the peer count and your local peer id).
+
+## Actors
+
+The **REPLICATION** block describes the running world's replication:
+
+| Row | Meaning |
+| --- | --- |
+| **Objects** | Replicated objects and the snapshot rate in Hz. `Inactive — no running world` before Play |
+| **Ticks** | The server and client tick numbers, the last client input the server acknowledged, and how many inputs are pending |
+| **Relevancy** | With `net.relevancy` on (the default): candidates, how many are relevant, how many culled, and how many entered (`+`) and left (`-`) relevance. With it off every peer sees every object |
+| **Budget** | Updates sent against the per-tick maximum, and bytes against the snapshot byte maximum |
+
+## RPCs
+
+**CLIENT TO SERVER RPCS** counts what the server did with each call from a client: **Accepted**, and the rejections **No policy** (the function has no remote-call policy), **Not owner**, **Unknown object**, **Unknown peer** and **Rate limited**. **INPUT** counts player input **Accepted** and **Rejected**. A growing rejection count tells you a client is calling something it may not, or too often. Policies are described in [RPCs](/docs/multiplayer/rpcs/).
+
+## Bandwidth and network simulation
+
+**CONNECTIONS** lists each connection with **PING**, **IN / OUT** (kilobytes received and sent), **LOSS** and a **STATUS** pill: `good`, `fair` (loss of 0.5% or more, or a round trip of 80 ms or more), `degraded` (2% or more, or 150 ms or more) or `no stats`. It refreshes four times a second.
+
+**SIMULATION** makes a clean loopback behave like a bad link, so you can test prediction and interpolation without leaving the editor. Each slider sets a console variable and applies to every frame sent and received:
+
+| Slider | Variable | Range | What it does |
+| --- | --- | --- | --- |
+| **Loss** | `net.sim.loss` | 0 to 100 % | Frames dropped |
+| **Latency** | `net.sim.latency` | 0 to 500 ms | One-way delay added on send and on receive |
+| **Jitter** | `net.sim.jitter` | 0 to 250 ms | Uniform noise on top of the latency |
+| **Duplicate** | `net.sim.dup` | 0 to 100 % | Frames delivered twice |
+| **Reorder** | `net.sim.reorder` | 0 to 100 % | Frames held back so a later one overtakes them |
+
+All default to 0 (off). A counter line shows how many frames were dropped, duplicated, reordered and delayed, or "not injected on this transport" when the transport has no simulation layer. Console variables are listed in [Console variables](/docs/reference/console-variables/).
+
+## Rewind a recorded session
+
+The **REWIND** tab shows recordings of a multiplayer session: the server's ring and each client's, laid on one timeline. Every peer has a lane with the bytes it moved per frame; a client lane marks the frames where it **desync**ed from the server and where it ran a **correction** (rewound its own prediction).
+
+### Record a session
+
+<Steps>
+<Step title="Turn recording on before Play">
+Open the recording menu on the REWIND toolbar (the dropdown with the disc icon, labelled **No recording loaded** at first) and tick **Record sessions (net.rewind.record)**. The disc turns red while recording is on. Each peer keeps a ring of its last `net.rewind.frames` frames (default 1800, a minute at 30 Hz).
+</Step>
+<Step title="Play and reproduce the problem">
+Start **Play As Client** and play until the bug has happened. When the session ends, every peer writes its ring into the project's `.Mowo/Saved/NetRecordings` folder.
+</Step>
+<Step title="Load it">
+Open the recording menu again. The newest sessions are listed as `Recording <time> · 1 server, 2 clients`; pick one. Or choose **Load the play session's rings now** to read the rings of a session that is still running, without ending it.
+</Step>
+</Steps>
+
+If the play world has recorded nothing, the status says so: "turn recording on before Play."
+
+### Read the timeline
+
+- The transport buttons go to the start, step back one frame, play or pause, step forward and go to the end. The **frame** field shows the frame number out of the last one; type a number to jump to the nearest recorded frame at or below it. The clock shows the time within the recording.
+- Click the timeline to move the cursor. The legend reads **Desync**, **Correction** and **Snapshot size**.
+- The **vs** dropdown chooses which client is compared with the server.
+- **Δ threshold** is how far, in centimetres, an entity may differ between server and client before it counts as parted. It defaults to 10 cm.
+- When the cursor frame is a desync, a red banner reads `Desync at <frame> on <client>` and names the entities that parted, with **Next event →** to jump to the next desync or correction on any lane.
+
+Below the timeline the table **ENTITIES AT FRAME n** lists each replicated entity with its **SERVER POS**, **CLIENT POS** and the distance between them (**Δ**). A row is red when the distance is above the threshold or the entity's replicated state differs. `—` means the entity is not in that peer's recording.
+
+### Look at the frame in the world
+
+The recording menu's **Show the frame in the viewport** (on by default) draws the cursor frame's entities in the level viewport so you can see where the server and the client each thought they were. **Apply frame to paused PIE world** writes the frame back onto the play world's entities. It only works while Play is paused: a running world would overwrite the frame on its next tick. If you try it running the status reads "Pause Play first".
+
+## Rewind Debugger
+
+For a single-player session, the **Rewind Debugger** records every frame of Play into a ring of 600 frames: each actor's transform, animation clip and time, and physics body velocities. Open it from the **Features** submenu of the **Window** menu, as **Rewind Debugger**. Before you press Play the panel says "Press Play: the editor records every frame of the session here."
+
+- The scrub strip shows `frame N of M` (with `(live)` while following the newest). Click or drag to scrub; the list below names the frame's time and actor count and one line per actor, and the level viewport draws the actors of that frame as a ghost.
+- **Live** goes back to following the newest frame.
+- **Restore to this frame** writes the selected frame's transforms, animation times and body velocities back onto the play world, so you can pause, rewind to just before the bug and play from there.
+- Pausing Play keeps the ring so you can scrub it.
+
+## Related
+
+- [Play in editor](/docs/editor/play-in-editor/) for starting sessions.
+- [Replication](/docs/multiplayer/replication/), [RPCs](/docs/multiplayer/rpcs/) and [Rollback](/docs/multiplayer/rollback/).
+- [Profiler and debug views](/docs/editor/profiler/) for frame timing.

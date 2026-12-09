@@ -7,7 +7,7 @@ sources:
   - Engine/Source/Core/Logging/Api/Logging/StartupTrace.h
   - Engine/Source/RHI/RHI/Api/RHI/GpuProbeCache.h
   - Engine/Source/RHI/RHI/Api/RHI/PsoCache.h
-verifiedAt: 6967790a0
+verifiedAt: 2de5a38f6
 ---
 
 A game that opens on a black window for seconds feels broken. The packaged game reports two numbers, both measured from the start of the process:
@@ -17,7 +17,60 @@ A game that opens on a black window for seconds feels broken. The packaged game 
 
 ## What happens before the first pixel
 
-The window opens first and the operating system's queue is read from then on, so the game never shows "not responding". The graphics device is created straight after the shader and content archives mount, before Features and Kits, the project manager and input. Audio and networking start right after that first frame is presented, before the feature modules load, instead of before the archive mounts.
+The worker threads start first, then the window opens and the operating system's queue is read from then on, so the game never shows "not responding". The shader archives mount, and the graphics device is created straight after them, before Features and Kits, the project manager and input. While the device is being created, two workers run beside it: one mounts the engine content archives, the other maps the DLLs of the Features and Kits that do not use the graphics device. The game waits for the content archives before it presents its first frame (the loading screen's pictures are in them), and for the DLLs before the Features and Kits start; a DLL that uses the device is mapped only after the device exists, and every module still starts on the main thread in the usual order. If the first graphics API cannot start, the fallback API gets its own shader archive before its attempt, as before. Audio and networking start right after that first frame is presented, before the feature modules load, instead of before the archive mounts.
+
+Turn the overlap off, or the early device, under **Project Settings > Performance > Startup**; the page writes the project's `Config/Engine.ini`, which the packaged game reads at boot, before the project opens.
+
+## Loading screen
+
+From the first presented frame until the first gameplay frame the window shows a loading screen that says what startup is doing: the phase line ("Renderer", the level's name, "Compiling shaders 120 / 480") above a progress bar. A game that sets its own Game Splash keeps it; the default below appears where there is none. It is drawn with the same Miri-free startup path as the splash, so it is the first thing on screen and nothing it waits for can delay it. The start level's models load while it keeps presenting, so the bar never freezes on the level's name.
+
+The same screen covers every level load after startup: an ordinary travel, the second hop of a seamless one and a save-slot load. While it shows, the window keeps reading its queue and presenting, the destination level's file (and for a save-slot load, the save itself) is read and parsed off the game thread, and the bar follows the level's models as they load; the game fades back in once the level is ready. A game that registered its own loading-screen drawer draws these too; a Game Splash picture shows at startup only, and where neither applies and `Enabled=False`, the window shows black frames.
+
+Style it in **Project Settings > Loading Screen**. The page has a live preview at the top, drawn by the same layout code the game uses, with a slider that stands in for startup progress (it moves the clock too, so the tips turn). Apply writes the `[LoadingScreen]` section of the project's `Config/Engine.ini`, which the game reads before its first loading frame, so you can also edit it by hand:
+
+```ini
+[LoadingScreen]
+Enabled=True
+BackgroundColor=0.04, 0.05, 0.06
+AccentColor=0.3, 0.62, 1.0
+TextColor=0.86, 0.88, 0.92
+BackgroundImage=Assets/UI/LoadingBackground.png
+LogoImage=Assets/UI/Logo.png
+BarStyle=Bar
+BarPosition=Bottom
+FontSize=28
+FontStyle=Regular
+ShowPhaseText=True
+ShowShaderProgress=True
+Tips=Aim for the head|Save often
+TipIntervalSeconds=5
+FadeOutSeconds=0.4
+MinimumDisplaySeconds=1.5
+```
+
+| Key | Default | Meaning |
+|---|---|---|
+| `Enabled` | `True` | `False` keeps the black frame or the game's splash |
+| `BackgroundColor`, `AccentColor`, `TextColor` | dark, blue, light | `r, g, b` or `r, g, b, a`, each 0 to 1 |
+| `BackgroundImage` | none | A PNG, JPEG or BMP in the project, drawn over the background colour and cropped to cover the screen |
+| `LogoImage` | none | A PNG, JPEG or BMP in the project, fitted above the phase line with its proportions kept |
+| `BarStyle` | `Bar` | `Bar`, `Thin`, `Thick` or `None` |
+| `BarPosition` | `Bottom` | `Bottom`, `Center` or `Top` |
+| `FontSize` | `28` | The phase line's size in 1080p pixels, 12 to 96; the title is twice it and the tip a little smaller |
+| `FontStyle` | `Regular` | `Regular` or `Bold`. The screen draws before any font can load, with the engine's built-in bitmap font, which has one face |
+| `ShowPhaseText` | `True` | The phase line |
+| `ShowShaderProgress` | `True` | The "N / M" count while pipelines compile; off shows only "Compiling shaders" |
+| `Tips` | none | Texts separated by `|` (the page takes one per line); drawn under the phase line, one at a time |
+| `TipIntervalSeconds` | `5` | How long each tip stays before the next; a single tip never changes |
+| `FadeOutSeconds` | `0` | The screen dims to black over this long once the game is ready, 0 to 5; `0` cuts |
+| `MinimumDisplaySeconds` | `0` | The screen stays at least this long once shown, so a fast start does not flash it |
+
+The two pictures are packaged with the game in its engine archive, uncooked, because the screen draws before any content archive is mounted; they must be PNG, JPEG or BMP, and a named file that is missing or of another type is a warning at package time and leaves the screen without it.
+
+The pipeline compile starts on a worker as soon as the content mounts and runs at full speed while the screen is up. The log carries one `[LoadingScreen]` line when the screen is shown, one per phase change and one when it closes, which is what the packaged-launch rows read.
+
+A game module can replace the drawing: register an `ILoadingScreenDrawer` with `FLoadingScreenRegistry::SetDrawer` before the engine starts presenting. It receives the phase, the fraction, the shader counts and the elapsed time every frame and draws with `Renderer::BlitToSwapchainRegion`; while one is registered the configurable default does not draw.
 
 ## Splash from a .ui asset
 
@@ -33,9 +86,13 @@ The recorded pipeline list ships with the package (see [Bundled PSO cache](/ship
 
 | Value | Behavior |
 |---|---|
-| `1` (default) | Compile in the loading screen with an "N / M pipelines" progress line |
+| `1` (default) | Compile in the loading screen with a "Compiling shaders N / M" progress line |
 | `2` | Compile on a worker while the scene renderer builds, joined before the first game frame |
+
+Either mode starts the compile on a worker as soon as the content mounts, so it overlaps the project open, the asset manager and registry setup and the start level's load; mode 1 waits for it before the renderer builds, mode 2 at the end. The asset manager and registry are built before the start level loads, so references a scene resolves while loading already find the registry.
 | `0` | Skip the prewarm |
+
+The count in the loading screen covers the prewarm. Material graph pipelines that start compiling after it (a level's materials, queued as they load) are counted by the scene renderer: `SceneRenderer::GetPrecacheProgress()` returns the work still to do (queued precache requests plus pipelines still compiling) and what finished since `ResetPrecacheProgress()`, and its `Label()` reads "Compiling shaders N / M". A loading screen that wants to hold until the level's shaders are built resets it when the level starts loading and waits for `Done()`. The total grows as work is found, so the bar can pause for a frame but never moves backwards.
 
 ## Reading the startup log
 
@@ -49,6 +106,14 @@ startup timeline: first pixel 640 ms, interactive 3180 ms; slowest: 'Loading lev
 ```
 
 The slowest phases are named with their share, so a slow start names its cause.
+
+Above it, one line lists what ran beside the phases and where the main thread waited for it, in start order:
+
+```
+startup: boot timeline: 'Graphics device' 212-618 ms [main], 'Engine paks' 213-301 ms [worker], 'Feature DLLs (mapped ahead)' 214-390 ms [worker], 'Join: engine paks' 618-618 ms [main], 'Join: feature DLLs' 640-640 ms [main]
+```
+
+A join that takes more than a millisecond or two means the worker was still busy when the device was ready. The same names appear as zones in a [Trace](/programming/profiling) recording of the startup, on the thread that ran them.
 
 ## Budgets
 
@@ -64,5 +129,6 @@ A breach writes a `WARNING` line to the startup log. `0` turns a budget off.
 
 | Console variable | Default | Use |
 |---|---|---|
-| `startup.EarlyDevice` | 1 | `0` restores the original order, with the device after the Features and Kits |
+| `startup.ParallelBoot` | 1 | `0` mounts the engine content and maps the Feature and Kit DLLs on the main thread, one after another with the device |
+| `startup.EarlyDevice` | 1 | `0` restores the original order, with the device after the Features and Kits (and turns the overlap off) |
 | `startup.DeferSubsystems` | 1 | `0` starts audio and networking before the archive mounts, as before |

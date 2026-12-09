@@ -1,0 +1,141 @@
+---
+title: Math and large worlds
+description: The vector, rotation and transform types, the engine's handedness and depth conventions, and how positions stay exact when a world is kilometres wide.
+order: 16
+sources:
+  - Engine/Source/Core/Math/Api/Math/Vec3.h
+  - Engine/Source/Core/Math/Api/Math/Vec3d.h
+  - Engine/Source/Core/Math/Api/Math/Quat.h
+  - Engine/Source/Core/Math/Api/Math/Mat4.h
+  - Engine/Source/Core/Math/Api/Math/FTransform.h
+  - Engine/Source/Core/Math/Api/Math/FRotator.h
+  - Engine/Source/Core/Math/Api/Math/FBox.h
+  - Engine/Source/Core/Math/Api/Math/MathUtils.h
+  - Engine/Source/Core/Math/Api/Math/DepthConvention.h
+  - Engine/Source/Core/Math/Api/Math/WorldPosition.h
+  - Engine/Source/Core/Math/Api/Math/RichCurve.h
+  - Engine/Source/Core/Math/Api/Math/LooseOctree.h
+  - Engine/Source/Core/Math/Api/Math/IntNoise.h
+  - Engine/Source/Core/Math/Api/Math/ColorSpace.h
+  - Engine/Source/Gameplay/Game/Api/Scene/Scene.h
+verifiedAt: 39f5ff6b6e
+---
+
+The Math module is header-only and depends on nothing, so any module can include it. Its types live in the `Mowo` namespace. This page covers the conventions you have to know before you write transform code, then the part that matters for big maps: how the engine keeps positions exact when the player is far from the origin.
+
+## Conventions
+
+| Topic | Rule |
+| --- | --- |
+| Handedness and axes | Right-handed. `Vec3::Right()` is +X, `Vec3::Up()` is +Y and `Vec3::Forward()` is +Z. |
+| Matrices | `Mat4` is row-major (`m[row][column]`) and the translation sits in the last column, so a point is transformed as `M * p`. |
+| Euler angles | One order everywhere: `R = Rx(x) * Ry(y) * Rz(z)`. `Quat::FromEuler` takes radians; `FRotator` stores `Pitch` (X), `Yaw` (Y) and `Roll` (Z) in degrees. Converting to Euler angles and back reproduces the rotation. |
+| Transform order | `FTransform::ToMatrix()` composes scale, then rotation, then translation. `a * b` applies `b` first, then `a`. |
+| Scene depth | Reverse-Z: near maps to 1 and far maps to 0. |
+
+<Callout type="warning">
+Do not hand-roll a projection or a depth compare. Build scene projections with `Mat4::ScenePerspective` and `Mat4::SceneOrthographic`, and ask `FDepthConvention` which of two depths is closer (`FDepthConvention::IsCloser`). `Mat4::Perspective` and `Mat4::Orthographic` are the plain forms for things that are not the scene, such as shadow maps, which keep the standard convention (near 0, far 1).
+</Callout>
+
+## The value types
+
+```cpp wrap
+#include "Math/FTransform.h"
+#include "Math/FRotator.h"
+#include "Math/Quat.h"
+#include "Math/Vec3.h"
+
+using namespace Mowo;
+
+// Face a target from a spawn point, then place a child half a metre ahead.
+const Vec3 spawn(10.0f, 0.0f, 5.0f);
+const Vec3 target(0.0f, 0.0f, 0.0f);
+const Vec3 toTarget = (target - spawn).Normalized();
+
+const Quat yaw = FRotator(0.0f, 90.0f, 0.0f).ToQuat();
+const Quat turn = Quat::FromAxisAngle(Vec3::Up(), 0.5f);
+
+const FTransform parent(spawn, yaw * turn, Vec3(1.0f));
+const FTransform child(Vec3(0.0f, 0.0f, 0.5f), Quat::Identity(), Vec3(1.0f));
+const FTransform world = parent * child;
+
+const Vec3 point = world.TransformPosition(Vec3(0.0f, 1.0f, 0.0f));
+const float alignment = Vec3::Dot(toTarget, world.TransformDirection(Vec3::Forward()));
+```
+
+- **`Vec2`, `Vec3`, `Vec4`** are plain float structs with the usual operators, `Length`, `LengthSquared`, `Normalized`, `Dot` and (for `Vec3`) `Cross`.
+- **`Quat`** is `x, y, z, w` with identity `(0, 0, 0, 1)`. `Slerp(a, b, t)` takes the short way round, `Inverse()` and `Conjugate()` undo a rotation, and `q * v` rotates a vector.
+- **`Mat4`** has `Translation`, `Scale`, `RotationX/Y/Z`, `LookAt`, `TRS` and `DecomposeMatrix`. Compose to a matrix only when you hand work to the renderer; keep gameplay state as an `FTransform`, which lets you edit translation, rotation or scale alone.
+- **`FBox`** is an axis-aligned box. `FBox::Empty()` is the "nothing added yet" box; `box += point` grows it and `IsValid` tells you whether anything was added.
+- **`FMathUtils`** holds `PI`, `DEG2RAD`, `RAD2DEG` (as free constants in the `Mowo` namespace) and `Clamp`, `Lerp`, `Min`, `Max`, `Abs`, `Sin`, `Cos` and friends.
+- **`FColorSpace`** converts between sRGB and linear (`SrgbToLinear`, `LinearToSrgb` and the clamped and byte forms). It is the same curve the GPU applies for an `_SRGB` format.
+- **`FFloat16`** converts between `float` and a 16-bit half stored as a `uint16_t`.
+
+### Curves
+
+`FRichCurve` is the tuning-curve primitive: sorted `FRichCurveKey` entries (`Time`, `Value`, `ArriveTangent`, `LeaveTangent`, `Interp`, `TangentMode`) evaluated with `Eval(time, defaultValue)`. A key interpolates as `ECurveInterp::Constant`, `Linear` or `Cubic` (Hermite). A cubic key with `ECurveTangentMode::Auto` has its tangents re-derived from its neighbours whenever the curve is edited; `User` keeps what you set; `Break` lets the arrive and leave slopes differ. Before the first key and after the last, the curve follows `PreInfinity` and `PostInfinity`: `Constant` (the default), `Linear`, `Cycle`, `CycleWithOffset` or `Oscillate`. Designers edit these in the curve editor; code that needs a value over a parameter evaluates one directly.
+
+### Spatial queries and deterministic noise
+
+- **`TLooseOctree<T>`** is a loose octree for moving objects. `Insert(value, bounds)` returns a handle, `Update(handle, bounds)` moves it cheaply, `Remove(handle)` frees it, and `QueryBox` and `QueryRay` call your visitor with the value and its bounds. The constructor takes the world centre, the half extent and an optional maximum depth (default 8).
+- **`FIntNoise`** is coherent noise (`Value2/3`, `Perlin2/3`, `Fbm2/3`, `Ridged2` and more) built only from integer arithmetic, with Q16.16 fixed-point coordinates and results (`FromFloat`, `ToFloat`, `kOne`). Use it when a world generated from one seed must be bit-identical on every machine, such as a server and a client on different CPUs; floating-point noise drifts in the last bits between operating systems.
+
+## Large worlds
+
+A 32-bit float is exact to about a millimetre only within a few kilometres of the origin. The engine solves this in two layers.
+
+### Rebasing the origin
+
+Rendering and physics keep float positions near zero. When the main camera drifts past `wp.RebaseDistance` metres (default 8192; 0 turns rebasing off) on any axis, the scene shifts every root entity and the physics bodies back toward the origin by a multiple of `wp.RebaseGrid` (default 1024 metres, rounded up to whole 256 m cells). Velocities are kept and children stay relative to their parents. The accumulated shift is the **origin offset**, three doubles owned by the ECS world, so the true position of anything is `absolute = local + offset`.
+
+Because the shift happens in a frame, three things follow for your code.
+
+- **Do not store world positions across frames in a float.** A position you keep (a checkpoint, a spawn marker, a particle in world space) is wrong after the next rebase. Store it in absolute space and convert when you use it.
+- **Convert through the scene.** `Scene::LocalToAbsolute`, `Scene::GetEntityAbsoluteLocation` and `Scene::SetEntityAbsoluteLocation` work in absolute space (`Vec3d`, doubles). `Scene::GetWorldOriginOffsetD()` returns the offset itself. `Scene::FormatAbsoluteLocation` prints an absolute position the way the editor does.
+- **React to a rebase if you cache positions.** `Scene::RebaseWorldOrigin(shift)` is the one entry point; systems that hold their own world-space state (particles, audio emitters) shift it in the same call.
+
+```cpp wrap
+#include "Math/Vec3.h"
+#include "Math/Vec3d.h"
+#include "Scene/Scene.h"
+
+// Remember a spot in absolute space so it survives a rebase.
+Mowo::Vec3d RememberSpot(const Mowo::Scene& scene, const Mowo::Vec3& local) {
+	const double* offset = scene.GetWorldOriginOffsetD();
+	return Mowo::Vec3d::FromLocal(local, offset);
+}
+
+// Bring it back into today's local frame.
+Mowo::Vec3 RecallSpot(const Mowo::Scene& scene, const Mowo::Vec3d& absolute) {
+	return absolute.ToLocal(scene.GetWorldOriginOffsetD());
+}
+```
+
+`Vec3d::FromLocal` adds in doubles and `ToLocal` subtracts in doubles before narrowing once to a float, so the large terms cancel and only the small result loses precision.
+
+### Cell positions
+
+Rebasing alone cannot give you a stable key: a position rounded through a float or a double changes with the origin you read it through. `FWorldPosition` is the canonical form for anything that is stored, streamed or sent over the network, as used by [Mowo World Cells](/docs/technology/world-cells/) (MWC). It is an `int64` cell index per axis (256 metres per cell, `FWorldPosition::kCellSize`) plus a float offset inside the cell, which keeps about 15 micrometres.
+
+| Call | What it does |
+| --- | --- |
+| `FWorldPosition::FromAbsolute(vec3d)` | Splits an absolute position into cell and local offset. |
+| `FWorldPosition::FromLocal(local, origin)` | The same, from a local float position and the scene's origin offset. |
+| `ToAbsolute()` | Back to a `Vec3d`. |
+| `ToLocal(origin)` | Back to a local `Vec3`; subtracts in doubles first. |
+| `Offset(delta)` | Moves by a `Vec3d` and re-normalizes. |
+| `FWorldPosition::Delta(a, b)` | The difference as a `Vec3d`; the cell difference is exact in integers, so two positions 10^7 m out still subtract cleanly. |
+| `GridIndex(axis, gridSize)` | The owner cell on a grid of your size; whole-multiple grids resolve in integers, so a point on a boundary has exactly one owner. |
+| `SameCell(other)`, `==` | Cell and exact equality. |
+
+`FWorldPositionCellHash` hashes by cell for `TMap` and `TSet` keys. `Scene::LocalToWorldPosition` and `Scene::WorldPositionToLocal` convert between a local position and this form.
+
+<Callout type="note">
+`wp.RebaseGrid` is rounded up to a whole number of cells so the origin always lands on a cell corner. That is why `FromLocal` is exact: a rebase never changes which cell a position is in, only its offset.
+</Callout>
+
+## Where to go next
+
+- [Mowo World Cells](/docs/technology/world-cells/) for streaming, ownership and the journal that use `FWorldPosition`.
+- [Spatial streams](/docs/multiplayer/spatial-streams/) for what replication sends across a rebase.
+- [Core libraries](/docs/programming/core-libraries/) for time, names, containers and the job system.

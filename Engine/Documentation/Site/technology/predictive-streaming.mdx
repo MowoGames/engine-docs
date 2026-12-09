@@ -1,0 +1,320 @@
+---
+title: Mowo Predictive Streaming (MPS)
+description: Streaming that loads cells by where a source is going, with an explained score, stage limits, speculative loads demoted first and measured hit rates.
+order: 3
+status: partial
+sources:
+  - Engine/Source/Simulation/MPS/Api/MPS/StreamingScore.h
+  - Engine/Source/Simulation/MPS/Api/MPS/StreamingSources.h
+  - Engine/Source/Simulation/MPS/Api/MPS/StreamingRoute.h
+  - Engine/Source/Simulation/MPS/Api/MPS/StreamingHints.h
+  - Engine/Source/Simulation/MPS/Api/MPS/StreamingPipeline.h
+  - Engine/Source/Simulation/MPS/Api/MPS/SpeculativeDemotion.h
+  - Engine/Source/Simulation/MPS/Api/MPS/StreamingMetrics.h
+  - Engine/Source/Simulation/MPS/Api/MPS/StreamingTrace.h
+  - Engine/Source/Simulation/MPS/Api/MPS/StreamingQueueModel.h
+  - Engine/Source/Simulation/MPS/Api/MPS/PredictiveStreamingConfig.h
+  - Engine/Source/Gameplay/Game/Api/Streaming/StreamingManager.h
+  - Engine/Source/Gameplay/Game/Api/Streaming/StreamingSector.h
+  - Engine/Source/Gameplay/Game/Api/Game/MStreamingHintSubsystem.h
+  - Engine/Source/Gameplay/Game/Api/Game/Components/StreamingSourceComponent.h
+verifiedAt: f2764f487c
+---
+
+Mowo Predictive Streaming (MPS) decides which cells to bring in first, and how early. A driver at speed needs a cell several seconds before arrival, and a player standing still does not. For the player, the road ahead is there when they get to it. For you, the cost is bounded: a prediction that turns out wrong is the first thing given back when memory runs short, and every request can explain why it was made.
+
+It runs inside the streaming manager of [Mowo World Cells](/docs/technology/world-cells/) (MWC), on the main thread, once per frame. Prediction is on by default (`mps.Enable`).
+
+<Callout type="note">
+**Status.** Available now: source velocity with teleport handling, the explained score, speculative requests with demotion under memory pressure, polyline routes, scripted and gameplay hints, the three-stage pipeline with backpressure, the metrics, the `mps` trace channels and the Streaming Queue panel. Not built: routes derived from a navigation path or a spline. A route comes from your game today. The asset loader decodes inside its IO lanes, so the decompress stage's limits apply only to loaders that report a separate decode.
+</Callout>
+
+## What you'll see in your game
+
+- **Driving down a road at speed.** The cells ahead on the road load while you are still several seconds away, so the street does not pop in. When you brake and stop, the prediction drops to nothing and the extra cells go back.
+- **A cutscene that cuts to an arena.** You add a streaming hint for the arena before the cut. By the time the shot starts, its cells are resident. If memory is short, the hint's cells are the first to be given back.
+- **Memory running out.** Speculative cells are demoted, lowest score first, and no new speculative request is made until pressure stays low for two seconds. The cells you are actually inside are never demoted.
+
+## How it works
+
+### Sources publish their motion
+
+Every streaming source (the main camera, each split-screen player's camera, every entity with a **Streaming Source** component, and sources registered from C++) publishes its position, velocity and heading at the start of the streaming tick. The velocity is measured from where the source was on the previous frame, smoothed over `mps.VelocitySmoothing` seconds. A jump faster than `mps.TeleportSpeed` (a cut, a respawn) is a teleport: the velocity starts again at zero instead of predicting along the jump. A source can also hand in a velocity it knows better, such as a vehicle's physics velocity.
+
+Velocity is measured on the world's game clock, not the wall clock:
+
+- While the game or the world is paused, a source keeps the speed it had, so the cells ahead of it stay requested instead of being cancelled and requested again when play resumes. A source that moves while game time stands still (an editor nudge, a respawn during a pause) is treated as teleported.
+- Under time dilation, a source's speed is measured in game metres per game second and then scaled by the dilation, so a slowed world predicts by how fast the source really closes on a cell.
+- A source registered from C++ is timed between its own updates, so a source updated every few frames is not read as a burst of speed.
+- Set `StreamingManager::FSource::teleported` for one update when your code moves a source by a cut or a respawn. Its velocity starts from rest instead of spiking along the jump.
+
+Sources use their world position, so a camera attached to a vehicle or a pawn streams from where the vehicle is. Turn off **Predictive** on a Streaming Source component for a source whose motion means nothing for what it needs next, such as a camera that cuts instead of travelling.
+
+### The score
+
+Each cell gets a score from 0 to 1, built from weighted terms:
+
+- **Distance** to the nearest source (1 at the source, 0.5 at the load radius).
+- **Velocity**: how directly a moving source heads at the cell, times how soon it gets there. It is 0 past `mps.HorizonSeconds` and for cells behind the source.
+- **Route**: the probability that the source's route passes the cell.
+- **Scripted**: the importance of the strongest scripted hint that reaches the cell.
+- **Gameplay**: the same for gameplay hints, such as quest targets and spawn points.
+- minus **Load cost**: bytes against `mps.CostReferenceMB`, plus a tenth per hard dependency.
+- minus **Memory pressure**, once memory use passes `mps.PressureKnee`.
+
+The weights (`mps.Weight.*`) are divided by their total, so the score stays between 0 and 1. Each term is stored beside the score as its explanation, and the terms add up to the score exactly. The largest term is the cell's top reason. A cell held by a promise (pinned, always loaded, explicitly requested, or a dependency) scores 1 and is explained as `held`.
+
+Inside a source's load radius every cell is needed, so they load in order of distance and velocity: nearest first, and the ones ahead of a moving source before the ones behind it. Load cost does not push a near cell back.
+
+### Speculative loads
+
+A cell outside every load radius is requested ahead of time when all of these are true:
+
+- Its score is at least `mps.SpeculativeThreshold`.
+- Velocity, route or a hint contributes to the score. Distance alone never qualifies a cell.
+- It is within `mps.MaxLookahead` metres of a load radius, or a hint names it.
+
+These requests are **speculative**. At most `mps.MaxSpeculativeInFlight` are open at once, highest score first. A speculative request is made only while no cell inside a load radius is waiting, the pipeline would take another read, and demotion is not engaged (see Memory pressure and demotion below).
+
+A speculative cell keeps its request while its score stays above 80% of the threshold. When the prediction turns (the source reverses, the route branches the other way, the hint goes away), a cell still loading is cancelled at once. A cell already resident is released once it is outside the keep-alive radius. When a source reaches the cell's load radius, the prediction is confirmed.
+
+### Routes and hints
+
+A route tells streaming where a source is going beyond the straight line of its velocity, such as a road, a rail or an AI path. A route is a set of branches, each a polyline with the probability that the source takes it. A road with a junction is one branch to the junction at 1 and one branch per way on, each with its own probability. A branch counts only ahead of the source and within its lookahead. A branch that starts behind a moving source, at a turn it did not take, no longer counts. In C++, give a source a `std::shared_ptr<const IStreamingRouteProvider>` in `StreamingManager::FSource::route`, or set one by source key with `StreamingManager::SetSourceRoute`. `FPolylineRouteProvider` is the polyline implementation.
+
+A hint names a place or a cell the game knows will be needed, with an importance from 0 to 1 and an optional expiry. Scripted hints and gameplay hints are weighed separately.
+
+In Visual Scripting, use the world's **Streaming Hint Subsystem**; in C++, add a hint on the streaming manager. Both are shown in the sections below. A duration of 0 keeps a hint until you remove it.
+
+### Stages and backpressure
+
+A cell's data passes three stages, each limited in items and bytes in flight:
+
+| Stage | Holds | Limits |
+|---|---|---|
+| IO | cells being read | `mps.Io.MaxItems` (0 uses the project's `streaming.max_concurrent_loads`), `mps.Io.MaxMB` |
+| Decompress | cells being decoded, for loaders that report it | `mps.Decompress.MaxItems`, `mps.Decompress.MaxMB` |
+| Upload | cells whose GPU resources are being created | `mps.Upload.MaxItems`, `mps.Upload.MaxMB` |
+
+A limit of 0 means no limit. An empty stage always takes one item, so a cell larger than a byte limit still moves, alone. Decoded cells wait in line for an upload slot, cells inside a load radius first, then by score.
+
+The limits are backpressure, not queues. A new request is read only when IO has room, the decompress stage is not full, and the upload stage is not full with a full stage's worth of cells already waiting. Anything the stages cannot take stays **Requested**. There, a better cell can still overtake it, and a source turning away cancels it before any byte is read. The Streaming Queue view shows which stage is holding admission.
+
+### Memory pressure and demotion
+
+Memory pressure is the highest of three values: the RAM budget's use (`streaming.memory_budget_mb`), the GPU budget's use (`streaming.gpu_memory_budget_mb`), and the renderer's VRAM use over its budget.
+
+Demotion has hysteresis, so a GPU that runs close to full does not demote a cell and request it again a moment later:
+
+- It engages when pressure reaches `mps.DemotePressure`.
+- While engaged, it demotes speculative cells until pressure is back under `mps.ResumePressure`, and no speculative request is made.
+- It releases only after pressure has stayed under `mps.ResumePressure` for `mps.PressureDwellSeconds` without a break. Once released, it engages again only after the same dwell, unless memory is completely full.
+
+Speculative cells are demoted:
+
+- Lowest score first.
+- On a tie, a cell still loading goes before a resident one, then the larger one goes first.
+- At most `mps.MaxDemotionsPerTick` cells per tick.
+
+Speculative cells are also demoted when a budget stops a cell that a source needs. A certain cell is never demoted.
+
+## Set it up in the editor
+
+<Steps>
+<Step title="Set up cells first">
+Prediction works on [Mowo World Cells](/docs/technology/world-cells/). Mark your actors Streamable, generate streaming in the World Partition panel and give the project a load radius. Without a streaming grid there is nothing to predict.
+</Step>
+<Step title="Check that prediction is on">
+Open **Project Settings ▸ Engine ▸ Predictive Streaming**. **Enable** (`mps.Enable`) is on by default. The page also holds the horizon, the lookahead, the speculative threshold, the memory-pressure lines, the score weights and the stage limits.
+
+<Screenshot id="technology-predictive-streaming-settings" alt="Project Settings open on Engine > Predictive Streaming with the first section visible: Enable, Horizon Seconds, Max Lookahead, Min Speed, Speculative Threshold and Max Speculative In Flight" caption="The Predictive Streaming page in Project Settings." />
+</Step>
+<Step title="Add a Streaming Source to fast things">
+Select a vehicle, a camera rig or anything else whose surroundings must load, and add a **Streaming Source** component. Leave **Predictive** on for something that travels. Turn it off for a camera that cuts instead of travelling.
+
+<Screenshot id="technology-predictive-streaming-source" alt="The Details panel of a vehicle actor with a Streaming Source component: Enabled, Radius Scale 1, Priority 0 and Predictive switched on" caption="The Streaming Source component." />
+</Step>
+<Step title="Name places the game knows about">
+Before a cut, a checkpoint or a quest step, add a streaming hint from Visual Scripting or C++. See the sections below.
+</Step>
+<Step title="Open the Streaming Queue and play">
+Choose **Window ▸ Debug & Profiling ▸ Streaming Queue**, press Play or start the World Partition preview, and drive or walk around. The view shows the cells MPS wants, and why.
+</Step>
+</Steps>
+
+## Inspect it while it runs
+
+**Window ▸ Debug & Profiling ▸ Streaming Queue** opens the view beside World Cells. It shows:
+
+- Every cell in flight, waiting or loaded speculatively, highest score first, with its state, stage, score, top reason and every term.
+- The three stages as occupancy bars against their limits, with the peak marked and the stage that holds admission outlined.
+- Every metric listed below.
+- **Prediction: On** and **Prediction: Off** (toggles `mps.Enable`), **Log Stats**, **Dump Queue** and **Reset Metrics**.
+
+The view reads the world that the World Partition preview or a running game streams.
+
+<Screenshot id="technology-predictive-streaming-queue" alt="The Streaming Queue panel during Play with a moving source: the cell table sorted by score with the term columns, the three stage bars with one outlined, and the metrics block" caption="The Streaming Queue panel." />
+
+### Console commands
+
+- `mps.Stats` logs every metric.
+- `mps.Dump` logs the queue with each cell's explanation, term by term.
+
+### Metrics
+
+The streaming manager counts the following:
+
+- **Prediction hit rate**: speculative bytes confirmed within the hit window, over every speculative byte that resolved either way.
+- **Unused speculative bytes**: bytes of cells cancelled, demoted, released, or not reached within the window.
+- **Time to resident** (request to Resident), with its IO and upload parts as p50, p95, p99 and maximum.
+- **Late cell-frames**: a cell inside a load radius that is not Resident. **Holes** are late cells with no proxy standing in. **Stalls per minute** counts frames with at least one hole.
+- **Pop-ins**: cells that became Resident while a source was already inside their ring, and how long they were late.
+- **Prediction misses**: cells a moving source reached cold.
+- Cancellations (and how many were speculative), demotions, how many times demotion engaged and whether it is engaged now, upload bytes per frame (last, p99, maximum), and each stage's depth, peak and frames of backpressure.
+
+Read them together: a high hit rate that wastes many bytes is not a win.
+
+### In Mowo Trace
+
+In a [Mowo Trace](/docs/technology/mowo-trace/) capture:
+
+- The `mps` channel carries every step of a request: requested (with the score and its terms), admitted, decompress, upload, resident, cancelled, demoted, confirmed, wasted, blocked, prediction miss and pop-in.
+- The `mps.Frame` channel carries the counters of each tick.
+- The gauges `MPS.Requested`, `MPS.Stage.IO`, `MPS.Stage.Decompress` and `MPS.Stage.Upload` (each with `.Bytes`), `MPS.Upload.Waiting`, `MPS.Upload.BytesPerFrame` and `MPS.Speculative` sample the queue depths with their peaks.
+
+<Screenshot id="technology-predictive-streaming-trace" alt="The Trace Gauges view with the MPS.Speculative and MPS.Stage.IO gauges listed and one plotted over the run with its peak line" caption="MPS gauges in the Mowo Trace Gauges view." />
+
+## Visual Scripting
+
+The world's **Streaming Hint Subsystem** has these nodes:
+
+| Node | What it does |
+|---|---|
+| **Add Hint At Location** | A scripted hint for a position and a radius. Returns the hint's id, or 0 when the world does not stream |
+| **Add Hint At Cell** | A gameplay hint for the cell that contains a position |
+| **Add Tagged Hint** | A scripted hint with a tag, so a group can be removed at once |
+| **Remove Hint** | Removes one hint by id. Its cells stay loaded until memory or distance says otherwise |
+| **Remove Hints With Tag** | Removes every hint with the tag and returns how many went |
+| **Get Hint Count** | How many hints are active |
+
+The Add nodes take an importance from 0 to 1 and a duration in seconds. A duration of 0 keeps the hint until you remove it. Every call is a safe no-op while the world does not stream.
+
+**Example: preload an arena before a cutscene cut.**
+
+1. On the event that starts the cutscene, call **Add Tagged Hint** with the arena's position, a radius of 120, an importance of 0.9, a duration of 0 and the tag `arena`.
+2. Play the cutscene. The arena's cells are requested ahead of any source, and shown in the Streaming Queue with the top reason Scripted.
+3. When the cutscene cuts to the arena and then ends, call **Remove Hints With Tag** with `arena`.
+
+## C++
+
+Public headers: `Streaming/StreamingManager.h`, `MPS/StreamingHints.h`, `MPS/StreamingRoute.h`, `MPS/StreamingScore.h`, `MPS/StreamingMetrics.h`, `MPS/StreamingQueueModel.h` and `MPS/PredictiveStreamingConfig.h`. <Source path="Engine/Source/Gameplay/Game/Api/Streaming/StreamingManager.h" />
+
+Add a hint on the streaming manager. The position is in absolute (un-rebased) world space:
+
+```cpp
+#include "Streaming/StreamingManager.h"
+
+void PreloadArena(const Mowo::Vec3d& arenaCentre) {
+	Mowo::FStreamingHint hint;
+	hint.kind = Mowo::EStreamingHintKind::Scripted;
+	hint.position = arenaCentre;
+	hint.radius = 120.0f;
+	hint.importance = 0.9f;
+	hint.tag = "arena";
+	Mowo::StreamingManager::Get().AddStreamingHint(hint);
+}
+```
+
+Register a vehicle with its physics velocity and a route. `key` names the source across frames. Set `teleported` for one update when your code cuts or respawns it:
+
+```cpp
+#include "MPS/StreamingRoute.h"
+#include "Streaming/StreamingManager.h"
+
+#include <memory>
+
+uint32_t RegisterCar(const Mowo::Vec3& position, const Mowo::Vec3& velocity) {
+	std::shared_ptr<Mowo::FPolylineRouteProvider> route = std::make_shared<Mowo::FPolylineRouteProvider>();
+	Mowo::FStreamingRouteBranch branch;
+	branch.points = { Mowo::Vec3d(0.0, 0.0, 0.0), Mowo::Vec3d(0.0, 0.0, 800.0) };
+	branch.probability = 1.0f;
+	route->AddBranch(branch);
+	route->SetLookahead(1200.0f);
+
+	Mowo::StreamingManager::FSource source;
+	source.position = position;
+	source.key = 1001;
+	source.velocity = velocity;
+	source.hasVelocity = true;
+	source.route = route;
+	return Mowo::StreamingManager::Get().AddSource(source);
+}
+```
+
+Also on the manager: `RemoveStreamingHint`, `RemoveStreamingHintsWithTag`, `SetSourceRoute` (a route by source key), `UpdateSource`, `GetMetricsSnapshot` and `BuildQueueSnapshot` for your own tools.
+
+## Settings reference
+
+Every `mps.*` console variable is on **Project Settings ▸ Engine ▸ Predictive Streaming**. The score weights and the stage limits are its **Score Weights** and **Stage Limits** sections. Projects can also set them in `[ConsoleVariables]` of `Config/Engine.ini`.
+
+| Variable | Default | What it does |
+|---|---|---|
+| `mps.Enable` | 1 | Requests cells ahead of moving sources, routes and hints. With 0, cells are still scored and explained. |
+| `mps.HorizonSeconds` | 6 | How far ahead in time the velocity term looks |
+| `mps.MaxLookahead` | 800 m | How far past a load radius a speculative request may reach |
+| `mps.MinSpeed` | 2 m/s | Below this a source is standing and predicts nothing |
+| `mps.SpeculativeThreshold` | 0.35 | The score a cell needs to be requested speculatively |
+| `mps.MaxSpeculativeInFlight` | 4 | Speculative requests open at once |
+| `mps.CostReferenceMB` | 64 | A cell of this size costs the full load-cost term |
+| `mps.HitWindowSeconds` | 10 | A speculative cell confirmed later than this counts as unused |
+| `mps.PressureKnee` | 0.75 | Where the memory-pressure term starts |
+| `mps.DemotePressure` | 0.92 | Where demotion of speculative cells engages |
+| `mps.ResumePressure` | 0.85 | What demotion frees down to, and the line pressure must stay under before it releases |
+| `mps.PressureDwellSeconds` | 2 s | How long pressure must stay under `mps.ResumePressure` before demotion releases, and the least time before it engages again |
+| `mps.MaxDemotionsPerTick` | 4 | Demotions per streaming tick |
+| `mps.VelocitySmoothing` | 0.25 s | How quickly a source's measured velocity follows a change |
+| `mps.TeleportSpeed` | 400 m/s | Faster than this between two frames is a teleport |
+
+The score weights are divided by their total, so only their ratios matter:
+
+| Variable | Default | Term |
+|---|---|---|
+| `mps.Weight.Distance` | 1.0 | Nearer first |
+| `mps.Weight.Velocity` | 0.6 | How directly a moving source heads at the cell, by how soon it gets there |
+| `mps.Weight.Route` | 0.5 | The probability the source's route passes the cell |
+| `mps.Weight.Scripted` | 0.8 | The strongest scripted hint reaching the cell |
+| `mps.Weight.Gameplay` | 0.4 | The strongest gameplay hint reaching the cell |
+| `mps.Weight.LoadCost` | 0.15 | Subtracted: bytes, hard dependencies and decompression |
+| `mps.Weight.MemoryPressure` | 0.3 | Subtracted once memory use passes `mps.PressureKnee` |
+
+| Stage limit | Default | Meaning |
+|---|---|---|
+| `mps.Io.MaxItems` | 0 | Cells reading at once. 0 uses `streaming.max_concurrent_loads` (default 4) |
+| `mps.Io.MaxMB` | 0 | Megabytes in IO. 0 is no limit |
+| `mps.Decompress.MaxItems` / `MaxMB` | 4 / 256 | The decompress stage |
+| `mps.Upload.MaxItems` / `MaxMB` | 4 / 256 | The upload stage, in GPU-estimate megabytes |
+
+The memory budgets that pressure is read against are `streaming.memory_budget_mb` and `streaming.gpu_memory_budget_mb` on **Project Settings ▸ Engine ▸ World Partition**. With both at 0 and no renderer VRAM pressure, demotion has nothing to react to.
+
+## Performance and budgets
+
+- Prediction runs on the main thread once per frame. Demotions are capped per tick (`mps.MaxDemotionsPerTick`) so a pressure spike does not hitch one frame.
+- Speculative requests are capped (`mps.MaxSpeculativeInFlight`) and wait while any cell inside a load radius is waiting.
+- The stage limits bound how many bytes are in flight. A cell larger than a limit still moves, alone.
+- Wasted speculation costs IO and memory. Read the hit rate together with unused bytes: a high hit rate that wastes many bytes is not a win.
+- Demotion reads memory pressure from the RAM budget, the GPU budget and the renderer's VRAM use. The [Mowo Render Budget Governor](/docs/technology/render-budget-governor/) has an upload knob, but it moves the texture streaming cap (`r.TextureStreaming.MaxUploadBytesPerFrame`), not an `mps` setting.
+
+## Limits and known issues
+
+- The asset loader decodes inside its IO lanes, so its cells never enter the decompress stage. That stage's limits apply to loaders that report a separate decode.
+- Routes come from the game. The engine does not yet derive one from a navigation path or a spline on its own.
+- A source with `key` 0 and no velocity of its own predicts nothing.
+- Distance alone never qualifies a cell for a speculative load.
+
+## Related
+
+- [Mowo World Cells](/docs/technology/world-cells/): the cells and lifecycle prediction works on.
+- [Mowo Trace](/docs/technology/mowo-trace/): the `mps` channels and gauges.
+- [Mowo Render Budget Governor](/docs/technology/render-budget-governor/) and [Mowo Simulation Lattice](/docs/technology/simulation-lattice/).
+- [World building](/docs/editor/world-building/) and [Large models and scenes](/docs/rendering/large-scenes/).
+- [Mowo World Technologies](/docs/technology/): the whole family.

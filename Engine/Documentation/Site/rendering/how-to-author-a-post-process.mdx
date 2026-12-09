@@ -1,0 +1,93 @@
+---
+title: How to author a post process
+description: Build a fullscreen effect as a post-process material, attach it to the scene, a volume or a camera, choose where it runs and drive it from gameplay.
+order: 28
+sources:
+  - Engine/Source/Gameplay/AssetSystem/Api/AssetSystem/Assets/MaterialGraph.h
+  - Engine/Source/Render/Renderer/Api/Renderer/MaterialParameterCollection.h
+verifiedAt: 37c95f4067
+---
+
+A post-process material is a material graph that runs as a fullscreen pass over the frame. This page builds one from nothing, a pulsing vignette that tints the screen red, and then shows the three places it can be attached, the four points in the frame where it can run, and how to drive it from gameplay. The reference for points, priority and weight is [Post-process materials](/docs/rendering/post-processing-and-volumes/#post-process-materials); this page is the workflow.
+
+## How the pass works
+
+The pass draws one screen-sized triangle and evaluates your graph for every pixel. Three facts shape everything you build:
+
+- **The scene is your texture.** Every Texture Sample node in a post-process graph reads the scene color at the pass's point in the frame, whatever texture is assigned to it. A post-process material has no textures of its own: it samples the scene, constants, math and parameters.
+- **The output is Emissive.** The pass blends your graph's **Emissive** over the scene by the graph's **Opacity**, scaled by the material's weight: `lerp(scene, emissive, opacity * weight)`. Set Opacity to 1 and the pass shows your Emissive outright.
+- **There is no geometry.** World Normal, View Direction and World Position read zero, and Vertex Color reads white. What you do have is the UV, Time, the Scene Depth, Custom Depth and Custom Stencil nodes, and your parameters.
+
+## Build the material
+
+<Steps>
+<Step title="Create the material">
+In the Asset Browser, use the create menu in a folder and choose **Material**, name it `M_PulseVignette`, and double-click it to open the Material Editor.
+</Step>
+<Step title="Set the domain">
+Select the Output node. In the details rail, set **Domain** to **Post Process**. The other options are Surface, Decal, Light Function and UI. Leave **Blend mode** alone: a post-process pass blends with Opacity, not through the blend mode.
+</Step>
+<Step title="Sample the scene">
+Add a **Texture Sample** node (palette group **Texture**). Leave its texture empty. Its color output is the scene. It samples at the screen position.
+</Step>
+<Step title="Build the effect">
+Add a **Texture Coordinate** node, subtract 0.5 from it with **Subtract**, take the **Length** of the result and scale it with **Multiply** by about 1.4: that is a 0 at the middle of the screen and about 1 at the corners. Pass it through **Power** (exponent 2) to make the falloff gentle, then **Saturate**. Multiply that by a **Vector Parameter** named `Tint` (a red such as 0.8, 0.05, 0.05) and by a **Scalar Parameter** named `Strength`. Add the result to the scene color with **Add**, and wire the sum to **Emissive**.
+</Step>
+<Step title="Set the opacity">
+Leave the Output node's **Opacity** at its default of 1, so Emissive replaces the scene color. Because you added the scene color back in, the picture looks unchanged away from the edges.
+</Step>
+<Step title="Save">
+Press <Kbd>Ctrl+S</Kbd>. The material compiles in the background and a **Compiling shaders** card shows progress. Until it finishes the pass shows the scene unchanged. A compile error appears in the **Message Log** and on the node that caused it.
+</Step>
+</Steps>
+
+<Screenshot id="rendering-post-material-graph" alt="Material Editor with a Post Process material graph: a Texture Sample node feeding an Add node, a Texture Coordinate chain with Subtract, Length, Power and Saturate multiplied by a Vector Parameter named Tint and a Scalar Parameter named Strength, and the Add node connected to the Output node's Emissive pin, with Domain set to Post Process in the details rail" caption="A vignette as a post-process material." />
+
+## Attach it
+
+A material does nothing until something names it. There are three places, and they combine.
+
+| Where | How | Use for |
+|---|---|---|
+| The scene | The post-process section of **World Settings**, **Color Grading** group: the **Post Material** field takes the material path | A look for the whole level |
+| A volume | Open the **Volume Profile** asset (`.mvolume`). In its **Color Grading** group, set **Post Material** and switch on its override | A look inside an area, with blend distance |
+| A camera | The Camera component's **Post Process** category has a material, a point, a priority and a weight | A look for what one camera sees, such as a helmet view or a security feed |
+
+These fields name one material and run it at the After Tonemap point. To run several materials, or to pick another point, use the lists described in [Post-process materials](/docs/rendering/post-processing-and-volumes/#post-process-materials): the scene's list, a volume profile's `post_material_entry` children and the camera's own entry each carry a **path**, **point**, **priority** and **weight**. For a quick test, `r.PostProcessMaterial <path>` sets the material from the console; leave it empty to use the scene or volume setting.
+
+## Choose the point
+
+Where the material runs decides what it can see and what it can change.
+
+| Point | Pick it when |
+|---|---|
+| Before Tonemap | The effect works on HDR light: a glow, a heat haze, a color wash that exposure and the tone curve should then act on. Bloom was built from the unmodified scene. |
+| After Tonemap | The default. A vignette, a color grade, an outline. The image is display-ready LDR. |
+| After TAA | The effect must not enter the temporal history: scanlines, film grain and screen-door patterns would smear under TAA. With the default `r.PostOrder 1` TAA has already resolved before the tonemap, so this point runs right after After Tonemap. |
+| Replace Tonemapper | Your material owns the tone mapping and the bloom composite. The built-in tonemap still runs underneath for the passes that read its image, so this point does not save its cost. |
+
+## Weight and priority
+
+At one point materials run lowest **priority** first, and a tie runs in path order. At most eight run at a point. Each **weight** (0 to 1) blends its result over its input on top of the graph's own opacity, so an effect fades in and out without touching the shader. Volumes scale their entries' weights by their blend weight at the camera; the same material at the same point from several volumes adds up to at most 1.
+
+## Drive it from gameplay
+
+A post-process material reads its first four parameter lanes from its named parameters and from [Material parameter collections](/docs/rendering/material-parameter-collections/). Use a collection for a value gameplay sets every frame: in the graph, use a **Collection Parameter** node for the damage amount, and set the value from a script or C++ as the collection page describes. The vignette's `Strength` can then follow the player's health with no shader change.
+
+Another way is the volume's weight: animate **Weight** on a Post Process Volume to fade a whole profile, post material included, in and out.
+
+## Mask by object
+
+Mark meshes with **Render Custom Depth**, and the **Custom Depth** and **Custom Stencil** nodes (palette group **Scene**, Post Process domain only) tell your graph which pixels belong to them. Compare a pixel's Scene Depth with the Custom Depth to see whether the marked mesh is in front. Custom Stencil gives the 0 to 255 stencil value of the mesh under the pixel (0 where none opted in), which is how an outline or an x-ray tint is limited to one object or class of objects.
+
+## Check your work
+
+- Toggle the material's weight or clear its path: the screen should return to the original.
+- Check the cost. Each post-process material is a full-screen pass: at 4K that is over 8 million pixels per effect, so keep the graph short and avoid many texture samples. Use the **Stats** page of the Material Editor and `stat gpu` (see [How to optimize a scene](/docs/rendering/how-to-optimize-a-scene/)).
+- Remember that the render scale applies. At a render scale below 1 the pass renders at the scaled resolution.
+
+## Related
+
+- [Post-processing and volumes](/docs/rendering/post-processing-and-volumes/)
+- [Materials](/docs/rendering/materials/)
+- [Shader authoring](/docs/rendering/shader-authoring/) for Custom HLSL inside the graph

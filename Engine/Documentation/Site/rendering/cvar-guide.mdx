@@ -1,0 +1,238 @@
+---
+title: Rendering console variable guide
+sidebarTitle: Console variable guide
+description: The tuning and A/B console variables of the renderer grouped by feature, with what each does and its default, for the variables the feature pages do not cover.
+order: 23
+sources:
+  - Engine/Documentation/Generated/console.json
+  - Engine/Source/Gameplay/SceneRenderer/Api/Renderer/DeviceProfiles.h
+verifiedAt: 37c95f4067
+---
+
+The feature pages describe the console variables a game normally changes. This page covers the rest of the `r.*` family: tier-driven knobs, A/B switches that exist so you can compare a fast path against the old one, and tuning values for a single pass. The complete, always current list with help text is the [console variable reference](/docs/reference/console-variables/); this page groups the same variables by feature and says when each is worth touching.
+
+Most of them need no change. Two patterns recur:
+
+- **`-1` means "follow the scalability tier".** The value comes from the [quality tier](/docs/rendering/quality-tiers/) in force; set a number to pin it.
+- **A/B switches** (`1` = the current path, `0` = the previous one) are for isolating a regression. If a scene looks wrong, set the switch to `0`, compare, and report which one fixed it.
+
+Set a variable from the console, from the `[ConsoleVariables]` section of a scalability or device-profile file, or on the command line of a development build with `--cvar=<name>=<value>`; see [Quality tiers](/docs/rendering/quality-tiers/) for the source priority.
+
+## Global Illumination
+
+The headline switches are on [Global Illumination](/docs/rendering/global-illumination/). These tune its internals.
+
+| Variable | Default | What it does |
+|---|---|---|
+| `r.GI.DDGI.Hysteresis` | -1 (0.96 built in) | Steady-state temporal blend of the probe atlas. Lower converges faster and traces noisier. |
+| `r.GI.DDGI.React` | -1 (built-in value) | How sharply a probe shortens its blend when the light arriving at it really changes, so a light switching on does not take as long as a 1% drift. |
+| `r.GI.DDGI.ConvergedFrames` | 150 | Frames with an unchanged light set, SDF and probe grid before the probe update is spread across frames. |
+| `r.GI.DDGI.ColdStartEase` | 1 | A freshly exposed probe seeds its history from its converged neighbours and eases in, instead of restarting. |
+| `r.GI.DDGI.Relocate` | 1 | Nudges each probe out of geometry along the distance-field gradient before it traces. `0` keeps probes on the lattice (A/B). |
+| `r.GI.DenoiseIterations` | 2 | À-trous denoiser iterations (2 or 3). 3 is the wider kernel for content that needs it. |
+| `r.GI.TemporalClampFloor` | 0.15 | Floor of the temporal variance clip as a fraction of the local mean; keeps flat regions integrating instead of crushing history to the current frame (visible as shaking). `0` = legacy. |
+| `r.GI.ImportanceSample.Floor` | 0.5 | Uniform share kept in the importance-sampling guide so freshly lit directions are still sampled. |
+| `r.GI.ProbeTraceSteps` | -1 | Step cap for world-probe rays. |
+| `r.GI.ReflectTraceSteps` | -1 | Step cap for the distance-field reflection leg. |
+| `r.GI.ScreenProbes.TraceSteps` | -1 | Step cap for screen-probe rays. |
+| `r.GI.ScreenProbes.IndirectLaunch` | 1 | Launch screen-probe passes from the live probe count instead of the capacity (`0` is the A/B reference). |
+| `r.GI.ScreenProbes.TemporalAccum` | 1 | Each screen probe converges to a multi-frame average, removing tile-coherent flicker. `0` = single-frame integrate. |
+| `r.GI.ScreenProbes.TemporalAlphaMin` | 0.01 | Floor of a probe's per-frame blend weight so the average never freezes. |
+| `r.GI.ScreenTraces.Steps` | 16 | Depth-march steps of the screen-space leg, clamped 4 to 64. |
+| `r.GI.ScreenTraces.Thickness` | 0.3 | Depth band a crossing must land in to count as a hit; larger accepts more grazing hits and more silhouette leaks. |
+| `r.GI.RayTerminateCache` | 1 | A screen-probe ray with no near hit terminates into the far radiance cache instead of fine-marching further. |
+| `r.GI.RadianceBlend` | 0.5 | Share of the previous radiance-cache bake a cadence bake keeps while lighting converges, so the cache ramps instead of popping. |
+| `r.GI.RadianceHeartbeatSlices` | 4 | Interleaved phases of the idle radiance-cache refresh, so the volume is not rebaked in one hard step. |
+| `r.GI.NearCascade.Cell` | 0.125 | Cell size in metres of the finer near radiance cascade; clamped to 0.03125 to 0.25. A smaller cell sharpens reflections over a smaller volume. |
+| `r.GI.BentNormal.Divisor` | -1 | Resolution divisor of the bent-normal filter (never finer than `r.AO.Divisor`). |
+| `r.GI.AsyncGather` | 1 | Gathers the distance-field triangles on a worker instead of the render thread. |
+| `r.GI.AsyncCompute.MaxMarchMillions` | 32 | Upper bound on the march size the async-compute lane takes; `0` = no limit. |
+| `r.GI.TextureTint` | 1 | Multiplies the voxelized flat albedo by the material's average texture color, so bounce light carries the texture's tint. `0` = flat base color. |
+| `r.GI.EmissiveLights.Scale` | 1.0 | Radiance scale of lights injected from emissive meshes. Lower it if large emitters over-brighten. |
+| `r.GI.EmissiveLights.RangeScale` | 3.0 | Range of an injected emissive light as a multiple of the mesh bounds radius (at least bounds plus 1 m). |
+| `r.AO.Divisor` | -1 | Resolution divisor of the ambient occlusion trace and its horizontal blur: 1 full, 2 half. |
+| `r.SSGI.Rays`, `r.SSGI.Steps` | -1, -1 | Screen-space GI rays per pixel and steps per ray. |
+| `r.RTAO.TemporalClamp` | 4.0 | Width of the ray-traced AO history clamp box as a multiple of the default. |
+
+### Surface cache
+
+The surface cache captures cards (oriented boxes of a mesh) into an atlas that lights the bounce.
+
+| Variable | Default | What it does |
+|---|---|---|
+| `r.GI.SurfaceCache.AtlasSize` | -1 | Card atlas edge in texels, 256 to 4096 snapped to a power of two. Tier default is 1024 up to High and 2048 at Epic and above (about 36 MB and 144 MB). |
+| `r.GI.SurfaceCache.CardResolution` | -1 | Largest texels per card edge, 8 to 256. Tier default 64 Low and Medium, 128 High, 256 Epic and above. |
+| `r.GI.SurfaceCache.MinCardResolution` | 16 | Smallest texels per card edge, 8 to 64; also the block size of the relight work list. |
+| `r.GI.SurfaceCache.TexelDensity` | 0.0625 | Card texels per screen pixel of the card's own edge. Raise only when card-lit detail looks blocky in a mirror. |
+| `r.GI.SurfaceCache.CardsPerInstance` | 4 | Cards one instance may take from its mesh's cooked set, 1 to 32. |
+| `r.GI.SurfaceCache.CaptureBudget` | 8 | Card slots re-rasterized per capture event; `0` = no limit. Bounds the raster spike when many slots invalidate at once. |
+| `r.GI.SurfaceCache.LightSlices` | 4 | Phases the card relight is spread over, 1 to 16. |
+| `r.GI.SurfaceCache.CoverageStats` | 0 | Debug: sample every Nth G-Buffer pixel to report the card-covered fraction. Costs a dispatch and a delayed readback. |
+
+Two bake switches decide what a cooked model carries: `r.Bake.MeshCards` (1) clusters surfaces into card sets, and `r.Bake.MeshSdf` (1) bakes a per-mesh signed distance field. A live (non-cooked) import bakes the field only up to `r.Bake.MeshSdf.LiveMaxTriangles` (250000; `0` = cooked models only); `r.Bake.MeshSdfThreads` (0 = every hardware thread) sets the thread count.
+
+### Reflections and sky
+
+| Variable | Default | What it does |
+|---|---|---|
+| `r.Reflections.MirrorReproject` | 0 | Roughness ceiling for mirrored-point temporal reprojection. Off by default. |
+| `r.Reflections.WorldLegConfidence` | 0.5 | Confidence the distance-field world leg reports at mirror roughness relative to the screen leg; below 1 the resolve leans back on environment specular. |
+| `r.Atmosphere.SunTransmittance` | 1 | Modulates the directional light by atmospheric transmittance along the sun ray, so the sun reddens and dims toward the horizon. |
+
+## Shadows
+
+See [Shadows](/docs/rendering/shadows/) for the model.
+
+| Variable | Default | What it does |
+|---|---|---|
+| `r.Shadow.CsmStaticCache.Scroll` | 1 | While the camera moves, a cascade that slid by whole texels restores its cached static layer at the offset and draws only the uncovered strips. `0` redraws every caster. |
+| `r.Shadow.CsmStaticCache.Scroll.MinCascade` | 2 | First cascade that scrolls instead of redrawing; the near cascades slide nearly every frame and cost more to shift than to redraw. |
+| `r.Shadow.CsmStaticCache.MaxRestoreFraction` | 0.5 | A cascade whose restore and dynamic layer both cover more than this share of the tile (terrain, foliage, a crowd) draws every caster into a cleared tile instead. |
+| `r.Shadow.Local.Virtual.DepthMarks` | 1 | Local virtual shadow pages map only where a visible receiver projects into them. `0` = every page the camera frustum reaches. |
+| `r.Shadow.Local.Virtual.MarkStride` | 4 | Screen-pixel stride of that marking pass, 1 to 16. |
+| `r.VSM.Clipmap.FirstExtent` | 2.0 | Half-extent in world units of the finest virtual shadow map clipmap level; each level doubles it. |
+| `r.VSM.Clipmap.Levels` | -1 | Clipmap level count, 1 to 16; -1 is the fewest levels that cover `r.Shadow.MaxDistance`. |
+| `r.VSM.Clipmap.LodBias` | 0 | 0 is one shadow texel per screen pixel, -1 is two per pixel (four times the page demand), +1 is half. |
+| `r.VSM.StableFit` | 1 | Camera-decoupled light space: a camera step invalidates only the wrapped row or column. `0` floods the whole clipmap stale on any scroll. |
+| `r.VSM.CasterRuns` | 1 | Consecutive static casters on one mesh and LOD draw their dirty pages with one indirect call. |
+| `r.RTShadows.Spatial` | 1 | Depth-aware blur over the accumulated ray-traced sun shadow. |
+| `r.MegaLights.FireflyClamp` | 8.0 | Per-sample luminance clamp before the denoiser; higher admits brighter spikes. |
+| `r.Foliage.LocalShadows` | 1 | GPU grass casts into point and spot shadow tiles whose frustum reaches the field. |
+| `r.Foliage.ShadowCascades` | -1 | Cascades GPU grass casts into; `0` turns grass shadows off. |
+
+## Geometry and Virtualized Geometry
+
+These switches belong to the meshlet and GPU-driven paths described in [Virtualized Geometry](/docs/rendering/virtual-geometry/).
+
+| Variable | Default | What it does |
+|---|---|---|
+| `r.Meshlets` | -1 | Build meshlet clusters at import. -1 is on when the GPU has mesh shaders. |
+| `r.Meshlet.GBufferBatch` | 1 | One dispatch for every static meshlet draw that shares a material. |
+| `r.Meshlet.ShadowBatch` | 1 | One mesh-shading dispatch for all static meshlet shadow casters of a cascade. |
+| `r.Meshlet.Shadows` | -1 | Meshlet casters render depth-only through mesh shading with a per-cascade LOD cut. `-1` follows `r.MeshletGBuffer`. Falls back to raster where the device lacks mesh shaders. |
+| `r.Meshlet.Paging` | 1 | Keep only the pages the cluster cut can reach resident; `0` holds every mesh whole. |
+| `r.Meshlet.PageKB` | build-derived | Target size of one streaming page in KB. |
+| `r.Meshlet.PageOpsPerFrame` | 40 | Ceiling on page uploads and releases per frame. |
+| `r.MeshletPoolBudget` | 0 | Resident cluster budget; `0` = the pool's full capacity. |
+| `r.MeshletIdleFrames` | 600 | Evict clusters of a mesh that has not drawn for this many frames; `0` keeps until the budget forces them out. |
+| `r.MeshletOcclusionCull` | 1 | Per-meshlet Hi-Z occlusion in the task shader (needs `r.GpuDrivenCull` feeding the pyramid). |
+| `r.Meshlet.SwRasterPixels` | build-derived | Clusters whose projected diameter is at or under this many pixels go to the compute rasterizer; clamped 1 to 127. |
+| `r.Meshlet.SwRasterDrawPixels` | build-derived | Per-draw ceiling: a draw whose bounding sphere projects wider keeps every cluster on hardware. |
+| `r.Meshlet.SwRaster.IndirectLaunch` | 1 | Size software-raster launches to the clusters actually appended. |
+| `r.MeshletStats` | 0 | Log task-cull telemetry every N frames. |
+| `r.Mesh.CompactIndices` | 1 | 16-bit indices for meshes of at most 65536 vertices. |
+| `r.AutoInstancing` | -1 | Collapse identical (mesh, material, LOD) static draws into instanced draws. |
+| `r.GpuDrivenCull` | -1 | GPU frustum and Hi-Z cull with indirect draws. |
+| `r.GpuCull.ClassicDirect` | -1 | How the classic (non-meshlet) path draws culled candidates: `0` indirect per candidate, `1` straight from the CPU frustum test, `-1` by backend capability. |
+
+## GPU scene and draw submission
+
+All of these are on by default and exist as A/B switches.
+
+| Variable | What `0` gives you |
+|---|---|
+| `r.GpuScene.ClassicSlots` | Pushes the model matrix per draw instead of reading a stable GPU-scene slot. |
+| `r.GpuScene.DirtyUpload` | Writes the instance-transform pools whole every frame. |
+| `r.GpuScene.PlanCache` | Resolves every draw's material and mesh decisions every frame. |
+| `r.GpuScene.PrevBySlot` | Repacks previous-frame matrices in member order every frame. |
+| `r.InstancingPlan.Cache` | Rebuilds the instancing groups every frame. |
+| `r.MeshRenderProxies` | Looks every entity's components up again each view instead of walking persistent proxies. |
+| `r.MaterialProxyReuse` | Copies every material's snapshot every frame. |
+| `r.ParallelSubmit` | The legacy per-submit visibility and LOD path. |
+| `r.Lighting.Classify` | Always the full lighting shader (`2` forces the simple one, a diagnostic). |
+| `r.Velocity.MoversOnly` | Redraws the whole opaque list for velocity. |
+| `r.RDG.TransientViewTargets` | Persistent per-view images for the post targets instead of aliased transients. |
+
+`r.ParallelRecord` (-1) records G-Buffer, shadow and velocity commands in parallel secondary command buffers; `r.ParallelRecordMinDraws` (-1, built-in 64) is the draw count below which it stays serial, and `0` forces it on tiny scenes for debugging. `r.MeshDrawCommands.Stats` (0) logs built, reused and re-snapshotted static draw commands every N scenes. `r.BindlessAlbedo` (-1) selects the bindless G-Buffer material table. `r.CameraRelative.MinDistance` (1024 m) is the per-axis distance from the world origin below which rendering keeps a zero render origin; frames near the origin stay bit-identical to absolute matrices.
+
+## Textures and import
+
+| Variable | Default | What it does |
+|---|---|---|
+| `r.BcModelTextures` | 1 | Block-compress decoded model textures at import: albedo and data to BC7, normals to BC5. |
+| `r.BcModelTexturesBC1` | 0 | Opaque sRGB model textures to BC1 instead of BC7: half the VRAM, faster encode, lower endpoint quality. |
+| `r.BcHdrTextures` | 1 | Block-compress HDR sources to BC6H at cook. `0` keeps raw RGBA16F. |
+| `r.ModelEmbeddedTexturePrepParallel` | 1 | Prepare a model's embedded textures one per task instead of serially; the output is identical. |
+| `r.MaxImportTextureSize` | 0 | Cap on model-import textures; `0` = unlimited. A texture's own Max Size in its `.mdfmeta` overrides it. |
+| `r.Texture.KeepCpuCopy` | 0 | Keep decoded pixels on the CPU after upload. A texture that needs them opts in itself. |
+| `r.Texture.LODBias.Hdr`, `.Linear`, `.Normal` | 0 | Mip offset per texture group. `-1` on Normal keeps normal maps at full resolution under a tier that drops one mip. |
+| `r.Physics.AutoCollider` | 1 | A freshly placed mesh gets the collider its mesh asks for; `0` places meshes with no collider. |
+
+## Post, display and shading
+
+| Variable | Default | What it does |
+|---|---|---|
+| `r.Color.Temperature` | -1000 | White-balance override in -1 to 1 (cool to warm). Anything below -900 uses the scene's own value. |
+| `r.Color.Tint` | -1000 | White-balance tint override, green to magenta, same sentinel. |
+| `r.AutoExposure.BlackBucketInfluence` | 0.0 | Weight 0 to 1 of pixels darker than the histogram floor in metering. At 0 a black sky or void no longer pulls exposure up. |
+| `r.TSR.Velocity.WeightClampingPixelSpeed` | 1.0 | Output-pixel speed per frame at which the history clamp reaches its full strength. |
+| `r.Upscaler.DeferredRelease` | 1 | Reallocate upscaler history on resize without draining the GPU. |
+| `r.FrameGeneration.AutoHold.EngageRatio` | 1.15 | Frame generation engages once the base frame interval exceeds the refresh period times this. |
+| `r.VRS` | 0 | Variable-rate shading of the G-Buffer from a per-tile rate image (D3D12 Tier 2 or Vulkan fragment shading rate). No effect where the device has none. |
+| `r.VRS.ContrastThreshold` | 0.03 | Tiles below this luminance step shade coarser along that axis. |
+| `r.VRS.MotionThreshold` | 6.0 | Screen motion in pixels per frame above which a tile shades 2x2. |
+| `r.WorldGrid` | 1 | Procedural world grid on grid materials and material-less meshes; `0` is flat base color. |
+| `r.Grid.Spacing` | 0 | Viewport grid minor cell size in world units; `0` uses the scene or editor value. |
+
+## Water and clouds
+
+| Variable | Default | What it does |
+|---|---|---|
+| `r.Water.Wetness` | 1 | Geometry just above the waterline darkens and smooths in the deferred lighting pass. Needs the water info texture. |
+| `r.Water.WetnessBand` | 0.6 | Metres above the waterline the wetness reaches. |
+| `r.Water.WetnessStrength` | 0.45 | Wetness at the waterline: 0 disables, 1 is soaked. |
+| `r.VolumetricClouds.BaseAltitude` | 400 | Bottom of the raymarched layer in world units. |
+| `r.VolumetricClouds.TopAltitude` | 1400 | Top of the layer. |
+| `r.VolumetricClouds.Density` | 0.05 | Extinction per world unit at full coverage. |
+| `r.VolumetricClouds.WindSpeed` | 12 | Wind speed in world units per second. |
+
+See [Volumetric fog and clouds](/docs/rendering/volumetric-fog-and-clouds/) for the cloud workflow.
+
+## Point clouds and splats
+
+These tune the scan layer; see [Gaussian splats](/docs/rendering/gaussian-splats/).
+
+| Variable | Default | What it does |
+|---|---|---|
+| `r.PointCloud.ComputeRaster` | 1 | Rasterize the scan layer in compute where 64-bit buffer atomics exist. `0` always uses the splat draw. |
+| `r.PointCloud.GpuStoreCull` | 1 | Compact live in-view slots and rasterize only those. |
+| `r.PointCloud.LodDistance` | 24 | Past this distance (m) a page keeps only the squared-distance-ratio prefix of its points; `0` keeps every point. |
+| `r.PointCloud.LodMinFraction` | 0.15 | Smallest share of a page's points kept at any distance, 0.01 to 1. |
+| `r.PointCloud.MaxPointSize` | 12 | Largest splat diameter in output pixels, whatever the component asks for. |
+| `r.PointCloud.EDL` | 1 | Eye-dome lighting: darkens a splat by how far its neighbours sit in front, so edges read without light. |
+| `r.PointCloud.EDLRadius` | 1.4 | Eye-dome sample radius in layer pixels. |
+| `r.PointCloud.EDLStrength` | 0.7 | Eye-dome strength; 0 is off. |
+| `r.PointCloud.HoleFill` | 1 | Fill a pixel no splat covered when neighbours on opposite sides were covered on two axes. |
+| `r.PointCloud.Ephemeral.Capacity` | -1 | Points the decaying half of a scan may hold; `0` drops dynamic hits. |
+| `r.PointCloud.Ephemeral.Lifetime` | -1 | Life of an ephemeral point in ticks (60 per second). |
+| `r.PointCloud.GrowSplats` | 0 | Grow Gaussian splats from the accumulated scan on every cloud (a cloud's own Grow Splats overrides for that cloud). |
+| `r.PointCloud.Splats` | 1 | Draw the grown splats; `0` is points only. |
+| `r.PointCloud.Splats.Max` | 65536 | Most splats one cloud draws per frame (nearest kept). |
+
+## Ray tracing
+
+| Variable | Default | What it does |
+|---|---|---|
+| `r.RT.InFrameBuilds` | 1 | Record BLAS and TLAS builds into the frame's command list. Those builds are not compacted. `0` builds synchronously with compaction. |
+| `r.RT.BLASCompaction.Budget` | 8 | Compaction copies per frame; each is a separate GPU submit. |
+| `r.RT.BLASCompaction.MinSaving` | 5 | Skip the copy when it would reclaim less than this percentage. |
+
+## Backends, uploads and device simulation
+
+| Variable | Default | What it does |
+|---|---|---|
+| `r.D3D12.AsyncUploads`, `r.Vulkan.AsyncUploads` | 1 | Create-with-data uploads return without waiting for the GPU. `0` waits for each upload. |
+| `r.D3D12.CopyQueueUploads` | 1 | D3D12 uploads copy on the COPY queue and the direct queue waits on the GPU. |
+| `r.D3D12.AsyncCompute.SyncSubmit`, `r.Vulkan.AsyncCompute.SyncSubmit` | 0 | `1` makes the render thread wait for the whole RHI queue at every async-compute fork, hand-off and join. |
+| `r.AsyncCompute.AvoidAluOverlap` | 1 | Join the async lane before the first ALU-heavy pass (GTAO, ray-traced sun shadow, ray-traced local shadows, MegaLights) instead of at its first consumer, so the lane only overlaps raster-bound work. `0` overlaps until the consumer. Read when the frame graph is built; a change rebuilds it. |
+| `r.Vulkan.ValidationRepeat` | 0 | Log every occurrence of a validation message instead of the first. |
+| `r.PipelineCacheSaveInterval` | 60 | Seconds of pipeline-creation quiet before the Vulkan pipeline cache is flushed mid-session; `0` = only at clean shutdown. |
+| `r.PSOPrecache.AsyncGraph` | 1 | Compile material-graph pipelines on workers; the draw uses the material's fallback pipeline until its own is built. `0` compiles on first use, which hitches. |
+| `r.Metal.MetalFX.Temporal`, `.FrameInterpolation` | 1, 1 | Report the MetalFX temporal scaler and frame interpolation when the device has them. |
+| `r.AutoQuality.ForceVendor`, `.ForceVendorId`, `.ForceDeviceId`, `.ForceDriver` | empty or -1 | Simulate another GPU vendor, PCI ids or driver version to test [device profiles](/docs/rendering/device-profiles/) and the upscaler auto-pick. |
+
+## Related
+
+- [Quality tiers](/docs/rendering/quality-tiers/) for what `-1` resolves to.
+- [GPU debugging](/docs/rendering/gpu-debugging/) for using these switches to bisect a bug.
+- [Console variables](/docs/reference/console-variables/), the generated reference.

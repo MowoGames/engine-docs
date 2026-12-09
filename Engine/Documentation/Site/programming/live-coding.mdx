@@ -4,7 +4,7 @@ description: Recompile changed .cpp files and patch the new function bodies into
 order: 6
 sources:
   - Engine/Source/Platform/Platform/Api/Platform/PlatformLiveCoding.h
-verifiedAt: 8cbffbc82
+verifiedAt: 39f5ff6b6e
 ---
 
 Edit a `.cpp`, press <Kbd>Ctrl+Alt+F11</Kbd> in the editor, and the running process starts calling the new function bodies. Nothing restarts: statics keep their values, objects keep their vtables, and the level and the play session stay where they are. It is the engine's equivalent of Unreal's Live Coding.
@@ -61,3 +61,49 @@ The editor runs the command for you; you can also run it yourself:
 | `--report` | Write a tab-separated report the engine reads |
 
 It exits 0 when it compiled (or nothing changed), 1 on a compile error and 3 when a file was refused.
+
+## A first patch, step by step
+
+<Steps>
+<Step title="Run the editor from a source tree">
+Launch the editor from the `Output/<Platform>/Dev` folder of a checkout whose `mbt` is published (the first `./mbt.cmd` run does that). Open your project and press <Kbd>F5</Kbd> so you can watch the effect in play.
+</Step>
+<Step title="Edit one function body in a .cpp">
+Change a number or a log line inside a function in a `.cpp` file of your game module and save it. Do not touch a header.
+</Step>
+<Step title="Patch">
+Press <Kbd>Ctrl+Alt+F11</Kbd>. The Output Log prints `[LiveCoding] compiling the .cpp files changed since the running binaries were linked...`, and the editor keeps drawing while the compile runs on a worker.
+</Step>
+<Step title="Read the result">
+A successful patch logs `[LiveCoding] done: <n> object(s), <n> function(s) patched, <n> added, <n> static(s) kept`. The next call into your function runs the new body, with the play session and every object as it was. A refusal or a compile error logs the reason under the same `[LiveCoding]` prefix, and nothing was applied.
+</Step>
+</Steps>
+
+## What is safe to change
+
+| You change | Live Coding |
+| --- | --- |
+| A function body in a `.cpp` | Patched |
+| Adding a function to a `.cpp` | Added, and counted in the `added` total |
+| A `static` or global's initial value in the `.cpp` | Not re-run: the live storage keeps the value it has |
+| A header the `.cpp` includes (a member, a virtual, an inline function) | Refused, and the header is named; rebuild or hot-reload the game module |
+| A class defined inside the `.cpp` with a new layout | Not detected, so do not change one |
+| A new `thread_local` | Refused |
+
+If you are unsure whether an edit changes layout, make it in the header anyway and take the rebuild: it is slower, but it cannot corrupt a running object.
+
+## Live Coding and the game module hot reload
+
+They answer different edits. Live Coding is for **function bodies**: instant and in place, with all state kept. The game module hot reload is for **types**: a header change rebuilds the module and swaps it when play stops, so objects of the old layout are never asked to be the new one. A normal session uses both: tune logic with Live Coding and, when you add a field, let the rebuild take it. See [The game module](/docs/programming/game-module/#building-and-hot-reload).
+
+## When a patch does nothing
+
+- **"Not available" in the log.** The binary is not in a source tree (a packaged build), `mbt` was never published, or the platform is not Windows. The log line says which.
+- **Nothing changed.** `mbt livecoding` compiles only `.cpp` files newer than the running binary of their module, so a save that did not change the file's timestamp patches nothing.
+- **A compile is already running.** A second request while one is in flight is ignored and logged; wait for the first.
+- **The game crashed after a patch.** A patch changes code at run time, so treat a crash right after one as suspect: restart, make the same edit with a rebuild, and see whether it still happens. A crash that only appears after patching usually means a layout change slipped past the check.
+- **Release or profile.** Their objects are LLVM bitcode with nothing to patch; use a `dev` or `debug` build for iteration.
+
+## Using it from the command line
+
+The editor runs `mbt livecoding` for you. Running it yourself is useful for a compile-only check of a file, and for tools that apply the report. With `--report out.tsv` it also writes the tab-separated report the engine reads. Exit code 3 means a file was refused, which is the signal to look at the named header and rebuild.

@@ -9,7 +9,7 @@ sources:
   - Engine/Source/Gameplay/AssetSystem/Api/AssetSystem/ImageDecode.h
   - Engine/Source/Core/Core/Api/Core/RenderSceneBvh.h
   - Engine/Source/Gameplay/Game/Api/Scene/RenderSceneIndex.h
-verifiedAt: c351422d7
+verifiedAt: 747c734ac3
 ---
 
 A level the size of the Intel Sponza (2022, with the Curtains and Ivy add-ons: about 10.8 million triangles in 450 submeshes and 80 4K PBR textures) runs on the same renderer as a small one. On a mid-range GPU its frame time is decided by the [quality tier](/docs/rendering/quality-tiers/) and the resolution far more than by the size of the meshes. This page shows where the time goes and what the engine does so the geometry itself stays cheap.
@@ -49,7 +49,7 @@ On Epic and Cinematic, static meshes with an import-built cluster hierarchy draw
 
 - **GPUs without mesh shaders cull on compute.** Metal and Direct3D 11 have no mesh pipeline, so with the meshlet G-buffer on they cull clusters in a compute pass and draw the survivors indirectly (`r.Meshlet.ComputeFallback`). Skinned and masked draws stay on the classic path.
 - **Which defaults are measured.** Whether High should run the meshlet G-buffer, and whether the compute software raster, the meshlet virtual-shadow-map casters and the coarse ray-tracing structures turn on by default, is decided from interleaved A/B frame times on the Sponza and on generated many-light and open-world levels, not assumed. Until a switch has those numbers it stays off by default and can be turned on per project.
-- **The cluster pool grows with the level.** It starts at about 63 MB. When it is full of meshes that are all still on screen, the arena that ran short doubles at the start of the next frame and the meshes come back with their page layouts. It never grows past `r.Meshlet.PoolBudgetMB` (by default a sixteenth of the GPU's memory) and never into the last tenth of the GPU's memory budget, so a level that already fills the card keeps the classic path for what does not fit instead of running out of memory. Before, the pool stopped at 65 536 clusters; the Intel Sponza fit 38 of its 446 meshes.
+- **The cluster pool grows with the level.** It starts at about 63 MB. When it is full of meshes that are all still on screen, the arena that ran short doubles at the start of the next frame and the meshes come back with their page layouts. It never grows past `r.Meshlet.PoolBudgetMB` (by default a sixteenth of the video memory the driver lets the game use, or of the card's dedicated memory where the driver reports no budget) and never into the last tenth of the GPU's memory budget, so a level that already fills the card keeps the classic path for what does not fit instead of running out of memory. A mesh the full pool turns away is not asked about again every frame: it waits one frame, then two, doubling up to 16, and comes back at once when another mesh is released or the pool grows. Before, the pool stopped at 65 536 clusters; the Intel Sponza fit 38 of its 446 meshes.
 - **Page layouts are built on worker threads.** The first frame that draws a mesh used to build its page layout on the render thread; the mesh now draws through the classic path for the frame or two until a worker has it ready.
 
 A synthetic field of 32 unique rocks (4.7 million unique triangles, 18.9 million submitted, the `huge-scene-test` row) at 1920×1080 on the reference RTX 3050, development build, nothing compiling:
@@ -110,11 +110,17 @@ The row judges the still scene, 5 % transform changes, 5 % mesh swaps and the 20
 
 ## Culling what cannot be seen
 
+Scene captures, reflection captures and other secondary views run the same two-phase occlusion cull as the main view, each against its own depth pyramid and its own last frame (`r.GpuCull.SecondaryViews`, default 1, Project Settings > Performance > GPU Culling; 0 culls them by frustum only). Translucency occlusion, instanced-group culling and meshlet occlusion stay on the main view.
+
+The sun's cascades cull their instanced caster runs the same two-phase way, each against a depth pyramid of its own tile, so a dense interior does not draw its contents into the shadow map a roof already covers (`r.GpuCull.ShadowViews`, default 1; see [Shadows](/docs/rendering/shadows/)). Point and spot lights do the same per atlas tile (`r.GpuCull.ShadowViews.LocalLights`), so a lamp in one room of a furnished house does not redraw the rooms behind its walls. The sun's virtual shadow map pages do it per page (`r.GpuCull.ShadowViews.Vsm`).
+
 Beyond the frustum and the depth-pyramid occlusion cull, three cheaper tests drop draws that could not change a pixel:
 
 - **Sub-pixel objects.** A mesh or instance whose bounding sphere covers less than 2 pixels on both axes in the main view is not drawn, and a meshlet cluster is dropped only when it is under half a pixel by its distance from the camera, which keeps it under a pixel even at the corners of a wide view. Shadow views never use this: a sub-pixel caster can still throw a visible shadow. `r.Cull.ScreenSize` turns the 2-pixel test for meshes and instances off; the cluster test follows the cluster level-of-detail projection and has no switch of its own.
 - **Draw Distance.** Every Static Mesh has a **Draw Distance** under Rendering, in world units, measured from the camera to the nearest point of the mesh's bounds. Past it the mesh is dropped from every pass, its shadow included. 0 means unlimited. `r.Cull.DrawDistanceScale` multiplies every mesh's distance, so a quality tier can pull them all in.
 - **The Hi-Z test is tighter.** The occlusion cull projects a mesh's bounding sphere exactly instead of its enclosing box, so it reads a smaller part of the depth pyramid and hides more of what is behind a wall. It always errs on the side of drawing: a sphere that reaches the camera plane is kept.
+
+The depth pyramid follows each view's shape: its longer side is 256 texels by default and its shorter side the power of two nearest the view's aspect, so a 16:9 view gets 256 by 128 and its texels stay close to square. `r.HiZ.Size` (128 to 1024, rounded up to a power of two, read when a renderer starts) changes the longer side, and the renderer logs `[HiZ] NxN pyramid: ... classic draws and ... instances occluded per frame` every 300 frames. To compare sizes, run the same camera path with `r.HiZ.Size 256` and `r.HiZ.Size 512` and compare those two counts against the frame time; a larger pyramid rejects more small occluded objects but costs a larger reduce and readback.
 
 ## The scene's spatial index
 
@@ -137,7 +143,7 @@ To see the numbers for your own level, enable `stat.FrameStats 300` in the conso
 | `r.GpuScene.GeometryPoolGrowth` | 1 | 1 adds a geometry pool when a mesh does not fit; 0 keeps one fixed pool per index width and draws the rest one by one (for comparison) |
 | `r.GpuScene.GeometryPoolBudgetMB` | 0 | Total size of the geometry pools in MB; 0 = an eighth of the GPU's dedicated memory, 256 to 2048 MB |
 | `r.Texture.PackageNativeBc` | 1 | Upload a texture as its block-compressed chain; 0 decodes it and compresses it while it loads |
-| `r.Meshlet.PoolBudgetMB` | 0 | Most VRAM the meshlet cluster pool may grow to, in MB; 0 = a sixteenth of the GPU's dedicated memory, 64 to 1024 MB; 64 or less keeps the starting pool. Growth also stops short of the last tenth of the GPU's memory budget |
+| `r.Meshlet.PoolBudgetMB` | 0 | Most VRAM the meshlet cluster pool may grow to, in MB; 0 = a sixteenth of the GPU's memory budget as the driver reports it (its dedicated memory where it reports none), 64 to 1024 MB; 64 or less keeps the starting pool. Growth also stops short of the last tenth of the GPU's memory budget |
 | `r.Meshlet.AsyncLayouts` | 1 | Build a mesh's meshlet page layout on a worker thread the first time it is drawn; 0 builds it on the render thread (for comparison) |
 | `r.Meshlet.ComputeFallback` | 1 | Meshlet culling on a GPU without mesh shaders (Metal, Direct3D 11): 0 = off, 1 = the batched material runs are culled per cluster by a compute pass and drawn with one indirect draw each, wherever the mesh-shading path is missing; 2 = forced on every GPU (to compare). It only runs where the meshlet G-buffer is on (`r.MeshletGBuffer`, or Epic and up) |
 | `r.Meshlet.SwRaster` | -1 | Rasterize sub-pixel clusters in compute instead of the hardware: 0 = off, 1 = on, -1 = auto (off until the measured rows justify it) |

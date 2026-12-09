@@ -1,0 +1,120 @@
+---
+title: "How-to: save and load progress"
+sidebarTitle: "How-to: save and load"
+description: Save progress in a save-game object and a level in numbered slots from Visual Scripting, and build Continue and New Game buttons.
+order: 15
+sources:
+  - Engine/Source/Gameplay/Game/Api/Game/MSaveStatics.h
+  - Engine/Source/Gameplay/Game/Api/Game/MSaveGame.h
+  - Engine/Source/Gameplay/Game/Api/SaveGame/SaveGame.h
+  - Engine/Source/Gameplay/Game/Api/Game/MGameplayStatics.h
+verifiedAt: 37c95f4067
+---
+
+A game keeps two kinds of memory between sessions. **Progress** is what the player has earned: a name, a level number, the unlocked doors, the settings they chose. **World state** is what a level looks like right now: which crates are broken and where the player stands. They are saved by different nodes into different files, and most games use both. This guide builds a small game that records progress in a save-game object, saves the level in a numbered slot, and offers **Continue** and **New Game** on a menu. The concepts and the C++ side are in [Save games](/docs/gameplay/save-games/).
+
+## Which to use
+
+| You want to remember | Use | Nodes |
+| --- | --- | --- |
+| Values by name: score, a flag, the last level | A save-game object in a named slot | `GetSaveGame`, `SaveGameToSlot`, `LoadGameFromSlot` |
+| Where things in a level are and what changed | World state in a numbered slot | `SaveToSlot`, `LoadFromSlot` |
+
+Both live in the **Save Library**, `MSaveStatics`, in the node reference <Source symbol="MSaveStatics" />.
+
+## Save progress by name
+
+<Steps>
+<Step title="Create the class">
+
+In the Asset Browser, choose **Visual Script Class > Actor** and name it `BP_SaveManager`. Place one in your start level. Open it in the editor.
+
+</Step>
+<Step title="Write a value">
+
+Add a function `SaveProgress` with an Int input `Level`. Call **Get Save Game** with `slotName` `Profile`. It returns the object for that slot: the file read from disk the first time, and a fresh object when nothing was ever saved. Call **Set Int** on it with `key` `level` and `value` `Level`, then **Set String** with `key` `lastScene` and the name of the current scene. Finish with **Save Game To Slot** with `slotName` `Profile`.
+
+</Step>
+<Step title="Read it back">
+
+Add a function `LoadProgress`. Call **Get Save Game** with `slotName` `Profile`, then **Get Int** with `key` `level` and `defaultValue` `1`. The default is what you get on a first run, when the key was never written. Store the result in a variable.
+
+</Step>
+<Step title="Show whether a save exists">
+
+Add a pure function `HasProfile` that returns **Does Save Game Exist** with `slotName` `Profile`. A menu uses it to grey out **Continue**.
+
+</Step>
+</Steps>
+
+`Get Save Game` hands back the same object each time until you reload it, so changes you make to it are kept in memory and written only when you call **Save Game To Slot**. **Load Game From Slot** drops unsaved changes and rereads the file; it returns false when nothing was saved. **Create Save Game** starts a slot over with a fresh object, which is what **New Game** needs.
+
+<Callout type="note">
+
+A value you did not write returns the default you pass to the getter, never an error. That makes adding a value in a later version of the game safe: an older save simply reports the default.
+
+</Callout>
+
+## Save the level
+
+World state records only what changed in the level, against the level as it shipped. Entities opt in with a **PersistentState** component; add it to each crate, door or pickup you want remembered, and tick `persistTransform` and `persistComponents` as needed.
+
+<Steps>
+<Step title="Save to a slot">
+
+Add a graph `SaveLevel`. Call **Save To Slot** with `slot` `1`. It returns true on success. Print the result with **Print String** while you test.
+
+</Step>
+<Step title="Load from the slot">
+
+Add a graph `LoadLevel`. Call **Has Save** with `slot` `1`, branch on it, and on True call **Load From Slot** with `slot` `1`.
+
+</Step>
+</Steps>
+
+Slots 90 and 91 are the engine's autosave and checkpoint slots. Use numbers below them for your own saves, and use **Save Checkpoint** and **Load Checkpoint** (no inputs) to work with the checkpoint slot, or place a checkpoint actor so the game does it for you.
+
+## List slots for a load screen
+
+A load screen shows one row per save. **Get Slot Count** says how many are on disk, and **Get Slot Index At** with an index from 0 gives the slot number in ascending order, or -1 past the end. For each slot number, **Get Slot Scene Name** gives the level it was taken in and **Get Slot Age Seconds** how long ago, or -1 and empty when the slot is unreadable. Put them into a UI collection with **Set Collection Field**, as in [How-to: an inventory screen](/docs/ui/how-to-inventory-screen/). **Delete Slot** removes a slot, its backup and its thumbnail.
+
+## Wire Continue and New Game
+
+In the main menu from [How-to: a main menu](/docs/ui/how-to-main-menu/), add two more buttons with the actions `VisualScript:MenuController.OnContinue` and `VisualScript:MenuController.OnNewGame`, and add the graphs to the controller.
+
+<Steps>
+<Step title="OnContinue">
+
+Call **Does Save Game Exist** with `Profile`, branch on it, and on True call **Get Save Game**, **Get String** `lastScene`, and **Travel To Scene** with that path. After the scene loads, a `BeginPlay` graph calls `LoadLevel`.
+
+</Step>
+<Step title="OnNewGame">
+
+Call **Create Save Game** with `slotName` `Profile` and an empty `className`, **Save Game To Slot**, then **Delete Slot** for slot `1`, and **Travel To Scene** to your first level.
+
+</Step>
+<Step title="Grey out Continue">
+
+Set a binding `has_profile` from the controller with **Set Binding Number** (`1` or `0`), and bind the button's `visibility` with the `bool_to_visibility` converter. See [Animations and data binding](/docs/ui/animations-and-data-binding/).
+
+</Step>
+</Steps>
+
+<Screenshot id="visual-script-howto-save-load-graph" alt="Visual Scripting editor with BP_SaveManager open on the SaveProgress function: Get Save Game with slot Profile feeding Set Int level, Set String lastScene and Save Game To Slot" caption="Saving progress into a named slot." />
+
+## Save at the right moments
+
+- Save progress when something worth keeping happened: a level finished, a setting changed. Not every frame.
+- The engine autosaves the level on a timer and before travelling (`save.AutosaveInterval` and `save.AutosaveOnTravel`; see [Save games](/docs/gameplay/save-games/#autosave)).
+- Saving is a write to disk. A graph that saves many times in one tick still writes each time, so save once at the end.
+
+## Check it
+
+- Run, call `SaveProgress` with 3, stop the game, run again and call `LoadProgress`: the stored level is 3.
+- Move a crate, call `SaveLevel`, move it again, call `LoadLevel`: it is back where you saved it.
+- Delete the `Profile` file to see the first-run defaults. A packaged game writes saves to `.Mowo/Saved/SaveGames` under the per-user folder.
+
+## Related
+
+- [Save games](/docs/gameplay/save-games/) for versioning, migrations and cloud saves.
+- The [Save Library](/docs/visual-scripting/node-reference-gameplay-systems/#save-library) in the node reference.

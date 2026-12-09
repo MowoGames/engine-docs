@@ -6,9 +6,11 @@ sources:
   - Engine/Source/Gameplay/SceneRenderer/Api/Renderer/ShadowAtlasAllocator.h
   - Engine/Source/Gameplay/SceneRenderer/Api/Renderer/LocalVsmPagePool.h
   - Engine/Source/Gameplay/SceneRenderer/Api/Renderer/ShadowTileCache.h
+  - Engine/Source/Gameplay/SceneRenderer/Api/Renderer/ShadowHiZOcclusion.h
+  - Engine/Source/Gameplay/SceneRenderer/Api/Renderer/VsmCasterBounds.h
   - Engine/Source/Gameplay/SceneTypes/Api/SceneTypes/Components/LightComponent.h
   - Engine/Source/Gameplay/SceneTypes/Api/SceneTypes/Components/MeshRendererComponent.h
-verifiedAt: 6967790a0
+verifiedAt: a7ebedf5f
 ---
 
 Mowo layers several shadow techniques. Every tier has cascaded shadow maps for the sun and an atlas for local lights. Higher tiers add soft penumbrae, virtual shadow maps, stochastic shadows for many lights and ray-traced sun shadows. Each layer falls back to the one below it where it cannot answer.
@@ -26,6 +28,7 @@ Mowo layers several shadow techniques. Every tier has cascaded shadow maps for t
 | MegaLights | Local lights past the budget | — | — | — | on | on |
 | Ray-traced sun shadows | Sun | — | — | — | — | on |
 | Cloud shadows | Sun, raymarched clouds | — | — | on | on | on |
+| GI shadow map | Sun, for Global Illumination and ray-traced hits | — | — | on | on | on |
 
 Tier values come from. Contact and capsule shadows are covered on the [Lights](/docs/rendering/lights/#contact-shadows) page.
 
@@ -33,7 +36,7 @@ The main settings are on **Project Settings > Engine > Shadows**, and the player
 
 ## Sun: cascaded shadow maps
 
-The sun (more exactly, the brightest directional light above the horizon; see [Lights](/docs/rendering/lights/#several-directional-lights)) renders into a 2×2 atlas of cascades, one tile per cascade. At Epic and Cinematic the virtual shadow map serves the meshes and the cascades are its fallback and the terrain and foliage authority, so their tiles are 2048 like High's (an 8192 square atlas of 256 MiB became 4096 square and 64 MiB; raise `r.Shadow.Resolution` if terrain shadows need more). The cascade range is `r.Shadow.MaxDistance` (default 150 world units); a scene's World Settings shadow distance overrides it when set. The shadow fades out over the last 15% of the range instead of cutting off.
+The sun (more exactly, the brightest directional light above the horizon; see [Lights](/docs/rendering/lights/#several-directional-lights)) renders into a 2×2 atlas of cascades, one tile per cascade. At Epic and Cinematic the virtual shadow map serves the meshes and the cascades are its fallback and the terrain and foliage authority, so their tiles are 2048 like High's (an 8192 square atlas of 256 MiB became 4096 square and 64 MiB; raise `r.Shadow.Resolution` if terrain shadows need more). The cascade range is `r.Shadow.MaxDistance` (default 150 world units); a scene's World Settings shadow distance overrides it when set. The shadow hands over to the far tail (the distance-field trace below, else unshadowed) across the last 30% of the range, eased, instead of cutting off.
 
 Each cascade is fitted to a bounding sphere and snapped to whole texels, so shadow edges do not crawl as the camera moves (`r.Shadow.StableFit`, default 1). Static casters are cached per cascade and redrawn only when the cascade moves or a static caster in it changes (`r.Shadow.CsmStaticCache`, default 1); each frame then draws only skinned and moving casters on top.
 
@@ -43,9 +46,33 @@ Each cascade is fitted to a bounding sphere and snapped to whole texels, so shad
 | `r.Shadow.Cascades` | tier | Cascades rendered, 1 to 4 |
 | `r.Shadow.MaxDistance` | 150 | Sun shadow range in world units |
 | `r.Shadow.CsmStaticCache` | 1 | Cache static casters per cascade |
-| `r.Shadow.CascadeDither` | 1 | With a temporal resolve (TAA or an upscaler), the 15% transition band picks one of the two cascades per pixel by noise instead of evaluating both and blending: half the filter taps for the same averaged result. 0 always blends |
+| `r.Shadow.CascadeDither` | 1 | With a temporal resolve (TAA or an upscaler), the cascade-to-cascade transition band picks one of the two cascades per pixel by noise instead of evaluating both and blending: half the filter taps for the same averaged result. 0 always blends |
 
 The soft penumbra is clamped to the same width in world space in every cascade, so it no longer steps at a cascade seam.
+
+### Occlusion culling for the cascades
+
+A caster that lies wholly behind what a cascade already holds, seen from the sun (a crate under a roof, furniture inside a closed building), cannot change a single texel of it. Each cascade keeps a small depth pyramid of its own tile, and the GPU caster cull drops such casters in two phases, like the camera's occlusion cull: first against last frame's pyramid, then, after that draw, everything it held back is tested again against a pyramid rebuilt from the tile as it now stands, and what is not hidden draws into the same tile. A caster that a moving object uncovers therefore still casts in the frame it is uncovered (`r.GpuCull.ShadowViews`, default 1, Project Settings > Performance > GPU Culling; 0 culls the cascades by frustum only).
+
+Only the GPU-culled instanced caster runs (`r.GpuScene.ShadowRuns`) take this cull, and only in a cascade that draws them into its main tile that frame. A cascade refreshing its static cache draws every caster, because the cache outlives whatever hid them. `r.HiZ.LogOcclusion 1` logs how many caster-cascade pairs were held back and how many of those drew after the rebuild.
+
+### Far cascades hold still
+
+A cascade fitted to the camera's view slice gets a new matrix with every step and turn of the camera, and a sun that moves with the time of day changes it every frame, so the cache above redrew the far cascades over and over. From the third cascade on (`r.Shadow.FarCascade.First`, default 2) the matrix is instead fitted to a sphere around the camera and held, snapped to whole texels, until the camera has moved `r.Shadow.FarCascade.Reanchor` (default 10%) of the cascade's range or the sun has moved `r.Shadow.FarCascade.SunAngle` degrees (default 0.25). Only then is the cascade refitted and redrawn whole. Between refits a static caster that moves redraws only the sixteenth-parts (a 4 by 4 grid) of the cascade it touches, `r.Shadow.FarCascade.TilesPerFrame` (default 4) a frame in round-robin order, and the rest of the cached cascade stays. The held sphere is larger than the view slice it replaced, so a far cascade's texels are up to twice as coarse; raise `r.Shadow.Resolution` or set `r.Shadow.FarCascade.Hold 0` to fit every cascade to its slice again.
+
+| cvar | Default | Meaning |
+|---|---|---|
+| `r.Shadow.FarCascade.Hold` | 1 | Hold the far cascades on a camera-centred matrix |
+| `r.Shadow.FarCascade.First` | 2 | First cascade the hold applies to |
+| `r.Shadow.FarCascade.SunAngle` | 0.25 | Degrees the sun may move before a held cascade is refitted |
+| `r.Shadow.FarCascade.Reanchor` | 0.1 | Fraction of the cascade's range the camera may move before a refit |
+| `r.Shadow.FarCascade.TilesPerFrame` | 4 | Tiles of a held cascade redrawn each frame after a caster changed |
+
+### GI shadow map
+
+The cascades and the virtual map are fitted to what the camera sees, and a caster hidden from the camera (behind a wall, or behind the player) never reaches them. A Global Illumination ray that hits a surface behind that wall then lights it with a sun the wall blocks. From High up the sun also keeps a separate GI shadow map: a 1024 by 1024 orthographic depth around the camera (`r.Shadow.GiMap.Extent`, default 128 world units across) that holds every caster the scene submitted, whatever the camera sees. It is not for screen pixels; Global Illumination and ray-traced hits sample it through `Shadow/GiShadowMap.hlsli`.
+
+The map is redrawn a slice at a time: sixteen slices, `r.Shadow.GiMap.SlicesPerFrame` (default 1) a frame, and a slice is drawn only when a caster inside it changed, so a static scene costs nothing and a changed one is complete within 16 frames. Skinned and moving casters and terrain redraw their slice on every visit. The map holds still until the sun has moved `r.Shadow.GiMap.SunAngle` degrees (default 0.25) or the camera `r.Shadow.GiMap.Reanchor` (default 20%) of the half extent, and is then redrawn whole in one frame. A point outside the map's square answers shadowed, because a hit it cannot judge is better dark than lit. GPU foliage and voxel chunks are not drawn into it. `r.Shadow.GiMap` is `-1` (the tier value), `0` or `1`.
 
 ## Local lights
 
@@ -61,13 +88,17 @@ A light keeps its tiles from frame to frame: another light entering, leaving or 
 
 When a skinned or dynamic-body caster is in the scene, the atlas also gets a second layer (`r.Shadow.LocalAtlas.TwoLayer`, default 1): a static-depth atlas of the same size, allocated only then. A tile under a moving character restores its kept static depth and redraws just the moving casters instead of every caster in the tile. The layer stays for `r.Shadow.LocalAtlas.TwoLayerHoldFrames` (180) frames after the last dynamic caster leaves, so a character stepping in and out does not rebuild the atlas each time.
 
+A light's instanced casters are culled per view on the GPU (`r.GpuScene.LocalShadowRuns`, default 1): each tile that redraws gets its own frustum cull, so a spot light or one cube face draws only the members it reaches, and adjacent instanced groups of one material share one indirect draw per view, like the sun's cascades. Cutout groups join under `r.GpuScene.ShadowRuns.Masked`; skinned casters, graph (WPO) casters and groups not resident in a geometry pool keep their own draws. Set `r.GpuScene.LocalShadowRuns 0` to draw every member of every instanced group into every view (the A/B path). Virtual pages (Epic and up) do not use it, and a scene whose instance count times the redrawn views passes 262 143 slots culls the first views that fit and draws the rest the old way.
+
+Those per-view culls also take the cascades' two-phase occlusion cull (`r.GpuCull.ShadowViews.LocalLights`, default 1, under `r.GpuCull.ShadowViews`): every tile that redraws keeps a depth pyramid of itself, a caster wholly behind what the tile held last time it drew is held back, and after the tile's draw everything held back is tested again against the tile as it now stands and draws if nothing hides it. A light whose tiles move to another place in the atlas keeps its pyramids, because they follow the light and face, not the position. A light new to the atlas culls by frustum only until its first draw. While the two-layer atlas is active the cull is off: the instanced casters then draw into the kept static layer, and a caster held back behind a moving character would stay missing from it after the character walked away.
+
 ### Bias
 
 Local lights bias like the sun. The receiver is pushed off its surface along the normal by the shadow texel size at its depth, more on grazing surfaces, and every filter tap is biased by the receiver plane's rise over its offset, in linear depth. **Shadow Bias Scale** scales that model (1 is the default); it is no longer an offset in projected depth, so values tuned for the old behaviour may want a second look.
 
 ### Epic and up: virtual pages
 
-At Epic and Cinematic each local shadow view is a sparse virtual map of 128-texel pages (`r.Shadow.Local.Virtual`). Only pages under a receiver the camera can see are resident, and they stay resident until their light or casters change. A second layer keeps each page's static depth, so a page under a moving character redraws only the moving caster (`r.Shadow.Local.Virtual.TwoLayer`). `r.Shadow.Local.VirtualMaxPages` (default 16, 2048 texels) bounds the largest map. Set `r.Shadow.Local.Virtual 0` to use the atlas at any tier.
+At Epic and Cinematic each local shadow view is a sparse virtual map of 128-texel pages (`r.Shadow.Local.Virtual`). Only pages under a receiver the camera can see are resident, and they stay resident until their light or casters change. A second layer keeps each page's static depth, so a page under a moving character redraws only the moving caster (`r.Shadow.Local.Virtual.TwoLayer`). `r.Shadow.Local.VirtualMaxPages` (default 16, 2048 texels) bounds the largest map. A map keeps its resolution until the light's size on screen has moved about a fifth past the next step, so a light at a boundary does not redraw its pages every frame. When the visible pages outgrow the pool the largest maps drop a level, and a dropped map gets its level back only once a quarter of the pool is free, one map per frame. At most `r.Shadow.Local.Virtual.MaxPageRenders` pages (default 256, 0 = no limit) are drawn in one frame, the most important lights first; after a camera cut in a scene with hundreds of shadowed lights the rest fill in over the next frames, sampling as lit until they do. Set `r.Shadow.Local.Virtual 0` to use the atlas at any tier.
 
 ## Per-light shadow settings
 
@@ -89,6 +120,8 @@ From High up, shadows use percentage-closer soft shadows: sharp where the occlud
 
 A size of 0, or `r.Shadow.Soft 0`, restores the fixed filter kernel. The penumbra is capped in shadow-map texels by `r.Shadow.MaxPenumbraTexels`; `r.Shadow.BlockerSamples` and `r.Shadow.FilterSamples` set the tap counts.
 
+The sun's filter disk is rotated per pixel so its taps do not line up into bands. On a still camera the rotation changes every frame and temporal anti-aliasing averages the frames into a smooth edge. While the camera moves, and for eight frames after it stops, the rotation is instead tied to the cascade's texel grid in the world, so the same surface point keeps the same rotation and the penumbra holds still without needing frame history. Without a temporal resolve the grid-tied rotation is always used.
+
 ### Give the sun a soft shadow
 
 <Steps>
@@ -109,27 +142,40 @@ If very distant occluders still look sharp, the penumbra is hitting `r.Shadow.Ma
 
 At Epic and up the sun also renders into a virtual shadow map: a clipmap of camera-anchored levels over a shared page pool. Only pages under visible receivers get memory, static casters render once into cached pages, and moving or skinned casters re-render their pages. The resolve traces several short rays across the sun's disc through the map for soft, contact-hardening shadows (`r.VSM.SmrtRays`).
 
-Where virtual pages cover a pixel, they decide the sun shadow. Where they do not (an unmapped or stale page, past the coarsest level), the cascades answer. At most `r.VSM.PageBudget` pages are redrawn per frame, so a sun move never hitches; stale pages show the cascade shadow until they are redrawn.
+Where virtual pages cover a pixel, they decide the sun shadow. A pixel whose page is missing, stale or waiting its turn reads the first coarser clipmap level that has a clean page, which the mark keeps resident under every visible receiver, so the fallback is a softer virtual shadow, not the cascades. When no level has a clean page, a page that is stale only because a caster moved still serves its previous depth: the moved caster's shadow trails by the frames the page waits for its redraw, instead of the pixel switching to the cascades. A page that was never drawn, or whose depth belongs to an earlier sun direction or to the region before the clipmap scrolled, is never read. Only those pixels, and pixels past the coarsest level, take the cascades.
+
+Which casters moved is worked out on the GPU. Each frame the renderer uploads every caster's bounds (its bounding sphere, its box and how it is turned), and only the bounds that changed. The GPU compares them with the bounds the cached pages were last drawn for, and marks the pages under a caster that moved, appeared, was removed or stopped casting shadows. A caster has to move more than `r.VSM.CasterMoveThreshold` world units before its pages are redrawn (default 0: any change counts). The distance is measured from where the pages were last drawn, not from the previous frame, so a caster drifting slowly still gets its pages redrawn once the drift adds up. Turning a caster in place counts as moving, because points on its bounding sphere move. Skinned casters are redrawn every frame whatever the threshold.
+
+A page that redraws skips the casters wholly behind the depth it held the last time it was drawn, in the same two phases as the cascades (`r.GpuCull.ShadowViews.Vsm`, default 1, under `r.GpuCull.ShadowViews`): after the page's draw, everything it held back is tested again against what the page now holds and drawn into it if nothing there hides it, so a caster a moving object uncovers still casts that frame. The test is per page: one texel of the page that no caster reached keeps every caster drawing there. A page's kept depth is forgotten when the sun moves or the clipmap scrolls another region onto it. The second phase records each caster's draw a second time, most of them empty. Where the device has count draws (D3D12 and most Vulkan devices) each of those draws takes its count from the second test, so an empty one is skipped on the GPU; elsewhere the empty draws still run, and `r.GpuCull.ShadowViews.Vsm 0` is the switch if they cost more than the culled casters save.
+
+At most `r.VSM.PageBudget` pages are redrawn per frame, so a sun move never hitches. The pages the budget redraws are not arbitrary (`r.VSM.PagePriority`): newly mapped pages of the coarse levels render regardless of the budget (up to 384 a frame, counted inside the 1024-page ceiling), and the rest go coarsest level first, so what waits is the finest detail. Receivers near a page edge also request the neighbouring pages, because the resolve's rays and normal bias cross the edge there.
+
+The resolve marches `r.VSM.SmrtRays` rays of `r.VSM.SmrtSamples` samples (8 by default) across the sun's disc. The search distance (`r.VSM.SmrtRayLength`, 16 world units at the camera) grows with the receiver's distance, up to four times, because a distant pixel's texel is coarse and its penumbra wide. Each tap is dithered by up to half a texel and each ray's occlusion ramps in over one depth bias, so a point-sampled page does not stair-step the edge.
+
+Before lighting reads it, the resolved shadow is averaged over each pixel's 3 by 3 neighbours on the same surface (`r.VSM.Denoise`, default 1). The rays' per-pixel noise is spread evenly over any such block, so every frame on its own has a smooth penumbra and shadows do not shimmer while the camera moves. Neighbours across a depth step or facing another way are left out, so contact shadows stay sharp at the caster's edge. Set it to 0 to compare against the unfiltered resolve.
+
+Each clipmap level has twice the texel size of the one before. Over the last part of a level's range (the outer 0.3 of a level, from about 81% of the distance or pixel size where the next level takes over) pixels pick the coarser level at random with a probability that rises to 1 at the boundary, and the filter above turns that into a cross-fade, so there is no line where the shadow changes resolution as the camera moves. Cascade transitions already cross-fade over the last 15% of each split (`r.Shadow.CascadeDither`).
 
 <Callout type="note">
-GPU foliage and terrain are not drawn into virtual pages, so their shadows come from the cascades. Once the virtual map is steady, the cascades draw only terrain and GPU foliage (`r.VSM.CsmCasters`).
+GPU foliage and terrain are not drawn into virtual pages, so their shadows come from the cascades. Once the virtual map is steady, the cascades draw only terrain and GPU foliage (`r.VSM.CsmCasters`, default `-1`). Steady is decided on this frame's clipmap: a sun move or depth re-anchor that would flood the pages, a scroll of more than one page row on any level, and any deferred or failed page (including those two frames back) keep the cascades drawing meshes for the next 30 frames, so a page the pool cannot serve is covered by a cascade that still holds the meshes. Where the clipmap's coarsest level reaches less far than the shadow range, the cascades keep their meshes for as long as that is so (released only once the reach exceeds the range by 20%), so the region the pages cannot cover does not pop in while the camera moves and vanish when the hold lapses. The cascade static cache is kept across those switches: only the main tile is redrawn when the meshes return.
 </Callout>
 
 `r.VSM` forces the layer on (`1`) or off (`0`) at any tier; `-1` follows the tier.
 
 Static meshes with an import-built cluster hierarchy can render into the virtual map through the mesh-shading caster (`r.Meshlet.VsmCasters`, off by default). Each clipmap level cuts the hierarchy at its own texel density and culls clusters against the page it draws, so a distant level carries coarser casters than the near one. Masked, double-sided, skinned and instanced casters keep the classic draw. The switch is off until frame-time measurements show it paying for itself; the shadow it casts matches the classic caster's.
 
-The clipmap adds `r.VSM.Clipmap.ExtraLevels` (default 1) levels past the one that covers `r.Shadow.MaxDistance`, so meshes keep casting shadows beyond the cascades. The coarsest `r.VSM.CoarseLevels` levels (default 2) keep a block of `r.VSM.CoarseBlockPages` pages (default 12) around the camera mapped even where no opaque pixel needs them, so volumetric fog and translucent surfaces in the open air get the virtual map's shadows instead of the mesh-less cascades. Beyond that block the cascades still answer.
+The clipmap adds `r.VSM.Clipmap.ExtraLevels` (default 1) levels past the one that covers `r.Shadow.MaxDistance`, so meshes keep casting shadows beyond the cascades. The coarsest `r.VSM.CoarseLevels` levels (default 2) keep a block of `r.VSM.CoarseBlockPages` pages (default 12) around the camera mapped even where no opaque pixel needs them, so volumetric fog and translucent surfaces in the open air get the virtual map's shadows instead of the mesh-less cascades. Every visible receiver also requests its page at those coarse levels, so a missing fine page always has a coarser virtual page to fall back to. Beyond the coarsest level the cascades still answer.
 
 ## SDF far shadows
 
-Past the cascade range, the sun does not fall back to fully lit from Medium up. It cone-traces the distance field toward the sun, using the light's Source Angle as the cone (`r.Shadow.SdfFar`, `r.Shadow.SdfFarSteps`). The distance field is centred on the camera and covers a limited range, so this helps most in dense interiors and scenes with a short shadow distance.
+Past the cascade range, the sun does not fall back to fully lit from Medium up. It cone-traces the distance field toward the sun, using the light's Source Angle as the cone (`r.Shadow.SdfFar`, `r.Shadow.SdfFarSteps`). The distance field is centred on the camera and covers a limited range, so this helps most in dense interiors and scenes with a short shadow distance. With the virtual shadow map on, the clipmap's coarser levels keep serving the pixel through the handoff band, and the trace starts at a fixed offset unless a temporal resolve is running, in which case the dithered start is hashed from the surface's world cell rather than the pixel and frame, so distant surfaces neither twinkle with the camera still nor slide through a screen-space pattern while it moves. The cascade-to-cascade band pick uses the same world-cell hash. Each cascade's bounding sphere is derived from the field of view, aspect and split distances, not from frustum corners transformed through the absolute view-projection, so far from the world origin a cascade does not rescale from one frame to the next.
 
 ## Ray-traced sun shadows
 
-At Cinematic, a pre-pass casts `r.RTShadows.Samples` rays per pixel inside the sun's disc through the ray-tracing scene and accumulates them over frames. The lighting reads the result instead of the cascade and virtual-map lookup, so contact shadows are exact with no cascade seams and no bias to tune. Past the cascade fade the result is combined with the SDF far shadow.
+At Cinematic, a pre-pass casts `r.RTShadows.Samples` rays per pixel inside the sun's disc through the ray-tracing scene and accumulates them over frames. The lighting reads the result instead of the cascade and virtual-map lookup, so contact shadows are exact with no cascade seams and no bias to tune. Past the cascade fade the result is combined with the SDF far shadow. Because the traced mask is the sun shadow, the raster cascades keep at most `r.Shadow.RtSunCascades` tiles (default 2, over the same range) and serve only fog, translucency and the far tail. Translucent surfaces such as glass are not in the traced mask, so the cascades are their whole sun shadow: while a view draws any translucent surface it keeps the tier's full cascade count, which keeps sun highlights on glass from crawling under foliage.
 
 - It needs ray query. On D3D12 and Vulkan it uses a ray-tracing pipeline whose hit groups alpha-test masked casters exactly; on Metal it uses an inline ray query.
+- The traced mask is smoothed by a small spatial filter that stops at depth and normal edges, so a lit wall does not bleed onto the floor along their junction.
 - It runs on the primary view only; secondary editor views keep the cascades.
 - Force it on another tier with `r.RTShadows 1`.
 
@@ -185,7 +231,7 @@ Raymarched clouds (Epic and up; lower tiers draw a 2.5D cloud plane) build a sun
 
 ## Casters and receivers
 
-The mesh's **Cast Shadows** toggle decides whether it casts in every shadow system. A mesh past its **Draw Distance** drops out of the shadow passes too, so its shadow goes with it. Alpha-masked cutouts cast through their mask. Alpha-blended meshes with Cast Shadows on cast a partial, dithered shadow in proportion to their opacity (`r.Shadow.Translucent`, default 1). A mesh with **Receive Shadows** off skips every shadow term on its pixels.
+The mesh's **Cast Shadows** toggle decides whether it casts in every shadow system. A mesh past its **Draw Distance** drops out of the shadow passes too, so its shadow goes with it. Alpha-masked cutouts cast through their mask, and the directional sun culls them on the GPU like opaque casters: adjacent instanced groups of one material share one indirect draw per cascade that binds the material once (`r.GpuScene.ShadowRuns.Masked`, default 1; 0 draws each cutout group on its own, and `r.GpuScene.ShadowRuns` 0 turns every caster run off). Alpha-blended meshes with Cast Shadows on cast a partial, dithered shadow in proportion to their opacity (`r.Shadow.Translucent`, default 1). A mesh with **Receive Shadows** off skips every shadow term on its pixels.
 
 Translucent surfaces and water receive the same shadows as opaque ones: the sun's cascades with soft shadows, the virtual shadow map where it covers them, SDF far shadows, cloud shadows, and the local shadow of every point, spot and Rect light. MegaLights shades opaque pixels only, so a light it manages shadows a translucent surface with a short screen-space ray (up to 4 m) instead.
 

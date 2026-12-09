@@ -1,0 +1,116 @@
+---
+title: How to optimize a scene
+description: Find out whether a scene is CPU or GPU bound, find the pass or the content that costs the frame, and fix it with the tools the renderer gives you.
+order: 25
+sources:
+  - Engine/Documentation/Generated/console.json
+  - Engine/Source/RHI/RHI/Api/RHI/GpuCapture.h
+  - Engine/Source/RHI/RHI/Api/RHI/GpuTextureDump.h
+verifiedAt: 37c95f4067
+---
+
+Optimizing is a loop: measure, change one thing, measure again. This page gives the loop for a Mowo scene: decide which side of the frame is slow, find what the slow side spends its time on, then pick the fix that matches. Do not start by lowering settings at random; the quickest wins are usually one heavy light, one material or one mesh that is far more expensive than the rest.
+
+## 1. Pick a test and a target
+
+Choose a camera position that is slow and always return to it. A fixed spot gives numbers you can compare after every change. Decide the frame time you need: 16.6 ms for 60 fps, 33.3 ms for 30 fps. Measure in a `dev` or `profile` build, not `debug`; debug builds are not representative. In the editor the numbers also include the editor's own work, so confirm the final numbers in a standalone game.
+
+Judge at the [quality tier](/docs/rendering/quality-tiers/) and resolution your players will use. A scene that is fine at High can be over budget at Epic, and the cost of most passes scales with resolution.
+
+## 2. CPU or GPU bound
+
+Open the console and run `stat unit` (also covered in [Profiling](/docs/programming/profiling/)). It shows these rows:
+
+| Row | Meaning |
+|---|---|
+| `frame` | The whole loop iteration |
+| `game` | Gameplay, systems and the scene update |
+| `draw` | Everything after the update: recording, submission and present |
+| `rhi` | Frame setup before the update |
+| `gpu` | GPU time of the last resolved frame; `n/a` when the backend has no timers |
+
+- If `gpu` is close to `frame`, you are **GPU bound**. Go to step 3.
+- If `game` or `draw` is close to `frame` and `gpu` is well below it, you are **CPU bound**. Go to step 4.
+- `stat unitgraph` plots the last 240 frames of these rows, which is how you see a spike that a number hides. `stat hitches` counts frames past 1.5, 2 and 4 times the budget.
+
+Lowering the resolution is the fastest test: set `r.RenderScale` to 0.5. If the frame time barely moves, the scene is CPU bound.
+
+## 3. GPU bound: find the expensive pass
+
+<Steps>
+<Step title="Read the per-pass times">
+Run `stat gpu`. It shows the GPU time of each pass from the last resolved frame, so the top lines are where the frame goes. For a log you can scroll or diff, run `stat.FrameStats 300`: every 300 frames the log lists the CPU frame, the GPU frame and every GPU pass with its time. The Profiler's **Frame Timeline** shows the same passes for a recorded frame; see [Profiler](/docs/editor/profiler/).
+</Step>
+<Step title="Match the pass to a feature">
+Shadow passes mean shadows (step 3a), `GI_*` passes mean [Global Illumination](/docs/rendering/global-illumination/), the G-Buffer fill means geometry and materials, and the post passes are the [post chain](/docs/rendering/post-processing-and-volumes/#the-post-chain).
+</Step>
+<Step title="Confirm with a view mode">
+Use a view mode that draws the cost as color: **Shader Complexity** for expensive materials, **Overdraw** for stacked transparent layers, **Light Complexity** and **Shadow Light Complexity** for lights, **Meshlet Clusters** for geometry. The [debug views](/docs/rendering/debug-views/) page lists every one.
+</Step>
+</Steps>
+
+### 3a. Shadows and lights
+
+- Lights that cast shadows are the biggest per-light cost. Turn off **Cast Shadows** on small and accent lights, and shrink every light's **Radius** to what it needs. **Shadow Light Complexity** shows where many shadow casters pile up.
+- Many lamps: from Epic up, [MegaLights](/docs/rendering/shadows/#many-shadowed-lights-megalights) handles hundreds of shadowed lights.
+- The sun's cascades cost per shadow-casting object. Lower the shadow distance, or cut the number of casters with their **Cast Shadows** setting; see [Casters and receivers](/docs/rendering/shadows/#casters-and-receivers).
+- A foliage scene pays for grass shadows; `r.Foliage.ShadowCascades` sets how many cascades grass casts into, and `0` turns grass shadows off.
+
+### 3b. Global Illumination and reflections
+
+- The screen-probe passes are the largest single cost of a Global Illumination frame. Dynamic resolution (step 5) lowers their trace density before it lowers the resolution.
+- For ray budgets and the surface cache, the tier values are the right start: [Quality tiers](/docs/rendering/quality-tiers/) lists what each tier carries, and the [console variable guide](/docs/rendering/cvar-guide/#global-illumination) lists the knobs behind them.
+- Low machines can use a baked field instead: [Bake a fallback for Low](/docs/rendering/global-illumination/#bake-a-fallback-for-low).
+
+### 3c. Materials
+
+- **Shader Complexity** adds each draw's estimated pixel cost to every pixel it covers. Red areas are materials worth simplifying: fewer texture samples, a cheaper shading model, no parallax, no Custom HLSL loops.
+- Translucent layers (glass, particles, foliage cards with blending) are cost per covered pixel and stack. The **Overdraw** view shows the stacking. Where a surface can be cut out, use a Masked blend mode and not Translucent. A translucent material can draw at reduced resolution; see [Reduced-resolution translucency](/docs/rendering/post-processing-and-volumes/#reduced-resolution-translucency).
+- The Material Editor's Stats page shows the shader estimate while you edit: [Materials](/docs/rendering/materials/).
+
+### 3d. Post-processing
+
+Each post effect has a time budget per tier. Turn on **GPU Budgets** on the **Post Processing** page, then open **Post-Effect Budgets** from the viewport's stat overlays menu (or run `stat postbudget`) to see each effect's cost against its budget. See [GPU budgets per effect](/docs/rendering/post-processing-and-volumes/#gpu-budgets-per-effect). Depth of field, motion blur and the bloom chain are the usual candidates.
+
+## 4. CPU bound: find the busy side
+
+The Profiler splits a frame into one track per thread (game, render, RHI, GPU and task workers); a long game-thread bar is gameplay and the scene update, a long render-thread bar is draw recording.
+
+- **Too many draws.** Identical static meshes with the same material are merged by instancing (`r.AutoInstancing`); share materials and meshes across props so they can be. The GPU-driven path (`r.GpuDrivenCull`) culls on the GPU and draws indirectly. See [Large scenes](/docs/rendering/large-scenes/#many-small-meshes) for measured costs of thousands of small meshes.
+- **Draw Distance.** Every Static Mesh has a **Draw Distance** under Rendering; past it the mesh is dropped from every pass, its shadow included. Set it on small props so distant clutter is not submitted. `r.Cull.DrawDistanceScale` multiplies every mesh's distance, which is how a tier pulls them all in.
+- **Level of detail.** Meshes with LODs draw fewer triangles at a distance; `r.LOD1Coverage` and `r.LOD2Coverage` set the screen-coverage thresholds (-1 follows the tier). The **LOD Coloration** view shows which level each draw uses. See [Mesh LODs and impostors](/docs/rendering/mesh-lods-and-impostors/).
+- **Dense meshes.** From Epic, [Virtualized Geometry](/docs/rendering/virtual-geometry/) draws very dense meshes by cluster; **Meshlet Clusters** shows which meshes use it and which fall back to classic draws (flat grey).
+- **Skinned characters.** Each is animated and skinned every frame it is visible. See [Skinned mesh rendering](/docs/rendering/skinned-mesh-rendering/).
+- **Check the A/B switches.** The [console variable guide](/docs/rendering/cvar-guide/#gpu-scene-and-draw-submission) lists the submission-path switches (GPU scene slots, plan caching, parallel recording). They are on by default; if you suspect one, set it to 0 and compare.
+
+## 5. Let the game adapt
+
+Optimizing content comes first, but a shipped game should also adapt to the machine.
+
+- **Dynamic resolution** steers the render scale to a GPU frame-time target. `r.DynamicRes` defaults to -1, which turns it on in the shipped game. `r.DynamicRes.TargetMs` (16.6) is the target, and `r.DynamicRes.MinScale` (0.75) and `r.DynamicRes.MaxScale` (1.0) bound it. When Global Illumination uses screen probes, the controller lowers the probe trace density first (`r.DynamicRes.GI`, on). Details: [Dynamic resolution](/docs/rendering/quality-tiers/#dynamic-resolution).
+- **Upscaling** renders at a lower resolution and reconstructs. See [Upscaling and anti-aliasing](/docs/rendering/upscaling-and-anti-aliasing/).
+- **Quality tiers and device profiles** pick settings per machine: [Quality tiers](/docs/rendering/quality-tiers/) and [Device profiles](/docs/rendering/device-profiles/).
+- **Budgets.** The [Mowo Render Budget Governor](/docs/technology/render-budget-governor/) (MRBG) measures every frame and moves quality settings to hold the target frame rate.
+
+## 6. Memory
+
+A scene that runs out of video memory slows down long before it fails. The **Streaming and Residency** window (**Window**, then **Streaming & Residency**) compares the texture pool, device memory and the meshlet pool with their budgets and ranks textures by how far their resident mip is below the one the view wants. The Profiler's Memory Viewer lists GPU allocations. `r.GpuMemory.Dump [N]` logs the totals by kind and the N largest assets and allocations. In the Profiler's Memory Viewer and in the dump, the largest items are almost always textures: check the **Texel Density** and **Texture Mip Level** views, lower a texture's **Max Size**, or set `r.MaxImportTextureSize` as a default cap for model-import textures. Block compression is on by default for imported textures (`r.BcModelTextures`).
+
+## 7. Capture one frame
+
+When the numbers do not explain it, capture the GPU frame and read it in a tool: `gpu.Capture` captures the next frame with RenderDoc, PIX or Xcode, whichever is available. `gpu.DumpTexture <name>` writes one intermediate to disk without any tool. See [GPU debugging](/docs/rendering/gpu-debugging/).
+
+## A short checklist
+
+1. Same camera, same tier, same resolution for every measurement.
+2. `stat unit` decides CPU or GPU.
+3. `stat gpu` names the pass; a view mode shows the content behind it.
+4. Fix the most expensive thing, then measure again.
+5. Re-check on the lowest tier you support.
+
+## Related
+
+- [Large scenes](/docs/rendering/large-scenes/)
+- [Quality tiers](/docs/rendering/quality-tiers/)
+- [Profiling](/docs/programming/profiling/) and the [Profiler](/docs/editor/profiler/)
+- [Console variable guide](/docs/rendering/cvar-guide/)

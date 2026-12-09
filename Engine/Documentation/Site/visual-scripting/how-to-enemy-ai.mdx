@@ -1,0 +1,148 @@
+---
+title: "How-to: a chasing enemy"
+sidebarTitle: "How-to: enemy AI"
+description: Build an enemy that waits until the player is close, chases along the navigation mesh with AI Move To, hits when in reach, and stops when it dies.
+order: 14
+sources:
+  - Engine/Source/Gameplay/Game/Api/Game/MTimerStatics.h
+  - Engine/Source/Gameplay/Game/Api/Game/MGameplayStatics.h
+  - Engine/Source/Gameplay/Game/Api/Game/AVisualScriptCharacter.h
+  - Engine/Source/Gameplay/VisualScripting/Api/VisualScripting/VisualScriptAsync.h
+  - Engine/Source/Simulation/AINavigation/Api/AINavigation/NavAgentComponent.h
+verifiedAt: 37c95f4067
+---
+
+This guide builds `BP_Enemy`, a character that stands still until the player comes within 12 metres, then runs at the player along the navigation mesh, and when it gets within reach hits the player once a second until one of them dies. It uses a component slot, a timer that drives a "think" graph, the **AI Move To** async action and **Apply Damage**. It does not use a behavior tree. For anything with more than three or four behaviours, move to [Behavior trees and State Trees](/docs/gameplay/ai/) and reuse these nodes.
+
+## Before you start
+
+- A level with a floor, a player and a baked navigation mesh. Without a mesh **AI Move To** takes **On Failed** at once. See [Navigation](/docs/gameplay/navigation/).
+- A player that can take damage. A Visual Scripting Character class with an `AnyDamage` graph does, as does any character; see [How-to: a HUD with Visual Scripting](/docs/visual-scripting/how-to-hud/).
+
+## Create the enemy
+
+<Steps>
+<Step title="Create the class">
+
+In the Asset Browser, choose **Visual Script Class > Character** and name it `BP_Enemy`. A Character parent brings health, a capsule and movement, and `IsDead` and `TakeDamage` for other graphs to call.
+
+</Step>
+<Step title="Add the navigation agent">
+
+Click **+** in the **My Visual Script** header and add a **NavAgent** component. The editor switches to the class layout. Select the slot and set `speed` to `4.5` and `stoppingDistance` to `1.5`: the enemy counts as arrived when it is within a metre and a half. See [Component slots](/docs/visual-scripting/classes-and-inheritance/#component-slots).
+
+</Step>
+<Step title="Add the variables">
+
+In **Variables**, add:
+
+- `SightRange` (Float, default `12`, **Instance Editable** on)
+- `AttackRange` (Float, default `2`)
+- `AttackDamage` (Float, default `10`, **Instance Editable** on)
+- `AttackCooldown` (Float, default `1`)
+- `Chasing` (Bool, default false)
+- `CanAttack` (Bool, default true)
+
+</Step>
+</Steps>
+
+## Think four times a second
+
+Running a graph every frame to look for the player wastes time. A looping timer fires a graph by name at a rate you choose.
+
+<Steps>
+<Step title="Arm the timer">
+
+In `BeginPlay`, call **Set Timer By Pin** with `target` **Self**, `pinName` `Think`, `seconds` `0.25` and `looping` true. See [How-to: a timer-driven spawner](/docs/visual-scripting/how-to-timer-spawner/) for why a timer, and what the handle is for.
+
+</Step>
+<Step title="Add the Think graph">
+
+In **Graphs**, add an event graph named `Think`. A name that is not a lifecycle event is an input pin, so the timer can fire it.
+
+</Step>
+<Step title="Stop when dead">
+
+In `Think`, call **Is Dead** on **Self**. On True, call **Clear All Timers For Actor** with **Self** and stop. A dead enemy then costs nothing.
+
+</Step>
+<Step title="Look for the player">
+
+Call **Get Player Pawn**, then **Get Distance** between **Self** and the pawn. If the pawn is not valid, stop. Branch on the distance being less than `SightRange`: on False do nothing; on True and `Chasing` false, set `Chasing` to true and call `Chase`.
+
+</Step>
+<Step title="Attack in reach">
+
+Branch on the distance being less than `AttackRange`, and on `CanAttack`. When both hold, call `Attack`.
+
+</Step>
+</Steps>
+
+## Chase with AI Move To
+
+An **Async Action** node starts something that takes time and resumes the graph on the pin it fires, so the graph that started it is free in the meantime <Source symbol="VisualScriptAsyncRegistry" />.
+
+<Steps>
+<Step title="Add the Chase graph">
+
+Add an event graph named `Chase`. Add an **AI Move To** node from the Async category. Wire `Pawn` from **Self**, `Destination` from **Get Actor Location** of the player pawn, and `Acceptance Radius` `1.5`.
+
+</Step>
+<Step title="Handle both outcomes">
+
+On **On Arrived**, set `Chasing` to false. On **On Failed**, set `Chasing` to false as well: the destination was unreachable or there is no mesh, and the next `Think` will try again.
+
+</Step>
+</Steps>
+
+The destination is a point, taken once when the node starts. A player who keeps running leaves the point behind, so the enemy arrives at where the player was. Because **On Arrived** sets `Chasing` back to false, the next `Think` starts a new move to the player's new position.
+
+<Callout type="note">
+
+**AI Move To** is provided by the AI navigation module. A host without it takes **On Failed** on the node's first tick and logs what is missing, so a graph that never moves is worth a look at the log first.
+
+</Callout>
+
+## Attack
+
+<Steps>
+<Step title="Add the Attack graph">
+
+Add an event graph named `Attack`. Set `CanAttack` to false.
+
+</Step>
+<Step title="Hit the player">
+
+Call **Apply Damage** with `target` **Get Player Pawn**, `amount` `AttackDamage` and `instigator` **Self**. It returns the health actually removed, so overkill on a nearly dead target reports the real amount.
+
+</Step>
+<Step title="Cool down">
+
+Call **Set Timer By Pin** with `target` **Self**, `pinName` `ResetAttack`, `seconds` `AttackCooldown` and `looping` false. In a new event graph `ResetAttack`, set `CanAttack` back to true.
+
+</Step>
+</Steps>
+
+<Screenshot id="visual-script-howto-enemy-ai-think" alt="Visual Scripting editor with BP_Enemy open on the Think graph: Is Dead with Clear All Timers For Actor, Get Distance to the player pawn feeding two Branch nodes that call Chase and Attack" caption="The Think graph of the enemy." />
+
+## React to being hit
+
+Add an `AnyDamage` graph. Play a hit sound or an animation, or set `Chasing` to true so a shot from beyond sight range still makes the enemy turn on the shooter. When the character's health reaches zero `IsDead` is true, and the next `Think` clears the timers. To remove the body, call **Set Timer By Pin** with a `Cleanup` pin that destroys **Self** after a few seconds.
+
+## Check it
+
+- Place `BP_Enemy` on the mesh with the player 20 metres away: it stays put. Walk within 12 metres and it runs at you.
+- Stand still in reach: you take `AttackDamage` once a second.
+- Kill it: no more hits and no more log output from `Think`.
+- Turn on the navigation mesh display in the viewport if the enemy never moves; a floor with no mesh under it is the usual cause.
+
+## Take it further
+
+- **Patrol.** In `BeginPlay`, run **AI Move To** to a marker actor's location and, on **On Arrived**, to the next one, until `Think` sees the player.
+- **Smarter logic.** A [State Tree](/docs/gameplay/ai/) with `Idle`, `Chase` and `Attack` states replaces the flags `Chasing` and `CanAttack`.
+
+## Related
+
+- [Navigation](/docs/gameplay/navigation/) for the mesh and the agent fields.
+- The [async actions](/docs/visual-scripting/node-libraries/#async-actions) table.
+- [Flow control](/docs/visual-scripting/flow-control/) for Branch and the other flow nodes.

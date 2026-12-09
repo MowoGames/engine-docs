@@ -1,0 +1,258 @@
+---
+title: Mowo Material Intelligence (MMI)
+description: Context-aware material response to wetness, snow, wind and surface type through a shared parameter block, not new shader variants. It is not machine learning.
+order: 10
+status: partial
+sources:
+  - Engine/Source/World/MMI/Api/MMI/MaterialFeatureSet.h
+  - Engine/Source/World/MMI/Api/MMI/WorldContext.h
+  - Engine/Source/World/MMI/Api/MMI/SurfaceTable.h
+  - Engine/Source/World/MMI/Api/MMI/VariantStats.h
+  - Engine/Source/World/MMI/Api/MMI/MmiWorldSystem.h
+  - Engine/Source/World/MMI/Api/MMI/MMaterialIntelligenceStatics.h
+  - Engine/Source/Gameplay/AssetSystem/Api/AssetSystem/Assets/MaterialGraph.h
+  - Engine/Source/Gameplay/AssetSystem/Api/AssetSystem/Materials/MaterialFeatureTiers.h
+  - Engine/Source/Render/Renderer/Api/Renderer/MaterialParameterCollection.h
+verifiedAt: f2764f487c
+---
+
+<Callout type="note">
+Despite the name, Mowo Material Intelligence (MMI) is not machine learning and uses no neural network. It means context-aware material selection: fixed, authored rules that choose how a material responds to the world around it.
+</Callout>
+
+A material is authored once, then adapts: darker and glossier when wet, covered when snowy, stained where something happened, and each surface type reacts in its own way. For the player the world reacts to its weather without a second set of art. For you one material serves every weather, because the weather is a value the material reads and not a shader variant.
+
+<Callout type="warning">
+**Status.** Available now: the world context block, sampled per view; the Detail Channel, World Context and Surface Response material nodes; the five feature sets with a quality profile; the surface table; variant counts with a warning in the editor and in the cook; a variant explorer; the [Mowo Render Budget Governor (MRBG)](/docs/technology/render-budget-governor/) knob; Visual Scripting nodes, the Material Intelligence settings page and the Material Intelligence panel. Not yet: a context sampled per object rather than per view.
+</Callout>
+
+## What you'll see in your game
+
+- **Rain on a stone wall.** A Surface Response node blends the wet look you authored over the dry one by the Wetness channel. A sealed render on the next wall stays lighter, because its material instance sets a lower gain on the same material. Nothing recompiles when the rain starts.
+- **Snow settles.** A material that reads the Snow channel shows its snow layer as snow builds, and the surface table gives each surface its snow affinity and its grip loss: metal holds less snow than stone, and wet ice is the slickest ground in the table.
+- **Something burns or bleeds.** Scorch and blood stains show on the surfaces that take them, and a footstep on Carpet leaves wetness and dust while a footstep on Metal leaves nothing.
+- **Far away.** A small or distant object stops paying for the weather response and draws dry, so the cost follows what the player can see.
+
+## How it works
+
+The final look is the authored material, plus its instance, the world context, a feature set and a quality profile.
+
+<Flow steps={["Weather and Detail Field", "World context block", "Per-view sample", "Feature set", "Material nodes", "Pixels"]} highlight={1} caption="Every world publishes the block once a frame; each view samples the channels again at its own camera, and the feature set decides how much of it a draw may read." />
+
+**The world context** is one material parameter collection, `Engine/MMI/WorldContext`, that every world publishes once a frame. Each view then samples the channels again at its own camera. So each split-screen pane and scene capture reads the ground it looks from, including the capture view a [Mowo Virtual Interiors (MVI)](/docs/technology/virtual-interiors/) impostor bake renders through. The block carries:
+
+- the eleven [Mowo Unified Detail Field (MUDF)](/docs/technology/unified-detail-field/) channels sampled at the view's camera (Wetness, Puddles, Snow, Mud, Dust, Blood, Scorch, Damage, Flattening, Temperature, Contamination);
+- rain and snowfall, 0 to 1;
+- the wind direction and speed;
+- the time since the scene started and the time of day.
+
+A material reads it through ordinary collection lanes. A change of weather is a lane write, and no shader compiles. Per-instance tuning is a named scalar parameter on the node that reads the context, so one wet-stone parent serves a porous child and a sealed one. See [Material parameter collections](/docs/rendering/material-parameter-collections/).
+
+**Feature sets** decide what a draw may spend, from finest to coarsest:
+
+| Set | What draws |
+|---|---|
+| Full | Everything, parallax occlusion included |
+| Deformation | Surface displacement and below; no parallax |
+| Weather | The world-context response and the detail maps; no displaced copy |
+| Detail | The detail maps only; the material draws dry |
+| Base | The authored base material |
+
+The sets are the [Mowo Adaptive World (MAW)](/docs/technology/adaptive-world/) material feature levels: the same five steps, picked by screen-space error with the same hysteresis. A set never compiles a shader. A draw below Weather reads every weather lane as zero from a second copy of its parameters. This applies to opaque, transparent and mobile draws alike. A draw below Deformation skips the displaced copy.
+
+**The quality profile** caps the finest set per scalability tier, Low to Cinematic. The default gives up parallax on Low and allows Full everywhere else.
+
+**The surface table** maps each physical surface type to the channels it shows, the interaction events it takes, and how it responds. Responses include porosity, wet gloss, snow and stain affinity, and lost grip when wet or snowy. The Detail Field turns interaction events from [Mowo Unified World Interaction (MUWI)](/docs/technology/unified-world-interaction/) and vehicle wheel tracks into stamps. Each stamp passes through the table first. The table picks which of the contact's two surfaces takes the mark, scales how deep it goes, or drops it: a footstep on Carpet leaves wetness and dust, a footstep on Metal leaves nothing, and a car on Dirt leaves its rut in the Dirt.
+
+### The built-in surface table
+
+| Surface | Porosity | Wet gloss | Snow affinity | Stain affinity | Grip lost wet | Grip lost snowy | Deforms |
+|---|---|---|---|---|---|---|---|
+| Default | 0.5 | 0.5 | 1.0 | 1.0 | 0.2 | 0.5 | no |
+| Concrete | 0.45 | 0.55 | 1.0 | 0.9 | 0.25 | 0.5 | no |
+| Stone | 0.3 | 0.6 | 1.0 | 0.8 | 0.3 | 0.5 | no |
+| Metal | 0.05 | 0.8 | 0.6 | 0.7 | 0.35 | 0.6 | no |
+| Wood | 0.6 | 0.4 | 1.0 | 1.0 | 0.3 | 0.5 | no |
+| Dirt | 0.7 | 0.25 | 1.0 | 1.0 | 0.45 | 0.5 | yes |
+| Grass | 0.5 | 0.35 | 1.0 | 0.8 | 0.35 | 0.5 | yes |
+| Gravel | 0.4 | 0.3 | 1.0 | 0.7 | 0.15 | 0.4 | yes |
+| Sand | 0.8 | 0.2 | 1.0 | 0.8 | 0.2 | 0.4 | yes |
+| Snow | 0.2 | 0.3 | 1.0 | 1.0 | 0.3 | 0.2 | yes |
+| Ice | 0.0 | 0.9 | 0.8 | 0.6 | 0.6 | 0.1 | no |
+| Water | 0.0 | 0.0 | 0.0 | 0.2 | 0.0 | 0.0 | no |
+| Mud | 0.9 | 0.5 | 0.8 | 1.0 | 0.5 | 0.5 | yes |
+| Glass | 0.0 | 0.7 | 0.5 | 0.6 | 0.4 | 0.5 | no |
+| Carpet | 1.0 | 0.0 | 0.3 | 1.0 | 0.05 | 0.2 | no |
+| Flesh | 0.3 | 0.5 | 0.2 | 1.0 | 0.2 | 0.3 | no |
+
+Each row also lists the channels it reads (water pools on Concrete and Stone but not on Metal, and Carpet never gets snow or puddles) and the events it takes. Run `mmi.Surfaces` to see every row in full.
+
+## Material nodes
+
+The material editor's **Material Intelligence** palette group has three nodes:
+
+- **Detail Channel** reads one Detail Field channel at the camera, 0 to 1. Its optional Mask pin multiplies it.
+- **World Context** reads one value of the block: rain, snowfall, the wind direction (a vector), the wind speed in m/s, the time, the time of day (0 to 24) or a channel.
+- **Surface Response** is a layer node. It blends its Response layer over its Base layer by the chosen channel × Gain × Mask. Fill **Gain Parameter** to make the gain a scalar parameter that instances override. Connect **Height** to fill the low spots first; **Height Transition** sets how soft that edge is.
+
+In the Details rows of each node you pick the **Channel** (or, on World Context, the **Value**). Surface Response also shows **Gain**, **Gain Parameter** and **Height Transition**. Changing weather never recompiles the material. In the fallback material that is used while a shader compiles, the context folds to dry, calm noon, so Surface Response shows its Base layer.
+
+## Set it up in the editor
+
+<Steps>
+<Step title="Open a material">
+Open a material in the material editor and open the add-node palette. It has a **Material Intelligence** group with **Detail Channel**, **World Context** and **Surface Response**.
+
+<Screenshot id="technology-material-intelligence-palette" alt="Material editor with the graph's add-node palette open on the Material Intelligence group, listing Detail Channel, World Context and Surface Response." caption="The Material Intelligence group in the material editor palette." />
+</Step>
+<Step title="Build a wet response">
+Add a Surface Response node between two Make Material Attributes nodes: the dry look into **Base**, the wet look (darker albedo, lower roughness) into **Layer**. Pick the **Wetness** channel and connect the node to the Output's Material Attributes slot. Wire a height map into **Height** so puddles fill the low spots first.
+
+<Screenshot id="technology-material-intelligence-surface-response" alt="Material editor graph: two Make Material Attributes nodes (dry and wet stone) feeding the Base and Layer pins of a Surface Response node set to Wetness, with a height texture on its Height pin, connected to the Output node; the node's Details rows show Channel, Gain, Gain Parameter and Height Transition." caption="A Surface Response node blending a wet look over a dry one." />
+</Step>
+<Step title="Make it tunable per instance">
+Type a name in **Gain Parameter**, for example `WetGain`. The gain becomes a scalar parameter. In a material instance, override `WetGain` to make one stone porous and another sealed.
+</Step>
+<Step title="Use the other nodes where they fit">
+Use **Detail Channel** for anything that should follow the ground, such as a dust layer multiplied by Mask. Use **World Context** for rain, snowfall, wind or time of day, for example to drive a foliage sway.
+</Step>
+<Step title="Set the quality profile">
+Open **Project Settings ▸ Engine ▸ Material Intelligence**. **Quality Profile** lists the finest feature set per tier, Low first. The default keeps parallax off on Low and allows Full on the rest. See [Settings reference](#settings-reference).
+
+<Screenshot id="technology-material-intelligence-settings" alt="Project Settings window on Engine ▸ Material Intelligence showing Material Quality, Finest Feature Set, Quality Profile, Deformation Threshold, Weather Threshold, Surface Overrides and Variant Warning Limit." caption="The Material Intelligence settings." />
+</Step>
+<Step title="Check the result">
+Press Play with a Weather actor on Rain, open **Window ▸ Debug & Profiling ▸ Material Intelligence** and press **Feature Level View: Off** to switch the viewport to the Material Feature Level view. See [Inspect it while it runs](#inspect-it-while-it-runs).
+</Step>
+</Steps>
+
+## Inspect it while it runs
+
+Open **Window ▸ Debug & Profiling ▸ Material Intelligence** to see:
+
+- **World context:** the context the shown world last published, each rendered view's own channels, the weather, the time, how many stamps the surfaces shaped and how many they dropped, and the collection.
+- **Feature sets:** the quality profile, the finest set allowed now, any override and the drop thresholds.
+- **Surfaces:** every surface row, and the active `mmi.SurfaceOverrides`.
+- **Variants:** the variant totals (variants, materials, compiles, cache hits), the materials over the limit and the materials with the most variants.
+- **Variant explorer:** every compiled pipeline variant: its material, its pass and vertex path, its compile count, and the finest feature set its material was drawn at. A variant whose material only ever draws at Base pays for features nobody sees.
+
+The buttons are:
+
+- **Feature Level View** (**Feature Level View: On** / **Off**) switches the viewport to the Material Feature Level view, and back to Shaded.
+- **Channel View** (labelled with the current channel) steps through the Detail Field channel views (`mudf.View`).
+- **Force Set** (labelled with the forced set) steps `mmi.FeatureSet` through Off, Full, Deformation, Weather, Detail and Base, so you see what each set strips without walking the camera away.
+- **Reset Variant Stats** and **Log Variant Stats** zero or print the variant counts.
+
+<Screenshot id="technology-material-intelligence-panel" alt="The Material Intelligence panel docked beside the viewport during rain: the action buttons on top, the World context, Feature sets and Surfaces sections, and the Variant explorer listing compiled pipelines with their feature sets." caption="The Material Intelligence panel." />
+
+<Screenshot id="technology-material-intelligence-feature-view" alt="Viewport in the Material Feature Level view during rain: draws near the camera in the Full colour, mid-distance draws in Weather and Detail colours, distant ones in Base." caption="The Material Feature Level view shows which set each draw uses." />
+
+Console commands: `mmi.Context` logs the block with each view's channels and the feature set the quality profile allows, `mmi.Surfaces` logs the table in force in the form `mmi.SurfaceOverrides` takes, and `mmi.VariantStats [reset]` logs the variant counts with every compiled pipeline. `mmi.Context` and the Visual Scripting nodes read the world gameplay runs in: the Play world during Play, otherwise the edited one.
+
+MMI has no [Mowo Trace (MTR)](/docs/technology/mowo-trace/) channel of its own. The Detail Field's `mudf` channel shows the field it samples.
+
+## Visual Scripting
+
+Material Intelligence's nodes (from `MMaterialIntelligenceStatics`) read what a material sees:
+
+| Node | What it returns |
+|---|---|
+| `GetDetailChannel` | One Detail Field channel at a location, 0 to 1 (0 where the field has no data). |
+| `GetSurfaceWetness` | The Wetness channel at a location. |
+| `GetSnowCover` | Snow cover on a named surface at a location. |
+| `GetSurfaceGrip` | The grip left on a named surface at a location: 1 dry, down to 0.05 on wet ice. Multiply a tyre's or a foot's friction by it. |
+| `GetSurfaceAlbedoScale`, `GetSurfaceRoughnessScale` | How much darker and how much smoother the surface looks there, for a decal or an effect that matches it. |
+| `SurfaceTakesEvent` | Whether an event kind (Impact, Footstep, TyreSkid, Explosion, Fire, Blood, WaterSplash, Trample) leaves a mark on a surface. |
+| `GetContextValue` | One value of the context block by name: a channel, Rain, Snowfall, WindDirection (the heading in degrees), WindSpeed, Time or TimeOfDay. |
+| `GetMaterialFeatureSet`, `SetMaterialQuality`, `GetMaterialQuality` | The finest set allowed now, and the quality tier the profile is read at. |
+
+Surfaces are named as in the physics surface type: Concrete, Stone, Metal, Wood, Dirt, Grass, Gravel, Sand, Snow, Ice, Water, Mud, Glass, Carpet or Flesh.
+
+Example: slower footing on wet stone.
+
+1. In a character's tick, call `GetSurfaceGrip` with the foot position and the surface `Stone`.
+2. Multiply the character's ground friction by the result.
+3. Call `GetContextValue` with `Rain` and, above 0.5, play a drip sound loop.
+
+Grip is the one to use for vehicles and footing on wet or snowy ground.
+
+## C++
+
+The surface table is the CPU half of the Surface Response node: the look and grip of a surface under the channels at one place. <Source path="Engine/Source/World/MMI/Api/MMI/SurfaceTable.h" />
+
+```cpp title="WetGrip.cpp" nocompile
+#include "MMI/SurfaceTable.h"
+
+using namespace Mowo;
+
+// The grip scale of stone when the ground is `wetness` wet.
+float StoneGrip(float wetness) {
+	float channels[static_cast<size_t>(EDetailChannel::BuiltinCount)] = {};
+	channels[static_cast<size_t>(EDetailChannel::Wetness)] = wetness;
+
+	const FMmiSurfaceState state = FMmiSurfaceTable::Active()->Evaluate(ESurfaceType::Stone, channels);
+
+	return state.gripScale;
+}
+```
+
+- `FMmiSurfaceState` also carries the albedo scale, roughness scale, snow cover, puddle and stain for the same place.
+- `FMmiSurfaceTable::Active()` is the built-in table with `mmi.SurfaceOverrides` applied. `Parse` and `Format` use the same text form the console variable does.
+- `FMmiFeatureSets`, `FMmiQualityProfile` and `FMmiFeatureThresholds` give the feature set names, the profile per tier and the drop thresholds. <Source path="Engine/Source/World/MMI/Api/MMI/MaterialFeatureSet.h" />
+- `FMmiWorldSystem::GetContext()` is the context block the world last published. <Source path="Engine/Source/World/MMI/Api/MMI/MmiWorldSystem.h" />
+- `FMmiVariantStats` holds the variant counts the panel shows. <Source path="Engine/Source/World/MMI/Api/MMI/VariantStats.h" />
+
+## Settings reference
+
+**Project Settings ▸ Engine ▸ Material Intelligence** lists the console variables below; a value typed in the console or passed on the command line wins for the session.
+
+| Setting | Console variable | Default | Effect |
+|---|---|---|---|
+| **Quality Profile** | `mmi.QualityProfile` | `Deformation, Full, Full, Full, Full` | The finest feature set per tier, Low first. |
+| **Material Quality** | `mmi.MaterialQuality` | −1 (Follow View Distance) | The tier the profile is read at (0 Low, 1 Medium, 2 High, 3 Epic, 4 Cinematic). −1 follows the view-distance tier. MRBG moves it as its Material features knob: it steps it down under GPU overload and back up with headroom. |
+| **Finest Feature Set** | `mmi.FeatureSet` | −1 (Follow Quality Profile) | Forces the finest set on every draw: Full, Deformation, Weather, Detail or Base (0 to 4). |
+| **Deformation Threshold** | `mmi.DeformationPixels` | 1 px | Displacement that moves the silhouette by fewer pixels drops to Weather (0.25 to 16 px). |
+| **Weather Threshold** | `mmi.WeatherPixels` | 8 px | An object smaller on screen than this drops its weather response (0.5 to 128 px). |
+| **Surface Overrides** | `mmi.SurfaceOverrides` | empty | Replaces surface table rows: `Surface: key=value …`, rows separated by `;`. The keys are `channels`, `events`, `strength`, `porosity`, `gloss`, `snow`, `stain`, `wetgrip`, `snowgrip` and `deformable`. |
+| **Variant Warning Limit** | `mmi.VariantWarnLimit` | 32 | A material whose compiled variants or declared static-switch permutations reach this count is named in a warning, once. 0 never warns (up to 4096). |
+
+An override looks like this:
+
+```text
+Grass: channels=Wetness|Snow|Mud|Blood|Flattening events=Footstep|Trample porosity=0.8
+```
+
+A key left out keeps the built-in value. A bad surface, key, channel or event name rejects the whole text.
+
+The cook (`mbt cook`, `mbt package`, `mbt shaders --project`) warns about every material whose static-switch permutations reach the limit set in the project's config, under [ConsoleVariables] in DefaultEngine.ini.
+
+| Console command | What it does |
+|---|---|
+| `mmi.Context` | Logs the world context block, each view's channels and the feature set the profile allows. |
+| `mmi.Surfaces` | Logs the surface table in force. |
+| `mmi.VariantStats [reset]` | Logs the compiled variant counts and every pipeline; `reset` zeroes them. |
+
+## Performance and budgets
+
+- The world context is one parameter collection written once a frame per world, plus one small sample per view. A change of weather is a lane write, so it costs no shader compile and no pipeline.
+- A feature set caps what a draw spends. Dropping below Weather removes the weather response, and dropping below Deformation removes the displaced copy. `mmi.DeformationPixels` and `mmi.WeatherPixels` drop small objects first.
+- MRBG steps `mmi.MaterialQuality` down by one tier under sustained GPU overload and back up with headroom, which caps every material's feature set (parallax, displacement, weather response).
+- Variant counts are the cost to watch at authoring time. A material with many static switches multiplies its pipelines; the warning and the variant explorer name the materials that do.
+
+## Limits and known issues
+
+- The channels are sampled per view, not per object. A material far from the camera reads the camera's ground.
+- The variant explorer covers pipelines compiled in this session. The cook counts only static-switch permutations.
+- The surface table is a set of authored rules. It has one row per surface type and no per-material rows; per-instance tuning goes through the Gain Parameter.
+- A draw at the Detail or Base set reads every weather lane as zero, so a small or distant object draws dry even in heavy rain.
+
+## Related
+
+<CardGrid>
+<Card title="Unified Detail Field" href="/docs/technology/unified-detail-field/" icon="Layers">The channels the materials read.</Card>
+<Card title="Unified World Interaction" href="/docs/technology/unified-world-interaction/" icon="Layers">The events the surface table filters.</Card>
+<Card title="Adaptive World" href="/docs/technology/adaptive-world/" icon="Layers">Picks the material feature level.</Card>
+<Card title="Render Budget Governor" href="/docs/technology/render-budget-governor/" icon="Layers">Steps the material quality tier.</Card>
+<Card title="Materials" href="/docs/rendering/materials/" icon="Layers">The material editor and its nodes.</Card>
+<Card title="Material parameter collections" href="/docs/rendering/material-parameter-collections/" icon="Layers">How the world context reaches a material.</Card>
+</CardGrid>

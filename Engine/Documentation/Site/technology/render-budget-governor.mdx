@@ -1,0 +1,359 @@
+---
+title: Mowo Render Budget Governor (MRBG)
+description: "One owner for frame budgets across CPU, simulation, streaming, memory and GPU: it measures each frame, names why it is over and moves quality to hold the rate."
+order: 6
+status: partial
+sources:
+  - Engine/Source/Gameplay/MRBG/Api/MRBG/RenderBudgetGovernor.h
+  - Engine/Source/Gameplay/MRBG/Api/MRBG/BudgetTelemetry.h
+  - Engine/Source/Gameplay/MRBG/Api/MRBG/BudgetModel.h
+  - Engine/Source/Gameplay/MRBG/Api/MRBG/BottleneckClassifier.h
+  - Engine/Source/Gameplay/MRBG/Api/MRBG/BudgetPolicy.h
+  - Engine/Source/Gameplay/MRBG/Api/MRBG/BudgetPolicyAsset.h
+  - Engine/Source/Gameplay/MRBG/Api/MRBG/FeedbackController.h
+  - Engine/Source/Gameplay/MRBG/Api/MRBG/FrameBudget.h
+  - Engine/Source/Gameplay/MRBG/Api/MRBG/MMrbgSettings.h
+  - Engine/Source/Core/Core/Api/Core/GovernorInputs.h
+  - Engine/Source/Core/Core/Api/Core/GovernorActuators.h
+  - Engine/Source/Core/Core/Api/Core/ThermalGovernor.h
+  - Engine/Source/Gameplay/Game/Api/Streaming/VramPressureGovernor.h
+  - Engine/Source/Gameplay/Game/Api/Animation/AnimationSystem.h
+  - Engine/Source/Gameplay/SceneRenderer/Api/Renderer/ScalabilityTiers.h
+  - Engine/Source/Simulation/Physics/Api/Physics/ClothSystem.h
+verifiedAt: f2764f487c
+---
+
+The Mowo Render Budget Governor (MRBG) holds your target frame rate for you. Every frame it measures what the frame cost, works out which part is over budget, and, when it is, lowers one quality setting by a small step. When the frame has room again it gives the quality back. It never goes above what the player or you chose, and the player can turn it off. You decide the target frame rate, how fast it reacts and which settings it may touch. Despite the name, it budgets the whole frame, not only the GPU: game-thread, render-thread and GPU time, job-worker load, simulation, animation, the post-processing chain, streaming, memory and IO.
+
+<Callout type="note">
+**Status.** Available: telemetry, the classifier, the Balanced and Performance policies, the rate-limited feedback controller with caps that follow the player's choice, the published per-frame budget, policy assets, the Adaptive Quality player option, the Render Budget Governor panel and viewport overlay, and the `mrbg` trace channel. In the editor the governor only monitors unless you ask it to act. There are no Visual Scripting nodes. The shipped defaults are starting points: no target numbers have been measured on reference scenes yet.
+</Callout>
+
+## What you'll see in your game
+
+- **A heavy scene on a mid-range GPU.** The frame misses 60 fps for two seconds. The governor lowers the dynamic resolution floor one step, waits a second to see what that bought, then steps again if needed. The player sees the image soften slightly instead of the frame rate dropping.
+- **A laptop that gets hot.** The device reports serious heat. The governor lowers dynamic resolution and effects first, so the frame rate holds while the machine cools. When the heat level drops, the settings come back one at a time.
+- **A crowd-heavy street on the game thread.** The game thread is over budget. The governor tightens the animation and simulation budgets and wakes fewer simulation agents per frame before it touches the picture.
+- **A player who picked their own settings.** The player sets Shadow Quality to Low in the options menu. The governor treats Low as that knob's cap and never raises shadows above it.
+
+## How it works
+
+At the end of every frame it does four things:
+
+1. It measures what the frame cost.
+2. It names why a frame is over budget.
+3. It publishes the budget for the next frame.
+4. It works out which knobs to move and, in act mode, moves them, recording each change with a reason.
+
+<Flow steps={["Telemetry", "Classifier", "Policy", "Feedback controller", "Settings", "Published budget"]} highlight={3} caption="One evaluation. The controller decides whether a proposed change may happen yet." />
+
+It runs in one of three modes:
+
+| Mode | What it does |
+|---|---|
+| **Off** | Nothing is sampled or published. |
+| **Monitor** | Samples, classifies and publishes the budget, and records every change it *would* make. No setting changes. |
+| **Act** | The default for a game. Applies those changes through a rate-limited feedback controller, and gives quality back once the frame has room. |
+
+In the editor the governor monitors unless **Act In Editor** is on or `mrbg.Mode 2` is set, because the editor's frame is not the game's.
+
+### Telemetry
+
+Every frame the governor takes one sample:
+
+- **Frame time and the game and render threads:** the frame and the game-thread and render-thread phases, as `stat unit` reports them.
+- **GPU time:** the GPU busy time of the last frame the GPU finished. This is also measured in builds with `r.GpuTimings 0`.
+- **Worker load:** the share of the job workers' time spent running jobs.
+- **Animation and simulation:** reported by the animation pass and the simulation lattice.
+- **Post-effect cost:** reported by the post-effect budgets.
+- **Streaming and VRAM:** the texture deficit and the VRAM pressure governor's pool caps, reported by the streaming pools. Without a streaming pool the governor asks the driver for VRAM use twice a second.
+- **Process and system RAM:** read four times a second.
+- **Queue depths:** the IO and decompression queues, and the upload bytes in flight.
+- **Thermal level:** from the thermal governor.
+
+The `stat unit` times are published after the governor runs, so the sample taken at the end of frame N carries frame N-1's times. The governor holds the animation and simulation costs back one frame as well, so every CPU number in a sample describes the same frame. GPU time is the newest frame the GPU finished, usually two or three frames behind. Memory, queues and heat are levels read at the end of frame N.
+
+Samples go into a rolling window. The governor summarises the window as p50, p95 and max over three spans:
+
+- the **short span**, half a second;
+- the **sustain span**;
+- the **recover span**.
+
+### Budget model
+
+The target frame time is 1000 divided by the target frame rate. The frame budget is the target frame time minus the safety margin.
+
+The game thread, the render thread and the GPU run as a pipeline, so each one gets the whole frame budget. Simulation, animation and the post effects get shares of it. Workers get a load limit.
+
+### Classifier
+
+The classifier names one situation. When more than one applies, the first in this order wins:
+
+| Situation | When |
+|---|---|
+| **Thermal** | The device reports serious or critical heat. |
+| **Memory pressure** | Any of these holds over the short span: VRAM is over the VRAM governor's 95 % mark, a pool is capped, RAM is over its budget, or the machine has less free RAM than the reserve. |
+| **Sustained overload** | For the whole sustain span, the frame misses its target at p50 and one domain is over its budget at p50. That domain is the bottleneck. |
+| **Streaming backlog** | Over the sustain span, textures are held below the detail in view, or the IO queue or the upload bytes are over their limits. |
+| **Spike** | The median frame is on target, but one frame took more than the spike factor times the target. |
+
+A frame that waits for vsync is on target, so it is never called overloaded. This holds even when its render-thread time includes the wait.
+
+The governor gives quality back only when two things are true: no situation applies, and every domain kept the recover headroom at p95 for the whole recover span.
+
+### Policy
+
+The policy is an ordered list of rules. Each rule has a condition (a situation and a bottleneck), a knob, a step, an optional floor and a reason. The first matching rule for each knob wins, and one evaluation makes at most two changes (three for Performance).
+
+The policy has no randomness and no clock, so the same inputs always give the same changes. The shipped **Balanced** policy does this:
+
+- **Heat:** lower the dynamic resolution floor, then effects, then the dynamic resolution ceiling (not below 0.75).
+- **Memory pressure:** lower textures, then view distance, then accept a larger LOD pixel error.
+- **GPU overload:** lower the dynamic resolution floor, then turn on the post-effect budgets, then draw the [reduced-resolution translucents](/docs/rendering/post-processing-and-volumes/#reduced-resolution-translucency) smaller (not below half resolution, and never when the project turned the feature off). After that come shadows, Global Illumination, reflections, post processing, material features, the LOD pixel error and last the dynamic resolution ceiling.
+- **Game thread overload:** tighten the animation budget, then the simulation budget, then probe fewer [Mowo Unified Detail Field (MUDF)](/docs/technology/unified-detail-field/) roof columns per frame (not below 64), then wake fewer simulation agents per frame, then give fewer crowd members a full AI tick, then simulate fewer cloths, then lower view distance.
+- **Render thread overload:** lower view distance, the LOD pixel error, foliage, then the bulk crowd.
+- **Worker overload:** probe fewer MUDF roof columns per frame (not below 64), then tighten the animation budget, then the bulk crowd, then simulate fewer cloths, then mix fewer audio voices (not below 16), then effects.
+- **Streaming backlog:** lower textures.
+- **Frame spikes:** spread texture uploads over more frames, then write fewer [Mowo Temporal Geometry (MTG)](/docs/technology/temporal-geometry/) patches to the terrain per frame.
+- **The way back:** the same knobs in reverse order, never past their cap.
+
+The **Performance** policy is the same list with twice the step on the way down, so it holds the frame rate longer at the cost of quality.
+
+Every knob is a setting the engine already has:
+
+| Knob | Setting |
+|---|---|
+| Quality groups | `sg.ShadowQuality`, `sg.GlobalIlluminationQuality`, `sg.ReflectionQuality`, `sg.PostProcessQuality`, `sg.EffectsQuality`, `sg.FoliageQuality`, `sg.ViewDistanceQuality`, `sg.TextureQuality` |
+| Dynamic resolution | `r.DynamicRes.MinScale`, `r.DynamicRes.MaxScale` |
+| LOD tolerance | `r.LOD.PixelError`, the [Mowo Adaptive World (MAW)](/docs/technology/adaptive-world/) pixel-error target (0.5 to 4 px; -1 follows the view distance tier) |
+| Material features | `mmi.MaterialQuality`, the tier [Mowo Material Intelligence (MMI)](/docs/technology/material-intelligence/) reads its quality profile at (0 Low to 4 Cinematic; -1 follows the view distance tier) |
+| Budgets | `a.BudgetMs`, `msl.BudgetMs`, `r.PostBudget`, `r.TextureStreaming.MaxUploadBytesPerFrame`, `mudf.ShelterColumnsPerFrame` (64 to 2048 roof columns), `mtg.PatchUploadsPerFrame` |
+| Population | `msl.MaxActivationsPerFrame`, `ai.Crowd.MaxFull`, `ai.Crowd.MaxBulk` |
+| Translucency | `r.Translucency.SeparateResolution`, the scale of the reduced target that opted-in translucent meshes and emitters draw into (0.5 to 1; lowered 0.1 at a time, never below 0.5, and given back up to the project's value). A project already below 0.5 is left alone, and so is one at 1: 1 is the feature switched off, and stepping down would switch it on |
+| Audio | `audio.MaxVoices` (8 to 128 voices; lowered 4 at a time, never below 16, when the worker cores saturate) |
+| Cloth | `mas.Cloth.MaxActive`, the [cloth cap](/docs/gameplay/vehicles-cloth-and-ragdolls/#how-many-cloths-simulate) (2 to 64 cloths; 0, no cap, is where it starts) |
+
+The texture upload budget and the cloth cap treat 0 as no limit: the governor's first step down from 0 is the loosest real value (64 cloths), and on the way back it raises the value past that range and then hands 0 back.
+
+The governor adds no second set of quality switches. A knob whose setting does not exist in the running game (no renderer on a dedicated server, no crowd system) is skipped.
+
+### Feedback controller
+
+Between a proposed change and a setting stands the feedback controller. It holds back a change that may not happen yet:
+
+| Rule | Default | What it prevents |
+|---|---|---|
+| Rate limit | 2 s | A knob moves at most once in this time. |
+| Settle | 1 s | After any change nothing moves, so the next choice sees frames that paid for the last one. |
+| No reversal | 10 s | A knob does not move against its last direction in this time: no up, down, up. |
+| Recover hold | 5 s | Quality comes back only this long after the last change, on top of the classifier's recover span. |
+| Step caps | 1 tier, 0.1 scale, 1 ms, 0.5 px, 25 % of a count | The largest single step on a knob of each kind. |
+
+Every value is a project setting.
+
+### Caps: what the player chose wins
+
+Each knob has a **cap**, the highest value the governor may give back. When the governor starts watching, each knob's cap is its value at that moment. When anyone else changes a knob, the new value becomes its cap. That can be the player's options menu, a quality preset, the project settings or a console command. The governor never undoes that choice and never gives back more than it allows.
+
+A setting changed from the console or the command line is **pinned**: the governor does not write it at all. It writes the others at the same source that already holds them (at least the scalability source), for the session only, so nothing it does is saved to the player's settings.
+
+When the governor leaves act mode (Monitor, Off, the player turning Adaptive Quality off, or shutdown), it gives every knob it lowered back to its cap. **Restore Quality** in the panel and `mrbg.Restore` do the same.
+
+### Quality tiers
+
+The quality tiers also set the world's population and reach, as part of the View Distance group. The governor's crowd knobs work inside these values:
+
+| Tier | Low | Medium | High | Epic | Cinematic |
+|---|---|---|---|---|---|
+| NPC cap, full AI (`ai.Crowd.MaxFull`) | 12 | 20 | 32 | 48 | 64 |
+| NPC cap, bulk (`ai.Crowd.MaxBulk`) | 96 | 160 | 256 | 384 | 512 |
+| Far AI tick (`ai.SignificanceTickLowInterval`) | 0.4 s | 0.3 s | 0.2 s | 0.2 s | 0.15 s |
+| Physics simulation radius (`p.LODSleepRadius`; wake at 0.8 of it) | 80 | 110 | 150 | 200 | 250 |
+
+These are the engine's rows of the View Distance group on the **Scalability Tiers** page: each level's cell shows the engine value, and a value you enter there replaces it for that level (on a platform's own view, for that platform). An empty cell keeps the engine value. The wake radius follows the sleep radius at 0.8; a wake radius at or past the sleep radius is moved back to that share.
+
+The Scalability page shows the same values in its tier grid, and its **Physics Sim Radius** row writes the wake radius together with the sleep radius. The effects GPU budget per tier is the post-effect budgets' own tier table, in the same grid.
+
+### Published budget
+
+For each frame N, the governor publishes the budget for frame N+1 as an immutable snapshot. It holds:
+
+- the frame budget and the per-thread and GPU budgets;
+- the simulation, animation and post-effect budgets;
+- the streaming upload budget;
+- the LOD pixel error and the dynamic resolution bounds;
+- the situation behind it.
+
+A consumer holds a pointer to a const snapshot. When the governor publishes a new budget, a consumer still holding the old snapshot sees it unchanged.
+
+### One owner, not a second system
+
+The other budget keepers report into one board that the governor reads, so it does not measure anything twice. These are the thermal governor, the VRAM pressure governor, the animation budget, the simulation lattice budget and the post-effect budgets. The governor's log also records what they do on their own fast paths: a thermal level change, a streaming pool capped or released, the post chain stepping an effect down.
+
+A system that owns a knob can register an actuator for it (`FGovernorActuators` in Core). The governor then moves the knob through that actuator instead of its console variable. The governor never links the renderer, so it also runs on the dedicated server. There it judges the game thread, the workers and memory.
+
+## Set it up in the editor
+
+<Steps>
+<Step title="Open the project settings">
+Open **Project Settings ▸ Game ▸ Mowo Render Budget Governor (MRBG)**. The defaults work: the mode is Act, the target is 60 fps on desktop and web and 30 fps on mobile, and Adaptive Quality is Balanced for a player who never chose.
+
+<Screenshot id="technology-render-budget-governor-settings" alt="Project Settings open on Game > Mowo Render Budget Governor (MRBG), showing Mode, Act In Editor, Adaptive Quality, the policy asset fields, the controller timings and the Target FPS rows" caption="The Mowo Render Budget Governor (MRBG) page of Project Settings." />
+</Step>
+<Step title="Set the frame-rate target">
+Change **Target FPS Desktop**, **Mobile** or **Web**. If one quality tier needs its own target, set **Tier Target FPS** for that tier (0 uses the platform's). **Safety Margin Percent** holds back a share of the frame time so the game stays under the target, not on it.
+</Step>
+<Step title="Watch it in the editor">
+Open **Window ▸ Debug & Profiling ▸ Render Budget Governor**. In the editor the governor monitors, so it records what it would change without changing your scene. Press Play and load a heavy level.
+
+<Screenshot id="technology-render-budget-governor-panel" alt="The Render Budget Governor panel during Play in a heavy scene: State, Policy, Controller, Target, Situation, Headroom and Published rows, the budgets against actual cost, and the governed knobs with their values and caps" caption="The Render Budget Governor panel in Monitor mode." />
+</Step>
+<Step title="Let it act while you test">
+Click the mode button in the panel to cycle Off, Monitor, Act and the project setting, or turn on **Act In Editor**. Then the panel's **Governed knobs** list shows which settings it has lowered and their caps. **Restore Quality** gives them all back.
+</Step>
+<Step title="Add a policy asset if you need your own rules">
+In the Asset Browser's create menu, choose **Data Asset from C++ Class ▸ Render Budget Policy**. Name it under **Balanced Policy** or **Performance Policy** in the project settings. Edit its rules, then press **Reload Policy** in the panel.
+
+<Screenshot id="technology-render-budget-governor-policy-asset" alt="A Render Budget Policy data asset open in the editor: Policy Name, Base, Max Changes Per Evaluation and a list of Rules, each with Id, Situation, Bottleneck, Knob, Delta, Floor and Reason" caption="A Render Budget Policy asset." />
+</Step>
+<Step title="Give players the option">
+The game's graphics settings have an **Adaptive Quality** choice: Game default, Off, Balanced or Performance. It sets `mrbg.AdaptiveQuality`. With Off the governor only monitors. Balanced and Performance run the policy the project names for each.
+</Step>
+</Steps>
+
+## Inspect it while it runs
+
+- **Render Budget Governor panel** (**Window ▸ Debug & Profiling ▸ Render Budget Governor**). It shows:
+  - the mode, the policy, the controller's timings, the target, the situation, the headroom and the budget published for the next frame;
+  - every domain's p50 against its budget, its p95 and its headroom;
+  - what the governor is changing now (in Monitor: what it would change);
+  - every governed knob's value against its cap, and whether it is lowered, pinned or at the player's setting;
+  - each knob's history of applied, refused, restored and outside changes, with the rule and what was measured;
+  - the policy's rules in order;
+  - the decision log, newest first.
+
+  Its buttons cycle the mode (Off, Monitor, Act, the project setting) and run **Restore Quality**, the viewport overlay, **Log Stats**, **Reset**, **Open Policy Asset** and **Reload Policy**.
+- **Viewport overlay:** in the viewport's stats menu, choose **Render Budget Governor**, or type `stat mrbg` in the console. It shows each domain against its budget, the headroom and the changes.
+- **Console:** `mrbg.Stats` logs the targets, the situation and every domain against its budget. `mrbg.Decisions 20` logs the last twenty decisions.
+- **Mowo Trace:** the `mrbg` trace channel records one status event per evaluation and one event per decision. Decisions are situation changes, proposals, applied, refused and restored changes, outside changes and keeper actions, each with the frame, the rule and the knob's from and to values. Record with `--trace` and open the Channels view in the [Mowo Trace](/docs/technology/mowo-trace/) views to see when a quality step landed against the frame that caused it.
+
+<Screenshot id="technology-render-budget-governor-trace" alt="The Mowo Trace Channels view with the mrbg channel picked: its events per frame and the decision events as a table with Frame, Rule, Knob, From and To columns" caption="The mrbg channel in the Mowo Trace views." />
+
+<Screenshot id="technology-render-budget-governor-overlay" alt="Game viewport with the stat mrbg overlay visible: each domain's cost against its budget, the headroom and a list of recent changes" caption="The viewport overlay, from the stats menu or stat mrbg." />
+
+## Visual Scripting
+
+There are no Visual Scripting nodes for the governor. Players choose through the Adaptive Quality option, and you tune it in Project Settings and policy assets.
+
+## C++
+
+Read the budget the governor published for the next frame, for your own systems that can scale their work:
+
+```cpp title="ReadBudget.cpp" wrap
+#include <MRBG/FrameBudget.h>
+#include <MRBG/RenderBudgetGovernor.h>
+
+std::shared_ptr<const Mowo::FFrameBudget> budget = Mowo::FRenderBudgetGovernor::Get().GetBudget();
+if (budget) {
+	float simulationMs = budget->SimulationMs();
+	float animationMs = budget->AnimationMs();
+	float lodPixelError = budget->LodPixelError();
+}
+```
+
+- `GetBudget()` returns the published `FFrameBudget`: an immutable snapshot. Keep the pointer for the frame; a new budget does not change the one you hold.
+- `GetStatus()`, `GetDecisions()` and `GetKnobHistory()` return what the panel shows.
+- `Step()` is the whole governor without the engine. Feed it samples and knob values, and give it a knob writer with `SetKnobWriter()`. It gives the same decisions every time, so you can replay a recorded run.
+- A system that owns a knob can register an actuator so the governor moves the knob through it instead of its console variable:
+
+```cpp title="Actuator.cpp" nocompile
+// IGovernorActuator: Read, Write, Restore, ForgetOriginal.
+FGovernorActuators::Register("my.CrowdDensity", std::make_shared<FMyDensityActuator>());
+```
+
+Public headers: <Source path="Engine/Source/Gameplay/MRBG/Api/MRBG/RenderBudgetGovernor.h" />, <Source path="Engine/Source/Gameplay/MRBG/Api/MRBG/FrameBudget.h" /> and <Source path="Engine/Source/Core/Core/Api/Core/GovernorActuators.h" />.
+
+## Settings reference
+
+### Project Settings
+
+**Project Settings ▸ Game ▸ Mowo Render Budget Governor (MRBG)** is saved to `Config/DefaultGame.ini`.
+
+| Setting | Default | Meaning |
+|---|---|---|
+| Mode | 2 | 0 off, 1 monitor, 2 act. |
+| Act In Editor | off | Act inside the editor too, Play In Editor included. |
+| Log Proposals | on | Log a line when the proposals or the situation change. Applied changes are always logged. |
+| Adaptive Quality | 1 | What a player who never chose gets: 0 off, 1 Balanced, 2 Performance. |
+| Balanced Policy / Performance Policy | empty | The policy asset behind each choice. Empty runs the shipped list. |
+| Knob Interval / Settle / Reverse / Recover Hold Seconds | 2 / 1 / 10 / 5 | The controller's holds. |
+| Max Tier / Scale / Milliseconds / Pixel Error Step | 1 / 0.1 / 1 / 0.5 | The largest single step on each kind of knob. |
+| Max Count Step Percent | 25 | The largest single step on a count, as a share of its value. |
+| Target FPS Desktop / Mobile / Web | 60 / 30 / 60 | The frame-rate target for each platform class. |
+| Tier Target FPS Low … Cinematic | 0 (Cinematic 30) | A quality tier's own target. 0 uses the platform's target. |
+| Safety Margin Percent | 10 | The share of the target frame time held back. |
+| Simulation, Animation, Post Effects Share Percent | 10, 15, 15 | Sub-budget shares of the frame budget. |
+| Worker Load Limit Percent | 85 | The worker load above which the workers count as the bottleneck. |
+| Streaming Upload MB Per Frame | 64 | Upload megabytes in flight before streaming counts as a backlog. |
+| RAM Budget MB / RAM Reserve MB | 0 / 1024 | The process budget (0 means none) and the free memory the machine must keep. |
+| IO Queue Limit | 64 | Queued IO requests before streaming counts as a backlog. |
+| Sustain Seconds / Spike Factor | 2 / 2 | When an overload counts as sustained, and how long a frame must be to count as a spike. |
+| Recover Headroom Percent / Recover Seconds | 15 / 5 | How much headroom, for how long, before quality is given back. |
+
+### Console
+
+A console variable set in a session wins over the project setting.
+
+| Name | Meaning |
+|---|---|
+| `mrbg.Mode` | 0 off, 1 monitor, 2 act. -1 follows the project setting. An explicit 2 acts in the editor too. |
+| `mrbg.AdaptiveQuality` | The player's option: 0 off, 1 Balanced, 2 Performance. -1 follows the project's default. |
+| `mrbg.TargetFps` | Overrides the target frame rate. 0 follows the project setting. |
+| `mrbg.SafetyMargin` | Overrides the margin (0 to 0.9). -1 follows the project setting. |
+| `mrbg.LogProposals` | Writes a log line (category `LogMRBG`) when the proposals or the situation change. -1 follows the project setting. |
+| `mrbg.EvaluateSeconds` | Seconds between classifications (default 0.25). The budget is published every frame. |
+| `mrbg.Stats` | Logs the targets, the situation, every domain's p50 and p95 against its budget, the changes and the published budget. |
+| `mrbg.Decisions [n]` | Logs the last n decisions. |
+| `mrbg.Restore` | Gives every lowered knob back to its cap. |
+| `mrbg.Reset` | Restores, then clears the window, the log, the histories and the caps. |
+| `mrbg.ReloadPolicy` | Reads the policy asset again. |
+
+### Policy asset fields
+
+A policy is a **Render Budget Policy** data asset.
+
+| Field | Meaning |
+|---|---|
+| Policy Name | The name the panel and the log show. Empty uses the file name. |
+| Base | The shipped list (Balanced or Performance) the policy runs while Rules is empty. |
+| Max Changes Per Evaluation | How many knobs one evaluation may move. |
+| Rules | The rules, first match first. Each rule has an Id, a Situation, a Bottleneck (Any matches all), a Knob, a Delta (negative lowers quality, positive gives it back), a Floor (-1 is the knob's own minimum) and a Reason. |
+
+After an edit, press **Reload Policy** in the panel or run `mrbg.ReloadPolicy`.
+
+## Performance and budgets
+
+- The governor adds no second set of quality switches. Every knob in the table above is a setting the engine already has, so what it steers is exactly what you could set by hand.
+- It evaluates every `mrbg.EvaluateSeconds` (0.25 s by default) and publishes the budget every frame. No overhead figure has been measured, so none is quoted here.
+- The budget it publishes is what the [Mowo Simulation Lattice (MSL)](/docs/technology/simulation-lattice/) (`msl.BudgetMs`), the [Mowo Animation Scheduler (MAS)](/docs/technology/animation-scheduler/) (`a.BudgetMs`) and the post-effect budgets read, and the MAW pixel-error target moves with it. The governor tightens these when the game thread or the GPU is over budget and gives them back when the frame has room.
+- On a dedicated server it judges the game thread, the workers and memory. A knob whose setting does not exist in the running game is skipped.
+- A short, steady overload makes it step down a little at a time. A single long frame is a spike and moves only the knobs that spread work over frames, such as texture uploads.
+
+## Limits and known issues
+
+- GPU time trails the CPU times by the GPU's queue depth, so a GPU change is judged two or three frames late. The settle time covers that.
+- No target numbers have been measured on reference scenes yet, so the defaults are starting points.
+- The governor never raises a setting above its cap. If a player's setting is already low, there is nothing to give back.
+- Settings changed from the console or the command line are pinned: the governor does not write them.
+
+## Related
+
+- [Mowo Simulation Lattice](/docs/technology/simulation-lattice/)
+- [Mowo Animation Scheduler](/docs/technology/animation-scheduler/)
+- [Mowo Adaptive World](/docs/technology/adaptive-world/)
+- [Mowo Material Intelligence](/docs/technology/material-intelligence/)
+- [Mowo Unified Detail Field](/docs/technology/unified-detail-field/)
+- [Mowo Temporal Geometry](/docs/technology/temporal-geometry/)
+- [Mowo Trace](/docs/technology/mowo-trace/)
+- [Quality tiers](/docs/rendering/quality-tiers/)
+- [Large scenes](/docs/rendering/large-scenes/)

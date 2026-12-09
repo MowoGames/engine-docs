@@ -15,7 +15,8 @@ sources:
   - Engine/Source/Audio/Audio/Api/Audio/Components/AudioSourceComponent.h
   - Engine/Source/Gameplay/Game/Api/Gameplay/GeometricAcousticsSystem.h
   - Engine/Source/Gameplay/Game/Api/Game/MAcousticsStatics.h
-verifiedAt: 6967790a0
+  - Engine/Source/Gameplay/SceneRenderer/Api/Renderer/AudioOcclusionTracer.h
+verifiedAt: 358e2c154e
 ---
 
 Mowo works out how sound travels from the level's geometry. One occlusion rule applies to every sound, including world sources, proximity voice chat, radio speakers and AI hearing, so the creature on the far side of a door hears exactly what the player does.
@@ -33,6 +34,8 @@ Several walls on one ray add up in decibels and take the darkest cutoff, down to
 
 Turn occlusion on per source with `useOcclusion`; `occlusionSmoothing` sets how fast the voice glides to its new level. `audio.OcclusionRaycastBudget` (default 32) sources are traced each frame, the ones waiting longest first (nearer sources weigh more), so every source is reached within a bounded number of frames; the rest keep their last state in between. Each trace is a fan of `audio.OcclusionFanRays` rays (default 5: the straight ray and four around the listener, 25 cm out), averaged in linear gain, so a wall edge ramps a source in instead of flipping it between open and blocked.
 
+On a device with hardware ray tracing the renderer answers occlusion from the scene's ray-tracing structure instead of the physics scene, so decor and geometry with no collider occlude too. The audio update queues each source-to-listener segment, the renderer traces up to 256 of them per frame with inline ray queries and lists every surface they cross with that surface's material, and the answer is served a few frames later: until it lands (and whenever the device has no ray tracing, the path is off with `audio.OcclusionRayTracing 0`, or the budget runs out) the physics trace answers. A surface counts when the ray enters it, so a closed wall is one layer, not two. `audio.OcclusionRaycastBudget` bounds the segments audio asks for per frame on both paths.
+
 ## Rooms and portals
 
 Walls alone get doorways wrong: the wall beside an open door is concrete, but a voice in the next room comes round through the opening almost untouched. Add the architecture with two components: <Source symbol="FSoundPropagation" />
@@ -46,6 +49,8 @@ Propagation takes the louder of the straight path through the walls and the path
 
 An `AudioReverbZone` component makes a box or sphere reverberant. The highest-`priority` zone containing the listener wins, so a small closet zone can nest inside a warehouse zone. `fadeDistance` blends at the edge and `crossfadeRate` sets how fast the send follows. The reverb is parametric (`roomSize`, `damping`, `wet`, `dry`), or a convolution reverb when `irPath` names an impulse response. Only the SFX and Ambient buses get reverb; Music and Voice stay dry. <Source symbol="AudioReverbZoneComponent" />
 
+**Zones bound to rooms.** Set a zone's `roomId` to a room's id (a RoomVolume, or a [Virtual Interiors](/docs/technology/virtual-interiors/) interior's Audio Room) and the zone fills that room instead of its own shape: fully inside, and through each open portal joining the room to the listener's room it leaks by how far the door is open and how near the listener stands to it. Walking through a doorway crossfades from one room's reverb to the next, and a closed door cuts it. A Virtual Interiors interior is its Audio Room in the sound graph without a Room Volume, and each of its doors with no **Portal** of its own joins it to the other side at the door's live opening (a window counts as shut); a Room Volume or Portal you place yourself takes precedence. A `roomId` that names no room falls back to the zone's shape. <Source symbol="FReverbZoneSolver" />
+
 The zone follows its actor: rotate the actor and the box turns with it, scale it and the box (per axis) or the sphere (by the largest axis) grows with it. `fadeDistance` stays a distance in metres however the zone is scaled. <Source symbol="FReverbZoneSolver" />
 
 ## Reverb and reflections from geometry
@@ -58,6 +63,8 @@ With `audio.Acoustics` on (the default), the engine also traces the listener's s
 Both feed a convolution reverb on the submix named by `audio.EchoTailSubmix`. Surfaces absorb and scatter by material; set the coefficients in **Project Settings › Engine › Audio › Acoustic Materials**. <Source symbol="FEchoTail" />
 
 `audio.Acoustics.Geometry` picks what sound is traced against: the scan hierarchy (fast, with the ScanHierarchy Feature) or the physics scene. With the Feature or Kit, walls muffle sound against the same triangles the LiDAR scanner sees.
+
+The scan hierarchy is built in the background when Play starts, so the first frame does not wait for it. Until it is ready the level has no reverb or reflections from geometry, and situations wait to be witnessed (see Situations in the AI guide); an echolocation click made during that time waits for the build to finish. After that, the listener's surroundings are traced on a worker thread against the scan hierarchy. With the physics scene, they are traced on the game thread between physics steps. <Source symbol="FGeometricAcousticsSystem" />
 
 ## Echolocation
 

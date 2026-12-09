@@ -1,0 +1,128 @@
+---
+title: Debug draw from C++
+sidebarTitle: Debug draw
+description: Draw lines, shapes and text from game code, gate them behind categories and console switches, and register your own channel in the viewport's Show menu.
+order: 20
+sources:
+  - Engine/Source/Render/DebugDraw/Api/Tools/DebugDraw.h
+  - Engine/Source/Core/Core/Api/Core/DebugDrawChannels.h
+  - Engine/Source/RHI/RHI/Api/RHI/DebugDrawRenderer.h
+verifiedAt: 39f5ff6b6e
+---
+
+`DebugDraw` is the engine's immediate-mode drawing API for things you cannot see otherwise: a sight cone, a spawn ring, a path, a trigger volume, a label over an enemy. You call it every frame from your update code and the shapes appear that frame. This page is the programmer's side. For the viewport's own overlays and the other debug views, see [Debug views and debug drawing](/docs/rendering/debug-views/).
+
+## The shortest useful example
+
+```cpp wrap
+#include "Tools/DebugDraw.h"
+
+Mowo::DebugDraw& dd = Mowo::DebugDraw::Get();
+
+const Mowo::Vec3 muzzle(0.0f, 1.5f, 0.0f);
+const Mowo::Vec3 hit(0.0f, 1.5f, 12.0f);
+
+dd.DrawLine(muzzle, hit, Mowo::Vec4(1.0f, 0.2f, 0.2f, 1.0f));
+dd.DrawSphere(hit, 0.25f, Mowo::Vec4(1.0f, 0.2f, 0.2f, 1.0f));
+dd.DrawWorldText(hit + Mowo::Vec3(0.0f, 0.5f, 0.0f), "HIT 12.0m");
+```
+
+Colors are `Vec4` in the order red, green, blue, alpha. There is nothing to create and nothing to free.
+
+<Callout type="warning">
+Call the drawing functions from the main thread during update. The calls append to the frame's buffers without a lock; only the end-of-frame swap and `ClearPersistent` take one. If work on another thread needs to draw, collect the data and draw from the main thread.
+</Callout>
+
+## Thin and thick primitives
+
+| Kind | Calls | Use for |
+| --- | --- | --- |
+| Thin (one pixel) | `DrawLine`, `DrawRay`, `DrawArrow`, `DrawBox`, `DrawSphere`, `DrawCapsule`, `DrawCircle`, `DrawArc`, `DrawGrid` | Bulk geometry. A navigation mesh is hundreds of thousands of edges and these are cheap enough. |
+| Thick (screen pixels) | `DrawThickLine`, `DrawThickPolyline`, `DrawThickCircle`, `DrawThickBox`, `DrawThickSphere`, `DrawThickCapsule`, `DrawThickCone`, `DrawThickFrustum`, `DrawThickArrow`, `DrawScreenPoint`, `DrawSolidTriangle` | Anything a person must read: gizmos, selected-object outlines, component visualizers. Anti-aliased and the same width at 1 m and at 1 km. |
+| Text | `DrawWorldText` | Billboarded labels in a built-in 3x5 pixel font (digits, letters, common punctuation; lowercase draws as capitals). `height` is the glyph height in world units. |
+
+Thick primitives take an `FDebugLineStyle`:
+
+| Field | Default | Meaning |
+| --- | --- | --- |
+| `Thickness` | 1.5 | Width in output pixels. |
+| `Halo` | 0 | A dark outline on each side. It keeps a saturated color legible over a background of the same brightness. |
+| `Priority` | `World` | `World` hides behind opaque geometry; `Foreground` always draws, with the hidden part dithered. |
+| `Lifetime` | 0 | Seconds. 0 draws this frame only; a negative value keeps the primitive until `ClearPersistent()`. |
+
+```cpp wrap
+#include "Tools/DebugDraw.h"
+
+Mowo::FDebugLineStyle style;
+style.Thickness = 3.0f;
+style.Halo = 1.0f;
+style.Priority = Mowo::EDebugDepthPriority::Foreground;
+style.Lifetime = 2.0f; // stays for two seconds, even though you call it once
+
+const Mowo::Vec3 apex(0.0f, 2.0f, 0.0f);
+Mowo::DebugDraw::Get().DrawThickCone(apex, Mowo::Vec3(0.0f, 0.0f, 1.0f), 10.0f, 30.0f, Mowo::Vec4(1.0f, 1.0f, 0.0f, 1.0f), style);
+```
+
+A lifetime above zero is how you show an event that happened once, such as a hit or a spawn: draw it when it happens and the engine keeps it for you. Debug drawing is composited onto the final image after tonemapping and anti-aliasing, so colors reach the screen as you wrote them.
+
+For the thin primitives, `SetDepthTestEnabled(false)` makes the following calls draw through geometry, or use `DrawLineWithDepthTest` for one line.
+
+## Categories: draw only when it is switched on
+
+Drawing everything all the time buries the frame. The engine groups debug drawing into categories (`EDebugDrawCategory`): General, Perception, Navigation, Physics, Audio, Bounds, Director and Cover. A category is switched on or off, from code with `SetCategoryEnabled`, from the viewport's **Show > Debug Draw** menu, or from the console. Wrap your drawing in a scope and it follows that switch:
+
+```cpp wrap
+#include "Tools/DebugDraw.h"
+
+void DrawPatrolDebug(const Mowo::Vec3& from, const Mowo::Vec3& to) {
+	Mowo::FDebugDrawCategoryScope scope(Mowo::EDebugDrawCategory::Navigation);
+	Mowo::DebugDraw::Get().DrawArrow(from, to, Mowo::Vec4(0.0f, 1.0f, 0.0f, 1.0f));
+}
+```
+
+While the scope is alive, every primitive you issue is dropped when its category is off; the scope restores the previous category when it ends. The category switches are the console variables `dd.Perception`, `dd.Navigation`, `dd.Audio`, `dd.Bounds`, `dd.Director` and `dd.Cover`, plus the physics switches; General has no switch of its own and always draws. `DebugDraw::Get().SetEnabled(false)` turns all debug drawing off.
+
+## Add your own channel to the Show menu
+
+A category is a fixed engine list. Your own game systems add a **channel** instead: one console variable plus one line of registration. The viewport's **Show > Debug Draw** submenu is built from the registered list, so your switch shows up there with no editor code.
+
+```cpp title="EnemyDebug.cpp"
+#include "Core/DebugDrawChannels.h"
+#include "Core/IConsoleManager.h"
+#include "Tools/DebugDraw.h"
+
+namespace {
+
+// The switch itself is an ordinary boolean console variable.
+auto g_cvarEnemySight = Mowo::IConsoleManager::MakeConsoleVar<bool>(
+    "mygame.Debug.EnemySight", false, "Draw each enemy's sight cone");
+
+}
+
+// Group is the menu section; Label is the entry; Help is its tooltip.
+MOWO_REGISTER_DEBUG_DRAW_CHANNEL("My Game", "Enemy Sight", "mygame.Debug.EnemySight", "Each enemy's sight cone and the player it can see");
+
+void DrawEnemySight(const Mowo::Vec3& eye, const Mowo::Vec3& forward) {
+	if (!g_cvarEnemySight.Get()) {
+		return;
+	}
+	Mowo::FDebugLineStyle style;
+	Mowo::DebugDraw::Get().DrawThickCone(eye, forward, 12.0f, 35.0f, Mowo::Vec4(1.0f, 0.8f, 0.0f, 1.0f), style);
+}
+```
+
+Register at namespace scope next to the variable that draws. The registration leaves the registry when your module unloads, and registering the same variable again replaces the first entry, so a hot reload does not list it twice. The registry stores only names: the menu reads and writes the value through the console, so the menu, the console and a config file are the same switch. `FDebugDrawChannels::IsOn(cvar)` and `SetOn(cvar, bool)` do the same from code.
+
+<Callout type="tip">
+Name your variable with a `Debug` word and a prefix of your own so it does not collide with an engine switch, and default it to `false`. A debug overlay that is on by default ends up in screenshots.
+</Callout>
+
+## Tests
+
+`GetPendingPrimitives(priority)` returns what the calls since the last `EndFrame()` emitted, which is what a test inspects to check that a visualizer drew something.
+
+## Where to go next
+
+- [Viewport](/docs/editor/viewport/) for the Show menu and the editor's own overlays.
+- [Debug views and debug drawing](/docs/rendering/debug-views/) for view modes and GPU timings.
+- [Profiling](/docs/programming/profiling/) for numbers rather than pictures.

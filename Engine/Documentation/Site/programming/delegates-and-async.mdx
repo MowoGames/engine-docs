@@ -4,11 +4,12 @@ description: Let graphs bind to your C++ delegates, and write latent nodes as C+
 order: 7
 sources:
   - Engine/Source/Gameplay/Game/Api/Gameplay/GameplayDelegates.h
+  - Engine/Source/Core/Core/Api/Core/Delegate.h
   - Engine/Source/Gameplay/Game/Api/Game/MDelegateStatics.h
   - Engine/Source/Gameplay/VisualScripting/Api/VisualScripting/MAsyncAction.h
   - Engine/Source/Gameplay/VisualScripting/Api/VisualScripting/VisualScriptReflectedAsync.h
   - Engine/Source/Gameplay/Game/Api/Game/MAsyncActionProbe.h
-verifiedAt: 55f27937c
+verifiedAt: 39f5ff6b6e
 ---
 
 ## Delegates a graph can bind
@@ -33,9 +34,9 @@ A binding holds its Visual Scripting object weakly: when the object is destroyed
 
 Derive from `MAsyncAction`, describe the node in the class meta, make its inputs `ExposeOnSpawn` fields, and implement `Activate` and `Update`:
 
-```cpp title="UWaitForDoor.h" nocompile
+```cpp title="MWaitForDoor.h" nocompile
 MCLASS(meta = (AsyncAction = "Wait For Door", AsyncPins = "OnOpened, OnTimeout"))
-class UWaitForDoor : public Mowo::MAsyncAction {
+class MWaitForDoor : public Mowo::MAsyncAction {
 public:
 	MGENERATED_BODY()
 
@@ -67,3 +68,109 @@ The class appears in the node palette as **Wait For Door** with an input pin for
 Registration happens when the node catalog rebuilds (editor start, module load, hot reload); the hand-written registration of built-in actions stays available for engine code.
 
 <Source path="Engine/Source/Gameplay/VisualScripting/Api/VisualScripting/MAsyncAction.h" />
+
+## Two delegate types, on purpose
+
+The engine has two multicast delegates, and only one can be bound from a graph.
+
+| | `Mowo::MulticastDelegate<Args...>` | `Mowo::TMulticastDelegate<Args...>` |
+| --- | --- | --- |
+| Header | `Core/Delegate.h` | `Gameplay/GameplayDelegates.h` |
+| Handle | `FDelegateHandle` | `int32_t` |
+| Weak binds to an `MObject` | `AddWeak`, `AddWeakLambda` | No |
+| Bindable from a graph | No | Yes, with `ScriptAssignable` on the property |
+| Use it for | Engine and tool code that listens to events | Gameplay events designers react to |
+
+Use `TMulticastDelegate` for an event a designer should be able to hook (a goal scored, a lease granted) and `MulticastDelegate` everywhere else. They do not convert into each other. See [Events and messaging](/docs/programming/events-and-messaging/) for the Core one.
+
+```cpp wrap
+#include "Gameplay/GameplayDelegates.h"
+
+#include <cstdint>
+
+Mowo::TMulticastDelegate<int32_t, float> onScored;
+
+const int32_t handle = onScored.Add([](int32_t team, float points) {
+	// one listener
+});
+
+onScored.Broadcast(1, 3.0f);
+onScored.Remove(handle);
+```
+
+Because the handle is a plain integer, store it and remove it yourself. A listener that outlives the object it captured must remove itself first; this delegate does not drop dead listeners for you.
+
+## Binding a delegate from a graph, step by step
+
+<Steps>
+<Step title="Mark the delegate">
+In your C++ class, put `MPROPERTY(ScriptAssignable, ScriptCallable)` on a `TMulticastDelegate` member, as in the first example. `ScriptCallable` also lets a graph fire it when it has no arguments. Build the game module.
+</Step>
+<Step title="Add a function to the graph class">
+In a Visual Scripting class, add a function whose parameters match the delegate's arguments in order and type. For `OnScored` that is an integer and a float.
+</Step>
+<Step title="Bind it">
+In a graph that has the target object, place **Bind Delegate**. Give it the target, the delegate's property name (`OnScored`), the Visual Scripting object that owns the function, and the function's name. Keep the handle it returns in a variable.
+</Step>
+<Step title="Unbind when you are done">
+Call **Unbind Delegate** with the handle. If the Visual Scripting object is destroyed first, the binding does nothing instead of calling into it.
+</Step>
+</Steps>
+
+Arguments a graph can hold arrive as values; any other argument type arrives empty, so give a gameplay delegate only the types in the list above (numbers, bool, strings, vectors, quaternions and object pointers).
+
+## Writing an async action
+
+Think of an async action as a small state machine the graph waits on. The base class gives you a lifecycle and you provide the middle:
+
+1. **Construction.** The node creates an instance and writes the pin values into your `ExposeOnSpawn` fields.
+2. **`Activate()`.** Called once, after the inputs are in place. Start the work or record the start time. It is a pure virtual function, so every action implements it.
+3. **`Update(deltaSeconds)`.** Called every frame while active. Return `true` to keep going and `false` to retire the action.
+4. **`Fire(pin, outputs, terminal)`.** Runs one of the named exec outputs. A terminal fire (the default) ends the action and resumes the graph past the node. A fire with `terminal` false runs that output's chain and keeps the action alive, which is how a progress output works. `outputs` ride the node's data output for that fire.
+5. **`Cancelled()`.** If the graph is torn down before the action finished, this runs so you can release whatever `Activate` took.
+
+The names in `AsyncPins` become exec outputs in the order you list them, and every name you pass to `Fire` must be one of them. A name that is not listed has no output to run.
+
+```cpp title="MWaitForDoor.h" nocompile
+MCLASS(meta = (AsyncAction = "Wait For Door", AsyncPins = "OnOpened, OnTimeout, OnProgress"))
+class MWaitForDoor : public Mowo::MAsyncAction {
+public:
+	MGENERATED_BODY()
+
+	MPROPERTY(ExposeOnSpawn, EditAnywhere)
+	float TimeoutSeconds = 5.0f;
+
+	void Activate() override {
+		m_Elapsed = 0.0f;
+	}
+
+	bool Update(float deltaSeconds) override {
+		m_Elapsed += deltaSeconds;
+		Fire("OnProgress", { Mowo::VisualScriptValue::MakeFloat(m_Elapsed) }, false);
+		if (m_Elapsed >= TimeoutSeconds) {
+			Fire("OnTimeout");
+
+			return false;
+		}
+
+		return true;
+	}
+
+private:
+	float m_Elapsed = 0.0f;
+};
+```
+
+The progress fire keeps the action alive, so the graph can show a timer while it waits. The timeout fire is terminal and ends the node. Outputs are `VisualScriptValue`s made with the `Make...` helpers (`MakeFloat`, `MakeInt`, `MakeString`, `MakeObject`, and so on).
+
+Test an async action in a doctest case by spawning the graph or by driving `Activate` and `Update` yourself and reading `TakePending()`, which returns the fires since the last call. The engine ships a fixture class, `MAsyncActionProbe`, that waits a number of seconds and then fires `OnDone`; it exists for the registration tests and is not a gameplay class.
+
+## Which one to use
+
+| You need | Use |
+| --- | --- |
+| A designer reacts to an event your class raises | A `ScriptAssignable` `TMulticastDelegate` |
+| A graph waits for something and continues when it happens | An `MAsyncAction` |
+| A graph calls a function and gets an answer now | A `ScriptCallable` `MFUNCTION` |
+| A graph overrides behaviour your class defines | A script event ([Script events](/docs/programming/script-events/)) |
+| C++ code waits on a background job | `FAsyncTask` or the job system ([Threading and jobs](/docs/programming/threading-and-jobs/)) |

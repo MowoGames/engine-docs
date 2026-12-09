@@ -1,0 +1,266 @@
+---
+title: Mowo Trace (MTR)
+description: "Record, inspect and compare what a frame did: CPU scopes, GPU passes, memory, asset loads and network in one trace file you can query from the command line."
+order: 1
+status: partial
+sources:
+  - Engine/Source/Core/Core/Api/Core/TraceWriter.h
+  - Engine/Source/Core/Core/Api/Core/TraceReader.h
+  - Engine/Source/Core/Core/Api/Core/TraceStream.h
+  - Engine/Source/Core/Core/Api/Core/TraceQuery.h
+  - Engine/Source/Core/Core/Api/Core/TraceViewModel.h
+  - Engine/Source/Core/Core/Api/Core/TraceChannel.h
+  - Engine/Source/Core/Core/Api/Core/TraceRecords.h
+  - Engine/Source/UI/TraceViews/Api/TraceViews/TraceViewsWidget.h
+  - Engine/Source/UI/TraceViews/Api/TraceViews/TraceViewWidgets.h
+  - Engine/Source/Core/Core/Api/Core/Profiler.h
+  - Engine/Source/Core/Core/Api/Core/FFrameStats.h
+  - Engine/Source/RHI/RHI/Api/RHI/GpuTimings.h
+verifiedAt: 243656848d
+---
+
+Mowo Trace (MTR) is the engine's measurement layer. While your game runs it writes a `.mtrace` file: CPU scopes, GPU passes, memory, asset loads, network traffic and the events the other Mowo World Technologies emit. The editor Profiler, the MowoInsights viewer and the command line read that file back. For you it answers "why was this frame slow, and did my change help?" with numbers from your own scene instead of a guess. The other technologies report through it, because a budget you cannot measure is a guess.
+
+<Callout type="warning">
+**Status.** Available now: `.mtrace` recording and reading, live streaming from a running game, typed channels, task spans with dependencies, nested GPU passes per queue with transient memory, queue gauges, allocation attribution per asset and per cell, capture markers, frame statistics with percentiles and hitch buckets, text queries, and the Mowo Trace views in the editor Profiler and MowoInsights, including a baseline-and-compare flow with a significance test. Not yet measured: the overhead of tracing itself. There are no Visual Scripting nodes for it.
+</Callout>
+
+## What you'll see in your game
+
+- **A hitch you cannot reproduce on demand.** You play for ten minutes with a trace streaming. Afterwards the frame graph shows one tall bar. You click it and the frame timeline shows which thread was busy, which task it waited on, and which GPU pass ran long.
+- **A change you want to prove.** You set the run before your change as the baseline, make the change, capture the same flythrough again, and the Compare view lists what got slower and what got faster, with a mark where the difference is larger than the noise.
+- **Memory that only climbs.** You turn on allocation recording and play through three cells. The memory-owner treemap shows which assets and which world cells still hold bytes after you left.
+
+## How it works
+
+<Flow steps={["Your code and the engine emit records", "Writer thread streams .mtrace", "Editor views, MowoInsights, text queries"]} highlight={1} caption="The game thread never waits for the disk. When the writer falls behind, a frame is dropped from the trace and counted." />
+
+A trace holds typed records: frames, thread names, frame-stage markers, task spans with their dependencies, resolved GPU frames, queue gauges, recorded percentile windows, capture markers, channel events, large-block allocations and frees (with optional call stacks and an owning asset or cell), asset loads, network traffic, log lines, markers and the loaded module list. A writer thread streams them to disk, and a trace cut short by a crash is still readable up to the last complete record.
+
+CPU time comes from the profiler scope macros in C++. Frame statistics keep unclamped frame times and report p50, p95, p99, p99.9 and hitch buckets, so one long frame is not hidden by an average. GPU time comes from pass scopes. They are nested and kept per queue, and each resolved GPU frame records how many frames later it was read back.
+
+### Where a trace comes from
+
+| Source | How to start it | Where the file goes |
+|---|---|---|
+| Editor Profiler | **Stream MTR** (the button reads **Stop MTR** while it runs) | `.Mowo/Saved/Profiling` in the project, as a new timestamped `.mtrace` |
+| Trace views panel | **Capture** and **Stop capture** | The same folder, as `Capture-<date>-<time>.mtrace`; the finished trace opens in the views |
+| Project Settings | **Engine ▸ Mowo Trace ▸ Capture ▸ Stream** | The same folder |
+| Command line | `--trace=<file>` | The file you name |
+| Console variable | `mowo.Trace.File` set to a path; empty stops the trace | The path you set |
+
+Past `mowo.Trace.MaxSizeMB` (2048 by default) the trace continues in `<name>_001.mtrace`, `<name>_002.mtrace` and so on, so a long run does not become one huge file.
+
+### Channels
+
+A system registers a channel with a name and a field layout, then emits fixed-size events that the file batches. Readers skip records they do not know by size, so adding a channel does not break existing tools. Every channel appears in the Channels view, with its track, a graph of each numeric field and an event table, so a new channel needs no viewer code.
+
+These channels ship with the engine:
+
+| Channel | Emitted by |
+|---|---|
+| `mwc`, `mwc.Residency`, `mwc.Ownership` | [Mowo World Cells](/docs/technology/world-cells/): transitions, flag changes and what each cell owns |
+| `mps`, `mps.Frame` | [Mowo Predictive Streaming](/docs/technology/predictive-streaming/): every step of a request, and per-tick counters |
+| `mrbg` | [Mowo Render Budget Governor](/docs/technology/render-budget-governor/) |
+| `maw` | [Mowo Adaptive World](/docs/technology/adaptive-world/) |
+| `mas` | [Mowo Animation Scheduler](/docs/technology/animation-scheduler/) |
+| `mudf` | [Mowo Unified Detail Field](/docs/technology/unified-detail-field/) |
+| `muwi`, `muwi.Stats` | [Mowo Unified World Interaction](/docs/technology/unified-world-interaction/): every event the router collected, and per-channel counts for each drain |
+| `Vehicle.Wheels`, `Vehicle.Damage` | The vehicle system |
+
+Task spans and frame-stage markers are always recorded. Every other channel is recorded unless you limit the list with `mtr.Channels`.
+
+## Set it up in the editor
+
+<Steps>
+<Step title="Open the Profiler">
+Choose **Window ▸ Debug & Profiling ▸ Profiler**. The panel has **Record**, **Export trace**, **Stream MTR**, **Channels** and **Trace views** buttons.
+
+<Screenshot id="technology-trace-profiler" alt="The editor Profiler panel after a capture: frame graph on top, CPU timeline with scopes below, hot list on the right" caption="The Profiler panel showing a captured trace." />
+</Step>
+<Step title="Choose what to record">
+Open **Project Settings ▸ Engine ▸ Mowo Trace**. Leave the defaults for a first run. Turn on **Record Allocations** if you want the memory-owner views, and set **Serve On Port** if you want to watch the trace from MowoInsights while the game runs. Both are read when a trace starts, so set them first.
+
+<Screenshot id="technology-trace-settings-page" alt="Project Settings open on Engine > Mowo Trace, showing the Capture, Channels, GPU, Allocations and Live Viewer sections with Record Allocations switched on" caption="The Mowo Trace page in Project Settings." />
+</Step>
+<Step title="Pick the channels">
+Open the Profiler's **Channels** menu to switch channels on and off for the next stream. This writes `mtr.Channels`. The menu also adds capture markers while a stream runs.
+
+<Screenshot id="technology-trace-channels-menu" alt="The Profiler panel with its Channels menu open, listing mwc, mps and mrbg with check marks" caption="Choosing which channels the next stream records." />
+</Step>
+<Step title="Capture a run">
+Press **Stream MTR**, play the scene or press Play in the editor, then press **Stop MTR**. The trace is in `.Mowo/Saved/Profiling` in your project.
+</Step>
+<Step title="Read it">
+Press **Trace views** to swap the Profiler body for the Mowo Trace views, which read the whole run. Or open one of the dockable panels under **Window ▸ Debug & Profiling ▸ Mowo Trace**.
+</Step>
+</Steps>
+
+## Inspect it while it runs
+
+The [Profiler](/docs/editor/profiler/) panel shows the last few seconds in its capture ring. Its **Trace views** button swaps the panel body for the Mowo Trace views, which read a whole `.mtrace` run. MowoInsights shows the same views under **Trace views** in its header, so a trace reads the same in both.
+
+Five views also open as dockable panels of their own, under **Window ▸ Debug & Profiling ▸ Mowo Trace**: **Trace Timeline**, **Trace GPU Passes**, **Trace Gauges**, **Trace Memory Owners** and **Trace Compare**. Each panel shows one view with the frame graph above it. The panels and the Profiler's Trace views show the same trace. When you pick a frame or type a search in one, the others follow.
+
+Every view shares a frame graph on top. It shows frame times against the budget line, with p50, p95 and p99 bands and the capture markers as diamonds. When a baseline is set, the baseline's frame times are drawn as a faint line, so a slower run shows bars rising above it. Click a bar to select that frame. **Frame** and **Marker** step through frames and capture markers, and the search box filters every view by name.
+
+| View | Shows |
+|---|---|
+| Frame timeline | The selected frame's stage markers and task spans, one lane per thread, with dependency arrows and a table of the stages |
+| CPU threads | Task lanes two frames either side of the selection, with frame boundaries, dependency arrows, and how many dependencies never found a signalling task; **Isolate picked thread** keeps one thread |
+| GPU passes | The GPU frame resolved for the selected frame: nested passes per queue, a transient-memory strip, a strip per hardware counter with a point per counted pass, and a table of the passes |
+| Gauges | Every queue gauge with its last, mean and peak; the picked gauge plotted over the run with a faint line for the peak between samples |
+| Percentiles | p50, p95, p99, max and mean of frame, game, draw and GPU time, for the whole run, the baseline, and every window the run recorded |
+| Channels | Every channel with its event count, events per frame and drops; the picked channel's track over 30 frames either side, one numeric field plotted over the run (**Next field** moves to the next one), and its events as a table |
+| Memory owners | A treemap of live bytes by owner, a table of live, allocated and freed bytes per owning asset or world cell with totals for every asset and every cell, and the picked owner's live bytes plotted over the run |
+| Markers | Capture markers and bookmarks; click one to go to its frame |
+| Compare | This trace against the baseline: frame and stage percentiles, GPU passes, gauges, channel rates, memory owners and CPU scopes, with the significant changes first |
+
+<Screenshot id="technology-trace-gpu-passes" alt="A Trace GPU Passes panel docked beside the viewport: frame graph on top with one frame selected, nested render-graph passes per queue below it, and the transient-memory strip" caption="The GPU passes view for one selected frame." />
+
+The memory-owner treemap starts with one cell per owner kind: Assets, Cells and Unowned. Click a group to open it. Asset names open folder by folder, so `Props/Crate.mmesh` sits inside Props. Click an owner to pick it in the table and plot it. **Up** and **Top** move back out. Each cell's area is its live bytes. With a baseline set, a cell is red when it grew, green when it shrank and grey when it changed by less than 2%. A cell the baseline does not have is red. Without a baseline, cells are coloured by kind.
+
+<Screenshot id="technology-trace-memory-owners" alt="The Trace Memory Owners panel with the treemap open on the Cells group, a baseline set, and one red cell selected with its live-bytes plot below" caption="Live bytes by owner, compared with a baseline." />
+
+Every track zooms with the mouse wheel and pans by dragging. Hover a span to see its times, its queue wait and the transient memory it holds. Click a span to pick it.
+
+### Comparing two runs
+
+<Steps>
+<Step title="Set the baseline">
+Open or capture the run before your change, then press **Set baseline**. **Baseline file…** picks the baseline from a trace on disk instead.
+</Step>
+<Step title="Make the change">
+Change your scene, setting or code.
+</Step>
+<Step title="Capture again">
+Press **Capture**, play the same scene, then press **Stop capture**. The new trace opens in the views, already on **Compare**.
+</Step>
+</Steps>
+
+Compare marks a change with `*` when it is significant. The test resamples the frames of each trace 200 times. A change counts when the 95% interval of its difference stays clear of zero. A change shown as `?` has too few frames to tell. Memory owner and CPU scope rows are not tested. Red rows got slower and green rows got faster. Grey rows changed by less than the noise.
+
+<Screenshot id="technology-trace-compare" alt="The Trace Compare panel with a baseline set: frame percentile rows, a GPU pass row marked with an asterisk in red, and a green row below it" caption="Compare lists the significant changes first." />
+
+**Live** connects to the editor's own stream while **Stream MTR** runs with `mowo.Trace.Port` set. Otherwise it connects to a game started with that port. The views follow the newest frame until you pick another one.
+
+### Command line
+
+| Task | Command |
+|---|---|
+| Record | `MowoGame --trace=<file>` |
+| Serve live | add `--cvar=mowo.Trace.Port=1980`, then `MowoInsights --connect=127.0.0.1:1980` |
+| Let the game dial the viewer | `MowoInsights --listen=1980`, then `MowoGame --trace-to=<IPv4>:1980` |
+| Listen on the network | `--trace-bind=<address>`. `0.0.0.0` lets anyone on that network read the trace |
+| Query a file | `MowoInsights --query=summary Run.mtrace`. Other queries include `timeline`, `channels`, `channel --channel=<name>`, `gpu`, `owners`, `stages`, `percentiles`, `gauges` and `captures` |
+| Compare two files | `MowoInsights --compare <baseline> <other>` prints what the Compare view shows |
+
+[Profiling](/docs/programming/profiling/) lists every query and what it prints.
+
+## Visual Scripting
+
+Mowo Trace has no Visual Scripting nodes. Nothing in a graph can start a trace, add a bookmark or emit an event. Start one from the Profiler, Project Settings, the command line or C++.
+
+## C++
+
+Public headers: `Core/Profiler.h` (scope macros), `Core/TraceChannel.h` (channels), `Core/TraceWriter.h` (the writer), `Core/TraceReader.h` and `Core/TraceQuery.h` (read and query a file), `Core/TraceViewModel.h` (what the views draw). <Source path="Engine/Source/Core/Core/Api/Core/TraceWriter.h" />
+
+Wrap the work you want to see in a profiler scope. The scope shows up in the CPU timeline, the hot list and the Compare view:
+
+```cpp wrap
+#include "Core/Profiler.h"
+
+void SpawnWave() {
+	MOWO_PROFILE_SCOPE("Arena.SpawnWave");
+	// ... the work to measure ...
+}
+```
+
+Add a channel for numbers of your own. Declare it once with static storage. It appears in the Channels view without any viewer code:
+
+```cpp
+#include "Core/Profiler.h"
+#include "Core/TraceChannel.h"
+
+namespace {
+struct FArenaEvent {
+	Mowo::FTraceName arena;
+	uint32_t enemies;
+	float spawnMs;
+};
+
+const Mowo::TTraceChannel<FArenaEvent> g_arenaChannel("Game.Arena", {
+    MOWO_TRACE_FIELD(FArenaEvent, arena),
+    MOWO_TRACE_FIELD(FArenaEvent, enemies),
+    MOWO_TRACE_FIELD(FArenaEvent, spawnMs),
+});
+} // namespace
+
+void ReportArena(uint32_t enemies, float spawnMs) {
+	MOWO_PROFILE_SCOPE("Arena.Report");
+	if (g_arenaChannel.IsEnabled()) {
+		g_arenaChannel.Emit({ Mowo::FTraceName::Of("Arena_1"), enemies, spawnMs });
+	}
+}
+```
+
+`Emit` copies the event into the calling thread's ring and returns. A full ring drops the event and counts it per channel; it never blocks the thread. A bookmark marks a point in the trace, and a region marks a stretch of time:
+
+```cpp wrap
+#include "Core/TraceWriter.h"
+
+void MarkBossFight() {
+	Mowo::FTraceWriter::Get().AddBookmark("Boss fight starts");
+}
+```
+
+`AddRegion(label, startSeconds, durationSeconds)` records a region the same way. Both calls do nothing while no trace runs.
+
+## Settings reference
+
+All of these are on **Project Settings ▸ Engine ▸ Mowo Trace**, in the Capture, Channels, GPU, Allocations and Live Viewer sections. The **Stream** action on that page starts or stops a trace. See [Console variables](/docs/reference/console-variables/) for the generated list.
+
+| Setting (console variable) | Default | Effect |
+|---|---|---|
+| **Stream** (`mowo.Trace.File`) | empty | Stream every profiled frame to this `.mtrace` file. Empty stops the trace. `--trace=<file>` sets it at startup |
+| **Part Size** (`mowo.Trace.MaxSizeMB`) | 2048 | Size of one file part. Past it the trace continues in the next numbered file. 0 is one unbounded file |
+| **Percentile Window** (`mtr.PercentileFrames`) | 120 | Write p50, p95, p99, max and mean of frame, game, draw and GPU time every this many traced frames. 0 is off |
+| **Channels** (`mtr.Channels`) | empty | Comma-separated channels to record. Empty or `*` records every channel |
+| **Channel Ring** (`mtr.ChannelRingKB`) | 64 KB | Per-thread ring for channel events, task spans and frame stages. A full ring drops and counts events |
+| **Pass Timings** (`mtr.GpuPassTimings`) | While Recording | Never, Always or While Recording. Times every render-graph pass with a GPU timestamp pair, so the trace holds the whole pass tree with each pass's transient memory. While Recording also covers the editor Profiler while it records |
+| **Pipeline Statistics** (`mtr.GpuPipelineStats`) | While Recording | Never, With Pass Timings or While Recording. Gives each timed render-graph pass a hardware pipeline-statistics query (vertex, pixel, compute and mesh invocations, primitives in and out of the clipper). The editor Profiler shows the counts in its Timers ([Profiler](/docs/editor/profiler/#hardware-counters)), and the trace keeps the same numbers per pass. While Recording covers a trace and the editor Profiler. D3D12 and Vulkan only |
+| **Record Allocations** (`mowo.Trace.Allocations`) | off | Record allocation and free events of large blocks. Read when a trace starts. Needs the engine heap hook, so it records nothing under `--no-mimalloc` or `--asan` |
+| **Smallest Block** (`mowo.Trace.AllocMinBytes`) | 4096 B | Smaller blocks are not seen, so totals are lower bounds |
+| **Sample One In** (`mowo.Trace.AllocSample`) | 1 | Record one in N qualifying allocations |
+| **Call Stack One In** (`mowo.Trace.AllocStackSample`) | 0 | Attach a call stack to one in N recorded allocations. 0 is none. Use 16 or more |
+| **Serve On Port** (`mowo.Trace.Port`) | 0 | Serve the trace live on this loopback port. 0 is off. Read when the trace starts |
+| **Bind Address** (`mowo.Trace.Bind`) | empty | IPv4 address the live port listens on. Empty is loopback only; `0.0.0.0` lets anyone on the network read the trace |
+| **Push To** (`mowo.Trace.To`) | empty | `host:port` of a listening viewer (`MowoInsights --listen`) the game dials and pushes the trace to. Takes the place of the port |
+
+## Performance and budgets
+
+Tracing has a cost, and allocation tracing costs more. The overhead of tracing is not yet measured, so no figure is quoted here.
+
+- With **Record Allocations** off, each allocation pays one relaxed load. With it on, each qualifying allocation writes a record, and a call stack costs microseconds per sample.
+- Timed GPU passes spend the per-frame scope budget. The default, **While Recording**, times them only while a trace runs.
+- A pipeline-statistics query per pass costs a little GPU time. The default, **While Recording**, takes them only while a trace runs or the editor Profiler records.
+- The writer is on its own thread. When it falls behind, frames are dropped from the trace and counted, and the game thread does not wait.
+- Tracing is compiled out of the release configuration unless the build is a profile build. Use `dev` or `profile` for measured runs.
+
+[Mowo Render Budget Governor](/docs/technology/render-budget-governor/) records to the `mrbg` channel, which the Channels view lists like any other.
+
+## Limits and known issues
+
+- Allocation totals are lower bounds, because blocks smaller than `mowo.Trace.AllocMinBytes` are not recorded.
+- The treemap matches owners between two runs by name, so an owner that was renamed reads as new.
+- Tracing is meant for development builds. The cost of tracing is not yet measured.
+- The live port listens on loopback only unless you set `mowo.Trace.Bind`. With `0.0.0.0` anyone on the network can read the trace.
+- There are no Visual Scripting nodes.
+- A trace written before format version 4 carries no hardware pipeline-statistics counters, so the GPU passes view shows no counter strips for it.
+
+## Related
+
+- [Profiling](/docs/programming/profiling/) for every query and the MowoInsights viewer.
+- [Profiler and debug views](/docs/editor/profiler/) for the capture ring.
+- [Mowo World Cells](/docs/technology/world-cells/), [Mowo Predictive Streaming](/docs/technology/predictive-streaming/) and [Mowo Render Budget Governor](/docs/technology/render-budget-governor/), which report through channels.
+- [Mowo World Technologies](/docs/technology/) for the whole family.

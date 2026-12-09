@@ -1,12 +1,12 @@
 ---
 title: Profiler and debug views
 sidebarTitle: Profiler
-description: Record and scrub recent frames in the Insights profiler, find hitches with the Frame Timeline, export and open traces, and use the render debug view.
+description: Record and scrub recent frames in the Insights profiler, export and open traces, use the render debug view, and find the other debug and profiling windows.
 order: 21
-verifiedAt: 6967790a0
+verifiedAt: 243656848d
 ---
 
-The editor's profiler reads the timing recorders the engine already has and keeps the last few hundred frames, so you can go back and look at a hitch after it happened. Open it with **Window ▸ Debug ▸ Profiler**; it opens as a tool document titled **Insights**, beside the level. For the recorders themselves and the `stat` commands, see [Programming](/docs/programming/).
+The editor's profiler reads the timing recorders the engine already has and keeps the last few hundred frames, so you can go back and look at a hitch after it happened. Open it with **Window ▸ Debug & Profiling ▸ Profiler**; it opens as a tool document titled **Insights**, beside the level. For the recorders themselves and the `stat` commands, see [Programming](/docs/programming/).
 
 <Screenshot id="editor-profiler-insights" alt="The Insights profiler tool document: the toolbar with Record on, Frame 4211, CPU, GPU and Memory toggles and Export trace; the frame chart with one tall red bar over the dashed 16.67 ms budget selected; the timeline with Game thread, Render thread, RHI, GPU and Task workers tracks; and the Timers table sorted by Max ms." />
 
@@ -14,15 +14,48 @@ The editor's profiler reads the timing recorders the engine already has and keep
 
 | Part | What it shows |
 | --- | --- |
-| Toolbar | **Record**, **Frame N** (reads **Live** while following the newest frame; click to go back to live), **CPU**, **GPU** and **Memory** toggles, **Export trace** |
+| Toolbar | **Record**, **Frame N** (reads **Live** while following the newest frame; click to go back to live), **CPU**, **GPU**, **Memory** and **Shaders** toggles, **Export trace**, **Stream MTR**, **Channels** and **Trace views** |
 | Frame chart | One bar per retained frame against the dashed 16.67 ms budget. Click a bar to select that frame |
 | Timeline | The selected frame, one track per thread: Game thread, Render thread, RHI, GPU, and Task workers (every other thread folded into one). Click to set the playhead; <Kbd>Ctrl</Kbd> + wheel zooms |
-| Timers | The frame's scopes and GPU passes summed by name: inclusive ms, exclusive ms, **Max ms** (the worst time that name took in any retained frame) and calls. Click a header to sort; <Kbd>Ctrl+F</Kbd> filters |
+| Timers | The frame's scopes and GPU passes summed by name: inclusive ms, exclusive ms, **Max ms** (the worst time that name took in any retained frame), calls, and for render passes **VRAM**, **Traffic (est.)**, **GB/s (est.)** and the hardware counters **VS**, **PS**, **CS**, **MS**, **Prims** and **Clipped**. Click a header to sort; <Kbd>Ctrl+F</Kbd> filters |
 
-With **Memory** on, the table shows memory by tag (live, peak, budget, count). Memory tracking is compiled out of a normal build, so the tag rows are missing there; build with `mbt build --memtrack` to see live bytes per tag. Two video-memory rows are always present: **VRAM (driver, local)** with the budget the operating system currently grants the editor, and **VRAM (registered resources)**, the bytes the [Memory Viewer](#memory-viewer) can attribute to a resource.
+With **Memory** on, the table shows memory by tag (live, peak, budget, count). Memory tracking is off until you start the editor with `-memtrack` (or set `mowo.MemTrack 1`), so the tag rows are missing until then; a release build has none unless it was built with `mbt build --memtrack`. Two video-memory rows are always present: **VRAM (driver, local)** with the budget the operating system currently grants the editor, and **VRAM (registered resources)**, the bytes the [Memory Viewer](/docs/editor/memory-viewer/) can attribute to a resource.
+
+### GPU memory and bandwidth
+
+While the profiler records, every render pass gets its own GPU timing, so the GPU track and the Timers list each pass by name, not only the larger scopes around them. Three columns are filled for those passes and show `-` for everything else:
+
+- **VRAM** is the temporary render-target memory held while the pass ran. Textures that share memory across passes are counted only while they are in use.
+- **Traffic (est.)** adds up the full size of every texture and buffer the pass reads plus every one it writes. A resource it both reads and writes counts twice.
+- **GB/s (est.)** is that traffic divided by the pass's GPU time.
+
+The traffic figure is an estimate. It is worked out from resource sizes, not read from hardware counters, and it does not account for mipmaps, compression or cache hits. Use it to compare passes with each other or with the same pass in another frame, not as a measured bandwidth. Per-pass timing uses part of the GPU's per-frame timestamp budget. `mtr.GpuPassTimings` sets when it runs: `0` never, `1` always, `2` (the default) while a trace or the profiler is recording. Exported `.mprof` traces keep both columns.
+
+### Hardware counters
+
+While the profiler records on D3D12 or Vulkan, each render pass also runs a GPU pipeline-statistics query. Unlike the traffic estimate, these numbers are counted by the GPU. Large counts are shortened (`120K`, `3.40M`).
+
+| Column | What the GPU counted |
+| --- | --- |
+| **VS** | Vertex shader invocations |
+| **PS** | Pixel shader invocations |
+| **CS** | Compute shader invocations |
+| **MS** | Mesh shader invocations |
+| **Prims** | Primitives that reached the clipper, whether assembled from vertices or emitted by a mesh shader |
+| **Clipped** | Primitives the clipper passed on to rasterization |
+
+A cell reads **n/a** when the device cannot count that value, and the title above the table says why. On Metal no column is counted. **MS** reads n/a on a D3D12 device without the extended statistics query, and on a Vulkan device without mesh shader queries. A cell reads `-` for a CPU scope, and for a GPU pass that took no query, such as a pass on the async-compute queue.
+
+Passes recorded in parallel (G-Buffer, shadow cascades, velocity) are counted per command list and summed, so their rows show the whole pass. When part of a pass was not counted in time, its cells show what was counted with a `+` (`120K+`): the real figure is at least that.
+
+The counters arrive with the pass timings, a frame or two late, and the profiler never waits for them. `mtr.GpuPipelineStats` sets when they are taken: `0` never, `1` whenever passes are timed, `2` (the default) while the profiler or a trace records. Exported `.mprof` traces keep the counters, the `+` mark, and the reason when the device had none.
+
+### Shader cost
+
+**Shaders** fills the table with the instruction count of every shader permutation, stage and target in the shader archive, most expensive first. The counts are split into ALU, texture, memory and control-flow instructions. Every shader build counts them and stores them with the cooked shaders, so the view needs no running scene. The **Target** column names the bytecode that was counted: `spirv` (Vulkan) is counted from the SPIR-V itself and `dxil` (D3D12) from the compiler's disassembly. Targets that cannot be counted, such as Metal, WebGPU and D3D11 bytecode, show a row reading **n/a**, and the title above the table says why. Because the code is counted before the graphics driver optimises it, compare permutations with each other rather than reading the counts as GPU cycles, and compare within one target. <Kbd>Ctrl+F</Kbd> filters by shader name or target. If the archive was built by an older `mbt`, the view reads **No shader costs** until the shaders are rebuilt.
 
 <Callout type="note">
-GPU timings arrive a frame or two late, which is the cost of timestamp queries. Passes on the async-compute queue carry no timestamps, so the GPU track shows the graphics queue only.
+GPU timings arrive a frame or two late, which is the cost of timestamp queries. On D3D12, passes on the async-compute queue are timed too and are listed as `Async:<pass>`. On Vulkan they carry no timestamps, so the GPU track shows the graphics queue only.
 </Callout>
 
 ## Recording and scrubbing
@@ -35,40 +68,46 @@ Selecting a frame freezes the ring so the frame does not slide away while you re
 
 **Export trace** writes every retained frame to a new file named `Capture-YYYYMMDD-HHMMSS.mprof`, in the folder of the last trace you opened or exported, or in the project's `.Mowo/Saved/Profiling` folder. Earlier exports are never overwritten. **Open trace…** (right-click menu, or the empty state) opens any trace through a file picker and reads it back into the same ring, so a trace a colleague sent you scrubs exactly like a live capture. If the ring holds a recording you have not exported, the editor asks whether to replace it, and nothing is replaced until you choose **Replace**. A `.mprof` is a text file: one block per frame with its timings, scopes, GPU passes, memory tags and counters, plus the graphics API and device it was taken on.
 
-## Frame Timeline
+## Trace views
 
-**Window ▸ Debug ▸ Frame Timeline** is a compact timing view over the same capture ring; it records nothing unless the profiler's Record (or `mowo.Profiler.Capture`) is on.
+**Trace views** swaps the panel body for the Mowo Trace views, which read a whole `.mtrace` run instead of the ring's last 300 frames. The toolbar above stays, and the panel remembers which body was showing. The views have their own buttons:
 
-**Window ▸ Debug ▸ Web Requests** lists the engine's HTTP requests with their timing breakdown, latency and error figures and a live bandwidth graph; select a request to inspect its headers and sizes. A URL filter narrows the list, and **Clear** empties it. Requests are recorded only while the tab is visible. See [HTTP](/docs/programming/http/).
+- **Open…** opens a `.mtrace` file.
+- **Live** watches the editor's own stream while **Stream MTR** runs with `mowo.Trace.Port` set. Otherwise it watches a game started with that port.
+- **Set baseline** takes the trace in front as the run to compare against. While a stream runs, it also writes a Baseline capture marker into it. **Baseline file…** picks the baseline from disk.
+- **Capture** streams a new `Capture-YYYYMMDD-HHMMSS.mtrace` into the trace folder. **Stop capture** closes it and opens it in the views, on **Compare** when a baseline is set.
 
-- **Frames**: per frame, three bars side by side for the game thread, the draw phase and the GPU. A red tick marks a spike. Click or drag to select a frame; the profiler then shows the same frame. **Live** follows the newest frame.
-- **Track**: the selected frame's scopes and GPU passes over time, one lane per thread, every call as its own block. The wheel zooms around the cursor, dragging pans, and hovering a block shows its start, duration, lane and share of the frame.
-- **Spikes**: frames more than twice the median and more than 2 ms above it, each with the lane that grew most and its widest scope. Click a row to select the frame.
+To check a change, press **Set baseline**, make the change, then use **Capture** and **Stop capture** around the same play-through. The nine views and how Compare marks a significant change are described in [Mowo Trace](/docs/technology/mowo-trace/#editor-views).
 
-## Memory Viewer
+**Window ▸ Debug & Profiling ▸ Mowo Trace** opens five of the views as dockable panels: **Trace Timeline**, **Trace GPU Passes**, **Trace Gauges**, **Trace Memory Owners** and **Trace Compare**. They dock beside the Profiler, carry the same buttons, and show the same trace as the Profiler's Trace views. A frame picked in one is picked in all of them.
 
-**Window ▸ Debug ▸ Memory Viewer** answers "where did the video memory go". The engine records every texture, render target, buffer, acceleration structure and shader binding table the graphics backend allocates, with its size, kind, name, dimensions and format, the heap it sits in and its offset, and the asset it was created for. The document refreshes twice a second while it is open.
+## Other debug and profiling windows
 
-| Part | What it shows |
-| --- | --- |
-| Totals | Bytes and allocations the registry holds, then the driver's local and shared usage against the budget. The two differ by what the engine does not track (swap chains, driver internals, other processes) |
-| Kinds | Bytes per kind: texture, render target, depth, vertex, index, constant and storage buffers, upload, readback, acceleration structure, shader binding table |
-| Filter and Group | The search box matches name, kind, asset path and format. **Group** shows each allocation, adds them up per asset, or per kind |
-| Heaps | One bar per heap the allocator carves resources out of: registered bytes over the heap's size. An allocation that owns its memory has no heap and reads **dedicated** |
-| Table | **Name**, **Kind**, **Size**, **Asset**, **Dimensions** (width x height, then `m` for mips and `[n]` for layers), **Format** and **Heap + offset**. Click a header to sort |
+Everything below lives under **Window ▸ Debug & Profiling** unless noted, and each has its own page.
 
-The asset column is the virtual path of the asset whose load created the resource. Textures, meshes and streamed texture mips carry it; resources the renderer makes for itself (render graph targets, GPU scene buffers) show no asset, and **Group ▸ asset** lists their bytes as `(unattributed)`.
-
-Registering costs one lock per allocation. `r.GpuMemory.Registry 0` turns it off; allocations made while it is off are not listed. `r.GpuMemory.Dump [N]` writes the same numbers to the log without opening the editor: totals by kind, the N largest assets (default 20) and the N largest allocations.
-
-<Callout type="note">
-Metal reports the size of a resource's own allocation and no heap, so the heap bars list the Direct3D 12 and Vulkan heaps only. A render-graph heap is listed once, as an **Image heap** allocation; the images placed in it are not listed separately.
-</Callout>
+| Window | Use it to | Guide |
+| --- | --- | --- |
+| **Frame Timeline** | Find hitches in the same capture ring: a frames strip, a per-thread track and a spike list, plus a trends view against saved runs | [Frame Timeline](/docs/editor/frame-timeline/) |
+| **Perf Trends** | Compare benchmark runs across builds and flag regressions | [Perf Trends](/docs/editor/perf-trends/) |
+| **Memory Viewer** | See where the video memory went, by allocation, asset or kind | [Memory Viewer](/docs/editor/memory-viewer/) |
+| **Render Graph** | Read how the last frame was scheduled, and steer the `r.RDG.*` variables | [Render Graph viewer](/docs/editor/render-graph-viewer/) |
+| **Web Requests** | Inspect the engine's HTTP requests, timings and redacted headers | [Web Requests](/docs/editor/web-requests/) |
+| **Network Debug** | Simulate bad networks and record a session for rewind | [Network debug and rewind](/docs/editor/net-debug-and-rewind/) |
+| **Automation** | Run the test executables from the editor and review screenshots | [Automation runner](/docs/editor/automation-runner/) |
+| **Console Variables** | Browse, search, edit and save every console variable | [Logs and console](/docs/editor/logs/#the-console-variables-browser) |
+| **Window ▸ Features ▸ Streaming & Residency** | See what the streamers hold against their budgets | [Streaming and residency](/docs/editor/streaming-and-residency/) |
+| **Tools ▸ Debug ▸ Game UI Inspector** | Inspect a running game's UI | [Game UI Inspector](/docs/editor/ui-inspector/) |
+| **Window ▸ Logs & History ▸ Environmental Memory** | Inspect and checkpoint the world journal | [Environmental Memory panel](/docs/editor/world-journal/) |
 
 ## Render Debug
 
-**Window ▸ Debug ▸ Render Debug** shows the level viewport's view modes as a grid you can click: buffer visualizations (base colour, normals, roughness, metallic, ambient occlusion, depth, velocity, custom depth and stencil, emissive), lighting views (detail lighting, lighting only, Global Illumination, reflections, shadow cascades, light complexity) and the optimization views (overdraw, LOD coloration), with **Reset to Lit**. On a GPU with hardware ray tracing, **Path Tracing** joins the Lighting group. The same modes are on the viewport's view-mode menu ([Viewport](/docs/editor/viewport/)).
+**Window ▸ Debug & Profiling ▸ Render Debug** shows the level viewport's view modes as a grid you can click: buffer visualizations (base colour, normals, roughness, metallic, ambient occlusion, depth, velocity, custom depth and stencil, emissive), lighting views (detail lighting, lighting only, Global Illumination, reflections, shadow cascades, light complexity) and the optimization views (overdraw, LOD coloration), with **Reset to Lit**. On a GPU with hardware ray tracing, **Path Tracing** joins the Lighting group. The same modes are on the viewport's view-mode menu ([Viewport](/docs/editor/viewport/)).
+
+## AI Debug
+
+**Window ▸ Features ▸ AI Debug** shows the AI systems that otherwise only logged: crowd tier counts, the schedule hour (with an override), situations, the director's phase and tension (with buttons to force a phase) and the decision log. Pick an agent in the list, the outliner or the viewport to follow it. Overlay switches draw the selected agent's path and perception cone and, optionally, every scheduled agent's activity and the director's tension per player in the viewport.
 
 ## Related
 
-- [Network debugging](/docs/editor/play-in-editor/) for multiplayer sessions.
+- [Network debug and rewind](/docs/editor/net-debug-and-rewind/) for multiplayer sessions.
+- [Play in editor](/docs/editor/play-in-editor/).

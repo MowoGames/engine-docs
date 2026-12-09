@@ -23,7 +23,10 @@ sources:
   - Engine/Source/Gameplay/Game/Api/Game/AVisualScriptGameMode.h
   - Engine/Source/Core/Core/Api/Core/MSubsystem.h
   - Engine/Source/Gameplay/Game/Api/Game/FCheatManager.h
-verifiedAt: 1c61d8908
+  - Engine/Source/Gameplay/Game/Api/Game/Framework/AGameHUD.h
+  - Engine/Source/Gameplay/Game/Api/Game/Framework/GameplayFramework.h
+  - Engine/Source/Gameplay/SceneTypes/Api/Renderer/SceneEnvironment.h
+verifiedAt: f1b9a1c5b3
 ---
 
 Mowo ships the same framework classes you know from Unreal: a game mode that holds the rules, a game state that holds match status, controllers that possess pawns, and a character class with movement built in. The framework is optional. A project that names no game mode class gets plain actors and nothing else.
@@ -46,9 +49,11 @@ Mowo ships the same framework classes you know from Unreal: a game mode that hol
 
 ## How a match starts
 
-When the start scene begins play, the host looks up the project's game mode class by name and calls `MWorld::InitializeGameMode`. The packaged runtime and play-in-editor do this the same way. If the name is not a registered class, both log a warning and fall back to the base `AGameMode`. If the setting is empty, no framework actors are spawned.
+When the start scene begins play, the host looks up the game mode class by name (the level's **World Settings › Game mode**, else the project's) and calls `MWorld::InitializeGameMode`. The packaged runtime and play-in-editor do this the same way. If the name is not a registered class, both fall back to the base `AGameMode`: the packaged game logs a warning, and play-in-editor logs an error with the reason the game module did not load and shows a notification. If no game mode is set, no framework actors are spawned, unless the level sets a **Game mode prefab**.
 
 <Flow steps={["InitializeGameMode", "InitGame", "StartMatch", "Spawn game state", "Spawn player controller", "Spawn default pawn at a player start", "Possess + PostLogin", "Match InProgress"]} highlight={2} caption="StartMatch spawns the framework actors in this order. A second call does nothing." />
+
+A joining player reaches `AGameMode::PreLogin` on the host before anything spawns for it: return false with a reason to refuse the join (the reason shows on the player's join-refused screen and the connection closes), for a closed lobby, a private match or a cap of your own. A player rebinding a held slot is not asked again. <Source symbol="AGameMode" />
 
 `StartMatch` spawns the game state, the player controller, the controller's player state and HUD when the game mode names those classes, and the default pawn, possesses the pawn, fires `PostLogin`, and sets the match to `InProgress`. The pawn is placed at the `APlayerStart` whose player index matches the game mode's `playerIndex`, or the first one found. With no player start in the world, the pawn spawns at the origin.
 
@@ -169,11 +174,11 @@ Create the pawn, the HUD, the player state and the rest as Visual Scripting clas
 Create a game mode class, open its Class Defaults, and pick the classes. A game mode placed in a level carries the same properties in Details, so one level can play differently from the project default.
 </Step>
 <Step title="Choose the game mode">
-**Project Settings › Project › Maps & Modes › Game Mode Class** sets the project's game mode. **World Settings › Game mode** overrides it for one level. Play-in-editor and the packaged game resolve it the same way. The **Selected game mode** block on the Maps & Modes page shows what the chosen mode spawns, class by class, so a missing choice is visible before you press Play.
+**Project Settings › Project › Maps & Modes › Game Mode Class** sets the project's game mode. **World Settings › Game mode** overrides it for one level. Play-in-editor and the packaged game resolve it the same way. The **Selected game mode** block on the Maps & Modes page shows what the chosen mode spawns, class by class, with its **Default Pawn Prefab** and **HUD Prefab**, so a missing choice is visible before you press Play.
 </Step>
 </Steps>
 
-An empty **Player State** or **HUD** property spawns nothing, so a project that sets neither behaves as it did before these classes existed. A class that is not registered, or does not derive from the property's type, is logged as an error and Play falls back to the base class for that slot.
+An empty **Player State** property, or an empty **HUD** with no **HUD Prefab**, spawns nothing, so a project that sets neither behaves as it did before these classes existed, and no game carries a HUD it did not choose. A class that is not registered, or does not derive from the property's type, is logged as an error and Play falls back to the base class for that slot.
 
 ### Player state
 
@@ -187,13 +192,31 @@ The game mode spawns a player state for its own local player and, on the host, f
 
 `AHUD` has one property, **Screens**: the `.ui` assets the player always sees. The HUD shows them when play begins and removes them when it ends or the controller is destroyed, in the editor's Play viewport and in the game alike. The screen stack can come up a moment after the first `BeginPlay`, so a HUD waits for it and shows its screens on the next tick; a screen that fails to load is logged once and skipped. One HUD exists per local player controller. <Source symbol="AHUD" />
 
+`AGameHUD` is a ready HUD class that drives a HUD, a pause menu, a settings screen and a win or lose screen from the [gameplay components](/docs/gameplay/gameplay-components/). It ships with no screens and adds no input: a project names it as **HUD Class** and sets the screens it wants, or saves it with its screens as a **HUD Prefab** (below). See [A template's HUD and pause menu](/docs/ui/game-hud-and-pause-menu/). <Source symbol="AGameHUD" />
+
+## A prefab pawn and a prefab game mode
+
+The pawn does not have to be a class. Set the game mode's **Default Pawn Prefab** to a prefab whose root actor is a pawn, and the player gets that prefab: the pawn with every component you added to it in Details, all present before its `BeginPlay`. Build a player from an `ACharacter` and the [gameplay components](/docs/gameplay/gameplay-components/), save it as a prefab, and no pawn subclass is needed. Respawns and restarts use the prefab too. A prefab whose root is not a pawn is removed and logged as an error, and a prefab that cannot be loaded falls back to **Default Pawn**; Play in editor loads the prefab, and the meshes, animations and montages it names, in the background while the level is open, so pressing Play does not wait for them. <Source symbol="AGameMode" />
+
+The HUD works the same way. Set the game mode's **HUD Prefab** to a prefab whose root actor is a HUD, and each local player gets that prefab instead of **HUD Class**: typically `AGameHUD` with its **Screens**, **Pause Menu Screen**, **Settings Screen** and **Result Screen** set in Details, all in place before its `BeginPlay`. A class carries no screens of its own, so the prefab is how a level or a template sets them without a HUD subclass. A prefab whose root is not a HUD is removed and logged as an error, and a prefab that cannot be loaded falls back to **HUD Class**; with no prefab set, **HUD Class** spawns exactly as before. Play in editor loads the HUD prefab, and the screens it names, in the background like the pawn prefab.
+
+The game mode itself can be a prefab: **World Settings › Game mode prefab** spawns a prefab whose root is an `AGameMode` instead of a class, so the rules, the pawn and HUD prefabs and any components on the game mode are set on one asset. Play in editor walks it too: the game mode prefab, then the pawn and HUD prefabs it names, then what those name. With only a prefab set, the level uses the base `AGameMode` if the prefab cannot be spawned. <Source path="Engine/Source/Gameplay/SceneTypes/Api/Renderer/SceneEnvironment.h" />
+
+The game mode finds a **Game Rules** component on any actor in the level and forwards kills, collected items, score, respawns and completed objectives to it; `RestartLevel` restarts it.
+
+A player that falls below the level's **Kill Z** is not destroyed: with a Health component its pawn dies of `FellOutOfWorld` (`GetLastDamageType` on the Health component says so), which costs a life and lets Respawn or the rules' restart bring it back; with only a Respawn component it respawns at once; with neither, the game mode destroys the fallen pawn and calls `RestartPlayer` for its controller. `RestartPlayer` itself only unpossesses the controller's old pawn, so a caller that replaces a pawn destroys the old one first. <Source symbol="Scene" /> Override `NotifyActorKilled`, `NotifyItemCollected`, `NotifyScoreAwarded`, `NotifyPlayerRespawned`, `NotifyObjectiveCompleted` or `RestartLevel` in a game mode subclass to change that.
+
+## Quitting the game
+
+`FGameplayFramework::RequestQuit()` quits from gameplay code or a menu button: the packaged game stops, and Play in editor ends the session instead of closing the editor. <Source path="Engine/Source/Gameplay/Game/Api/Game/Framework/GameplayFramework.h" />
+
 ## Possession
 
 `AController::Possess(pawn)` releases the current pawn first, then calls the pawn's `PossessedBy`. Override `OnPossess` and `OnUnPossess` on a controller subclass to react. <Source symbol="AController" />
 
 A pawn gathers movement through `AddMovementInput(direction, scale)`. The character movement component consumes the accumulated intent each frame; a plain `APawn` without one consumes it in its own `Tick`. <Source symbol="APawn" />
 
-`ACharacter` also implements `IDamageable`: `TakeDamage` routes into the ability system's `Health` attribute and returns the health actually removed. <Source symbol="ACharacter" />
+`ACharacter` also implements `IDamageable`: `TakeDamage` goes to its Health component when it has one (see [Gameplay component library](/docs/gameplay/gameplay-components/)), otherwise into the ability system's `Health` attribute, and returns the health actually removed. Every frame a character writes `Speed`, `Direction`, `IsInAir`, `IsCrouching` and `IsDead` into its animation graph; the names are its **Animation Parameters** properties. <Source symbol="ACharacter" />
 
 ## Input contexts on the controller
 
@@ -254,7 +277,7 @@ A Visual Scripting class can take `AActor`, `APawn`, `ACharacter`, `AGameMode`, 
 
 ## Cheats
 
-`cheat <name> [args]` in the console runs a cheat against the running world and the local player's pawn; `cheat` alone lists them. Cheats are off in release builds.
+`cheat <name> [args]` in the console runs a cheat against the running world and the local player's pawn; `cheat` alone lists them. Release builds do not contain cheats at all: the table, the built-in cheats and the `cheat` command are compiled out, and `FCheatManager::SetEnabled` does nothing there (`FCheatManager::IsCompiledIn()` tells which you have).
 
 | Cheat | Does |
 |---|---|
@@ -267,10 +290,11 @@ A Visual Scripting class can take `AActor`, `APawn`, `ACharacter`, `AGameMode`, 
 | `DestroyAll <class>` | Destroys every actor of the class and its derived classes, except the pawn. |
 | `Feature [<name> on\|off]` | Lists the [Game Features](/docs/gameplay/game-features/) or switches one. |
 
-Register your own with `FCheatManager::Register(name, help, handler)`. The handler receives the world, the player controller and the pawn, and the arguments split on spaces, and answers with a message. `FCheatManager::UnregisterOwnedBy` removes everything a Feature or Kit registered. `FCheatManager::SetEnabled` turns the whole set on or off.
+Register your own with `FCheatManager::Register(name, help, handler)`. The handler receives the world, the player controller and the pawn, and the arguments split on spaces, and answers with a message. `FCheatManager::UnregisterOwnedBy` removes everything a Feature or Kit registered. `FCheatManager::SetEnabled` turns the whole set on or off in the configurations that have cheats.
 
 ## Related
 
+- [Gameplay component library](/docs/gameplay/gameplay-components/) for health, pickups, objectives and game rules
 - [Input](/docs/gameplay/input/) for mapping contexts and bindings
 - [Character movement](/docs/gameplay/character-movement/) for movement modes
 - [Project settings](/docs/editor/project-settings/)

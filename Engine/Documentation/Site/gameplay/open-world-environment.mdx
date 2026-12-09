@@ -1,0 +1,206 @@
+---
+title: Open-world environment
+description: Weather zones, a forecast, thunderstorms, gameplay weather for vehicles and AI, night lights, a city soundscape, and saving the clock and weather.
+order: 30
+sources:
+  - Engine/Source/Gameplay/Game/Api/Game/Components/WeatherZoneComponent.h
+  - Engine/Source/Gameplay/Game/Api/Game/Components/ThunderstormComponent.h
+  - Engine/Source/Gameplay/Game/Api/Game/Components/NightLightComponent.h
+  - Engine/Source/Gameplay/Game/Api/Game/Components/SoundscapeRegionComponent.h
+  - Engine/Source/Gameplay/Game/Api/Game/Components/CitySoundscapeComponent.h
+  - Engine/Source/Gameplay/Game/Api/Game/Components/WeatherComponent.h
+  - Engine/Source/Gameplay/Game/Api/Game/Components/DayNightComponent.h
+  - Engine/Source/Gameplay/Game/Api/Game/MEnvironmentStatics.h
+  - Engine/Source/Gameplay/Game/Api/Weather/WorldEnvironmentSystem.h
+  - Engine/Source/Gameplay/Game/Api/Weather/CityDensity.h
+  - Engine/Source/Gameplay/Game/Api/Weather/LightningSimulator.h
+  - Engine/Source/Simulation/Components/Api/Components/GameplayWeather.h
+  - Engine/Source/Render/Renderer/Api/Renderer/WeatherSettings.h
+  - Engine/Source/Gameplay/Narrative/Api/Narrative/MMusicStatics.h
+verifiedAt: 1eab8c0ec0
+---
+
+A [Weather actor](/docs/rendering/weather-and-wind/) sets one sky for the whole level, and a [Day Night actor](/docs/gameplay/world-environment/) one clock. This page covers what an open world adds on top: weather that differs by place, a forecast, thunderstorms, the weather that gameplay reacts to, lights that follow the sun, a soundscape that follows the city, and keeping all of it in a save.
+
+All of it runs in every scene with no setup beyond placing the components. In the editor only weather zones and the forecast apply. Lightning, night lights, the soundscape and the gameplay weather hooks run in the game and in Play.
+
+## Weather zones
+
+A **Weather Zone** component on an actor makes a box or a sphere where the weather is different: a dry valley in a storm, a snowy pass, a fog bank over a harbour. Zones need a Weather actor placed; they blend over its weather.
+
+| Field | Default | Effect |
+| --- | --- | --- |
+| `shape` | 0 | 0 box, 1 sphere |
+| `halfExtents`, `radius` | 100 × 200 × 100, 150 | Size in metres, scaled by the actor's scale. A box turns with the actor's yaw |
+| `falloffDistance` | 60 | Metres outside the shape over which the zone fades out |
+| `priority` | 0 | Where zones overlap, the higher priority has the last word |
+| `strength` | 1 | 0 to 1, how much of the zone's weather replaces the weather around it |
+| `preset` | 2 (Rain) | 0 Custom (the values below), 1 Clear, 2 Rain, 3 Snow, 4 Storm |
+| `schedule` | empty | An `hour=preset` schedule on the Day Night clock, as on the Weather actor |
+| `transitionSeconds` | 30 | How long a change of preset, or switching the zone on or off, takes to blend |
+| `rainIntensity`, `snowIntensity`, `cloudCoverage`, `fogDensityScale`, `stormIntensity` | 0, 0, 0, 1, 0 | The Custom preset's weather |
+| `windScale` | 1 | Multiplies the wind speed inside the zone |
+| `affectsVisuals`, `affectsGameplay` | on, on | Whether the zone changes what is seen and heard, and what gameplay reads |
+
+The zone at the camera is what the renderer draws and the rain audio plays: walk into a dry zone and the rain stops falling and the ground shows the zone's own wetness, blended across the falloff. Each zone keeps its own wet ground, puddles and snow cover, so a snowy pass is white when the level opens and the valley below it is not.
+
+Gameplay reads zones anywhere, not only at the camera: an AI guard a kilometre away in a storm zone sees through the storm even while the player stands in the sun.
+
+## Forecast
+
+Turn on **Forecast Enabled** on the Weather actor to let the weather run itself: periods between `forecastMinHours` and `forecastMaxHours` game hours, each with a preset drawn from `forecastWeights`. The same `forecastSeed` replays the same weeks, so a save only needs the clock. See [Weather and wind](/docs/rendering/weather-and-wind/#forecast).
+
+## Thunderstorms
+
+Place a **Thunderstorm** component to give storms lightning. By default it follows the weather: the Storm preset, or a zone's storm, sets the storm's activity, and below `minActivity` nothing strikes.
+
+| Field | Default | Effect |
+| --- | --- | --- |
+| `activitySource`, `manualActivity` | 0, 0 | 0 follows the weather; 1 uses `manualActivity` (0 to 1) instead |
+| `minStrikesPerMinute`, `maxStrikesPerMinute` | 0.5, 9 | Strike rate from the threshold to full activity |
+| `activityCurve`, `burstiness` | 2, 0.5 | How the rate rises with activity, and how much it comes in bursts |
+| `cloudToGroundFraction` | 0.35 | The share of strikes that reach the ground; the rest light the cloud |
+| `minDistance`, `maxDistance`, `cloudBaseHeight` | 400, 9000, 1500 | Where strikes fall around the camera, in metres. Most fall far away, as in a real storm |
+| `flashLux`, `flashIntensity`, `flashColor` | 60, 2.5, pale blue | The brightness of the sky flash, in lux when the sun light uses lux, otherwise in the light's own units |
+| `skyFlashPointIntensity`, `skyFlashPointRadius` | 800, 2500 | The light the storm places in the cloud at the strike when the level has no directional light with the Sun role |
+| `skyLightBoost` | 3 | How much brighter the sky light gets at the peak of a flash, so shadows light up too |
+| `boltLightIntensity`, `boltLightRadius` | 400, 600 | A point light at a ground strike close to the camera |
+| `thunderNearClips`, `thunderFarClips` | empty | Audio clips, separated by semicolons, for close cracks and distant rumbles. Empty uses synthesized thunder |
+| `nearThunderDistance`, `thunderVolume`, `maxAudibleDistance` | 1500, 0.9, 18000 | Which clip list a strike uses, the loudness, and how far thunder carries |
+| `seed` | 7 | The same seed gives the same storm |
+
+Each strike flashes in one to five strokes. Its thunder arrives later by distance at the speed of sound, three seconds per kilometre, from the strike's direction, duller and quieter the further away it was, and muffled when the camera is under a roof. The sky flash goes through the directional light with the Sun role; a level without one gets a point light in the cloud at the strike instead, so a night scene with only a moon still flashes.
+
+Each flash also lights the clouds and the sky from inside: the volumetric cloud deck glows around the strike and darkens as the storm builds, the sky brightens towards it, and a flat 2D cloud layer brightens as a whole. A cloud-to-ground strike draws its bolt, a branching channel from the cloud base to the ground that is never thinner than a pixel, so a strike kilometres away still reads; an in-cloud flash draws no bolt.
+
+The flash and the storm reach the renderer in the weather frame (`stormIntensity`, `lightningFlash`, `lightningPosition`, `lightningCloudPosition`, `lightningBolt`, `lightningSeed` and `lightningColor` in `FWeatherFrameSettings`), and every strike is a critical **Lightning Strike** world event: C++ consumes it from the world's interaction event router (`FWorldEventSubscription` on `EWorldEventType::LightningStrike`), where the impulse is the flash's peak, the tag says whether it reached the ground, and the speed field carries the distance from the camera (`GetSpeed`, to the metre up to 65 km). A change of forecast preset is a **Weather Change** event on the same router. See [Mowo Unified World Interaction](/docs/technology/unified-world-interaction/).
+
+| Console variable | Default | Effect |
+| --- | --- | --- |
+| `r.Lightning.Radiance` | 20 | How brightly a flash lights the clouds and the sky |
+| `r.Lightning.Bolt` | 1 | Draw the bolt of a ground strike |
+| `r.Lightning.Bolt.Radiance`, `r.Lightning.Bolt.Width` | 300, 1.5 | The bolt's brightness at the flash peak, and its core width in pixels |
+
+## Gameplay weather
+
+What gameplay reacts to is kept apart from what is drawn. `FGameplayWeather::Sample(world, position)` returns the weather at any point, zones included: rain, snow, surface wetness, puddles, snow cover, wind, storm, visibility in metres, darkness and the lightning flash. Each field can be overridden on its own from Visual Scripting or C++ without changing the sky, so a mission can make the guards act as if it were foggy on a clear night.
+
+| Who | Reads |
+| --- | --- |
+| AI perception | Sight range shrinks with low visibility and the dark (a lightning flash briefly restores it); hearing range shrinks in a storm's noise |
+| Vehicles | Each wheel in contact reads the ground under it from the [Unified Detail Field](/docs/technology/unified-detail-field/): wetness, standing water, mud and snow lower that wheel's grip. `FGameplayWeather::TyreGripScale` gives the same scale for any point |
+| Pedestrians | `FGameplayWeather::AddShelterHandler` is called when the weather at the camera starts or stops sending people under cover, and whether it is umbrella weather |
+| Audio | The audio parameters below |
+
+## Night lights
+
+A **Night Light** component on a light, or on a lit mesh, switches it with the sun.
+
+| Field | Default | Effect |
+| --- | --- | --- |
+| `group` | `Street` | A name to force the whole group from Visual Scripting (a blackout) and to read its lit fraction |
+| `onSunElevation`, `offSunElevation` | -1, 3 | Degrees of sun elevation at which it turns on in the evening and off in the morning. The gap stops it flickering at dusk |
+| `staggerSeconds`, `fadeSeconds` | 20, 1.5 | Each light switches after its own random delay up to this many seconds, then fades, so a street lights lamp by lamp |
+| `onProbability` | 1 | The chance it is lit on a given night; below 1 for windows, a fresh draw each night |
+| `curfewHour`, `curfewSpreadHours` | -1, 2 | An hour after which it goes out (lights in homes), spread over this many hours. -1 never |
+| `stormDarkeningDegrees` | 6 | A storm makes the sky this many degrees darker for the switch, so lamps come on early under black clouds |
+| `onIntensity` | -1 | The light's intensity when on; -1 keeps the intensity you authored |
+| `materialCollection`, `materialParameter` | empty | A material parameter collection scalar set to the group's lit fraction, 0 to 1, for emissive windows and signs |
+| `driveEmissive` (Drive Own Emissive) | off | On a lit mesh: its own material's emissive follows this light's level, so each window lights on its own delay instead of the whole group at once |
+| `brightnessVariation` | 0 | 0 to 1, how much dimmer than authored a light may be, a fixed draw per light, so a row of windows is not one uniform glow |
+
+A light that drives its own emissive scales the mesh's emissive per instance, in the renderer, rather than copying its material: every window keeps the one shared material, so a lit tower block still draws as one batch. Turning the option off, or leaving Play, puts the mesh back on its authored glow.
+
+## City soundscape
+
+Place one **City Soundscape** component to turn the soundscape on, and **Soundscape Region** components for the districts. Each region has looping beds that fade with the conditions: a base bed, day and night beds, rain, wind, crowd and traffic. One-shots play at random around the listener from day, night, rain and traffic lists. Where regions overlap, the higher priority takes its share first; a region with shape 2 covers everywhere and fills what the districts leave.
+
+| Region field | Default | Effect |
+| --- | --- | --- |
+| `regionId` | `City` | The region's name, for music rules |
+| `shape`, `halfExtents`, `radius`, `falloffDistance`, `priority` | 0, 60 × 40 × 60, 60, 20, 0 | 0 box, 1 sphere, 2 everywhere |
+| `baseBed`, `dayBed`, `nightBed`, `rainBed`, `windBed`, `crowdBed`, `trafficBed` | empty | Looping clips, each with its own `…Volume` |
+| `dayOneShots`, `nightOneShots`, `rainOneShots`, `trafficOneShots` | empty | Clips separated by semicolons |
+| `oneShotMinInterval`, `oneShotMaxInterval`, `oneShotRadius`, `oneShotVolume` | 3, 10, 40, 0.8 | How often, how far away and how loud one-shots play |
+| `musicState` | empty | The music state to ask for when no music rule matches |
+| `dayCrowdDensity`, `nightCrowdDensity`, `dayTrafficDensity`, `nightTrafficDensity` | 0.5, 0.15, 0.5, 0.2 | The least crowd and traffic the district has, by day and by night |
+
+| City field | Default | Effect |
+| --- | --- | --- |
+| `masterVolume`, `bedFadeSeconds` | 1, 2.5 | Overall level, and how fast beds follow the conditions |
+| `indoorMuffle` | on | Muffles the soundscape under a roof |
+| `densityRadius`, `busyCrowdCount`, `busyTrafficCount` | 60, 40, 12 | Without a crowd or traffic provider, the characters and vehicles within this radius are counted; this many makes the street full |
+| `musicEnabled`, `musicRules`, `musicHoldSeconds` | on, empty, 8 | Rules that pick the music state, and how long a new state must be asked for before the music changes |
+| `rainRoofBed`, `rainPuddleBed`, `rainSnowBed`, `rainMudBed`, `rainSurfaceVolume`, `rainSurfaceRadius` | empty, 1, 3 | Rain on what lies around the listener; see below |
+
+**Rain on surfaces.** The City Soundscape reads the ground around the listener from the weather's wet ground (puddles, snow cover and mud, at the listener and four points `rainSurfaceRadius` metres out) and plays the rain on it: the roof bed while the listener is under cover (not muffled, it is the roof sounding), and outside the puddle, snow and mud beds by how much of each lies there. Snow cover takes the sound off whatever is under it, and mud under standing water splashes rather than slaps. Each bed follows the rain's strength, so a downpour on a flooded street is loud and a drizzle on a dry one is silent.
+
+Music rules are checked in order and the first that matches wins:
+
+```text
+storm>0.6=Storm; rain>0.4=Rain; night=Night; region:Harbor=Harbor; *=Explore
+```
+
+A condition is a parameter compared with a number (`storm`, `rain`, `snow`, `wind`, `night`, `day`, `crowd`, `traffic`, `intensity`, `wetness`, `indoor`, `puddles`, `snowcover`, `mud`), a bare flag (`night`, `day` and `storm` above 0.5; `raining` and `snowing` above 0.1), `region:<id>`, or `*`. The music state goes to the adaptive score of the [Music and mixing](/docs/gameplay/music-and-mixing/) system, which applies its own transition rules and bar timing.
+
+The soundscape is one of three sources that can ask for a music state. A script's claim wins over the AI director's combat phase, which wins over the soundscape; when the higher source lets go, the music falls back to what the next one is asking for, so neither the soundscape nor the director ever overwrites the other.
+
+The soundscape also sets these audio parameters every tick, for any sound or audio graph to bind to: `TimeOfDay.Hour`, `TimeOfDay.Night`, `Weather.Rain`, `Weather.Snow`, `Weather.Wind`, `Weather.Storm`, `Weather.Wetness`, `City.Crowd`, `City.Traffic`, `City.Indoor`, `Music.Intensity`, and the ground around the listener as `Ground.Puddles`, `Ground.Snow` and `Ground.Mud`.
+
+A crowd or traffic system can report how busy the street is with `FCityDensity::SetCrowdProvider` and `FCityDensity::SetTrafficProvider` (0 to 1 around a point).
+
+## Visual Scripting
+
+`MEnvironmentStatics` puts the environment on Visual Scripting nodes:
+
+| Nodes | Do |
+| --- | --- |
+| `GetTimeOfDay`, `SetTimeOfDay`, `GetElapsedDays`, `GetSunElevation`, `SetTimeRunning` | Read and move the Day Night clock |
+| `GetWeatherPreset`, `SetWeatherPreset`, `GetForecastPreset` | Read or change the weather; setting a preset turns the schedule and forecast off |
+| `GetRainAt`, `GetWetnessAt`, `GetSnowCoverAt`, `GetWindSpeedAt`, `GetVisibilityAt`, `GetDarknessAt`, `GetTyreGripScaleAt`, `GetSightRangeScaleAt`, `GetShelterUrgencyAt` | Gameplay weather at a point |
+| `SetGameplayWeatherOverride`, `ClearGameplayWeatherOverride`, `ClearAllGameplayWeatherOverrides` | Override one gameplay field (0 Rain, 1 Snow, 2 Wetness, 3 Puddles, 4 Snow Cover, 5 Wind Speed, 6 Storm, 7 Visibility, 8 Darkness) |
+| `TriggerLightning`, `GetLightningFlash` | A strike where you want it, for a scripted moment |
+| `ForceNightLightGroup`, `GetNightLightGroupLevel` | Force a group on (1), off (0) or back to the sun (-1) |
+| `GetMusicState`, `SetMusicStateOverride`, `GetSoundscapeRegion` | Read the music state, or hold one over the rules (an empty name clears it) |
+
+The Music nodes `ClaimMusicState` and `ReleaseMusicClaim` make a script's claim, which outranks the AI director and the soundscape until it is released, and `GetMusicOwner` says who the music follows now: `Script`, `Director`, `Soundscape` or `None`.
+
+## In the editor
+
+**Tools > Environment > Weather & Time of Day**, or the cloud button on the toolbar, opens a panel for the open level:
+
+| Section | Does |
+| --- | --- |
+| Time of Day | Drag to preview the light at any time; in the level one drag is one undo step and becomes the Day Night actor's start time. Run Time turns the clock on |
+| Weather | Sets the Weather actor's preset and turns its schedule and forecast off, so the choice sticks |
+| Storm | Holds every Thunderstorm at a fixed activity, or hands it back to the weather; in Play or Simulate, triggers a ground strike or an in-cloud flash near the camera |
+| Forecast | The next three days of the forecast. In the editor it is the same draw Play will make from the actor's seed and the clock |
+| Night Lights | Each group and how many lights it has; in Play or Simulate, its lit fraction and buttons to force it on, off or back to the sun |
+| Zones | Outline every Weather Zone and Soundscape Region in the viewport, with a fainter shell for the falloff. The selected one is always outlined |
+
+The Tools menu also has **Trigger Lightning Strike**, **Force Full Storm** and the two outline switches. The Details panel adds rows to the components: a zone's resolved size and weather, the upcoming forecast under a Weather actor (and a warning when its weights do not parse), strike and activity buttons on a Thunderstorm, a night light's group level and force buttons, and a region's resolved shape.
+
+Edits made in Play are a preview: they change the play copy and are gone on Stop.
+
+## Project defaults
+
+**Project Settings > Engine > Weather & Time of Day** sets what every level's actors are scaled by, saved to the project's Engine settings, together with the rain, snow and lightning rendering switches:
+
+| Console variable | Default | Effect |
+| --- | --- | --- |
+| `g.Environment.Lightning` | 1 | 0 stops natural strikes; scripted strikes still fall |
+| `g.Environment.Lightning.RateScale` | 1 | Multiplies every Thunderstorm's strikes per minute |
+| `g.Environment.Thunder.Volume` | 1 | Multiplies every Thunderstorm's thunder volume |
+| `g.Environment.NightLights` | 1 | 0 keeps every Night Light at its authored brightness, day and night |
+| `g.Environment.NightLights.StaggerScale` | 1 | Multiplies every Night Light's stagger; 0 switches a street at once |
+| `g.Environment.Soundscape.Volume` | 1 | Multiplies the City Soundscape's master volume |
+
+## Saving
+
+A save game carries the environment as its own state: the Day Night clock and the days elapsed, the calendar day and moon phase, the Weather actor's preset and a transition halfway through, the ground's wetness, puddles, snow and stains (the Detail Field's changed tiles), each zone's blend, gameplay overrides, forced night-light groups and the music state. Loading puts a rainy street back wet and a storm back as a storm; the strikes themselves are drawn afresh. The ground stays with its level: a travel to another level carries the clock and the weather, not the puddles. See [Save games](/docs/gameplay/save-games/).
+
+## Limitations
+
+- **One bolt at a time.** Only the strongest ground strike of the moment draws a bolt, and a bolt does not light the ground it hits beyond the Thunderstorm's bolt light.
+- **One wind heading for the level.** A zone scales the wind speed, not its direction or the wind texture.
+- **One City Soundscape and one Thunderstorm count**: the first enabled one of each.

@@ -1,0 +1,115 @@
+---
+title: Simulation modules
+description: A C++ map of the engine's simulation layer, from ECS, physics and animation to World Cells and Predictive Streaming, and which header to open.
+order: 21
+sources:
+  - Engine/Source/Simulation/ECS/Api/ECS/World.h
+  - Engine/Source/Simulation/Components/Api/Components/TransformComponent.h
+  - Engine/Source/Simulation/Physics/Api/Physics/PhysicsSystem.h
+  - Engine/Source/Simulation/Animation/Api/Animation/AnimGraph.h
+  - Engine/Source/Simulation/Particles/Api/Particles/ParticleSystem.h
+  - Engine/Source/Simulation/MWC/Api/MWC/WorldCell.h
+  - Engine/Source/Simulation/MWC/Api/MWC/CellOwnership.h
+  - Engine/Source/Simulation/MPS/Api/MPS/PredictiveStreamingConfig.h
+  - Engine/Source/Simulation/MPS/Api/MPS/StreamingScore.h
+  - Engine/Source/Simulation/MSL/Api/MSL/SimulationLattice.h
+  - Engine/Source/Simulation/MSL/Api/MSL/SimulationAgentComponent.h
+  - Engine/Source/Simulation/ML/Api/ML/OnnxSession.h
+  - Engine/Source/Simulation/ML/Api/ML/SpeechRecognizer.h
+  - Engine/Source/Simulation/ML/Api/ML/TextureEnhancer.h
+verifiedAt: 39f5ff6b6e
+---
+
+The simulation layer sits between the core libraries and the gameplay framework. It owns the data a frame is made of (entities and components), the systems that advance it (physics, animation, particles) and the world-scale services that decide what is loaded and how much of it is simulated. If you write a game module, you mostly meet these modules through actors and components; this page names the module behind each concept so you know where the public headers are and what depends on what.
+
+Each module's types are listed in full in the [API reference](/docs/api/).
+
+## The map
+
+| Module | What it is | Start with |
+| --- | --- | --- |
+| ECS | The entity-component store: `World`, entities, archetypes, queries, command buffers | `ECS/World.h`, `ECS/Query.h`, `ECS/EntityCommandBuffer.h` |
+| Components | Base components every domain uses: transform, hierarchy, splines | `Components/TransformComponent.h`, `Components/HierarchyHelpers.h` |
+| Physics | Rigid bodies, queries, characters, vehicles, cloth, ropes, ragdolls | `Physics/PhysicsSystem.h`, `Physics/PhysicsQuery.h` |
+| Animation | Skeletons, clips, graphs, blend spaces, montages, IK, retargeting, motion matching | `Animation/AnimGraph.h`, `Animation/Skeleton.h` |
+| Particles | CPU and GPU particle systems, ribbons, the VFX graph | `Particles/ParticleSystem.h`, `Particles/VfxGraph.h` |
+| Destruction | Fracture, debris, voxel destruction | `Destruction/DestructibleComponent.h` |
+| AI and navigation | Navigation meshes, behavior trees, state trees, perception, crowds, utility AI | `AINavigation/NavAgentComponent.h`, `AINavigation/BehaviorTree.h` |
+| Mowo World Cells (MWC) | The cell lifecycle and single ownership | `MWC/WorldCell.h`, `MWC/CellOwnership.h` |
+| Mowo Predictive Streaming (MPS) | Scoring and pipeline limits that decide which cells to load ahead | `MPS/PredictiveStreamingConfig.h`, `MPS/StreamingScore.h` |
+| Mowo Simulation Lattice (MSL) | Tiers of simulation detail per entity | `MSL/SimulationLattice.h` |
+| On-device inference (ML) | An ONNX Runtime wrapper, speech recognition, texture enhancement | `ML/OnnxSession.h` |
+
+Everything in the table is a runtime module your game links by name. Some of it you rarely call directly; the rest of this page covers the parts a C++ programmer touches. The player-facing guides for physics, animation and AI are under [Gameplay](/docs/gameplay/).
+
+<Callout type="note">
+Dependencies run one way. A module may use its own tier and the ones below it, and never one above. That is why base components live in Components rather than in the gameplay framework: audio, physics and particles can use a transform without reaching up. Your own module sits above all of these, so it can include any of them.
+</Callout>
+
+## ECS and components
+
+An actor is a thin object over an entity in the ECS `World`. Systems iterate components in packed arrays:
+
+```cpp wrap
+#include "Components/TransformComponent.h"
+#include "ECS/World.h"
+
+void NudgeAll(Mowo::World& world, float dt) {
+	world.ForEach<Mowo::TransformComponent>([&](Mowo::Entity, Mowo::TransformComponent& transform) {
+		transform.position.y += dt;
+	});
+}
+```
+
+`ForEach<T>` and `ForEachWith<T1, T2>` hand your lambda an `Entity` and the components. They run on the main thread (or inside a declared system batch) and must not add or remove components or entities inline; defer structural changes through an `FEntityCommandBuffer`. `ParallelForEachWith(rowsPerJob, fn)` spreads the rows across the job system: write only the row you are handed. Rotation in `TransformComponent` is in radians (the editor shows degrees). Change detection compares against stored previous values, so you write the fields and there is no dirty flag to set. See [ECS](/docs/gameplay/ecs/) for the data model and [Components](/docs/gameplay/components/) for authoring your own.
+
+## Physics, animation and particles
+
+These modules are used mostly through components and gameplay classes; their pages cover behavior.
+
+- **Physics** is private to the physics module: you never include the third-party solver. Raycasts and shape queries go through `Physics/PhysicsQuery.h`, collision layers through `PhysicsLayers.h` and `CollisionChannel.h`, materials through `PhysicsMaterial.h`. Characters and vehicles have their own systems. See [Physics](/docs/gameplay/physics/).
+- **Animation** is graph-driven (`AnimGraph.h`, `AnimGraphNodes.h`) with montages, blend spaces, inertialization, IK and retargeting. See [Animation](/docs/gameplay/animation/).
+- **Particles** has a CPU `ParticleSystem` and a GPU path (`GPUParticle.h`), both fed by emitter data and a VFX graph. A rebase of the world origin shifts live particles for you; see [Math and large worlds](/docs/programming/math-and-large-worlds/). See [Particles](/docs/gameplay/particles/).
+
+## Mowo World Cells (MWC)
+
+`WorldCell.h` defines what a cell is and how it may change. A cell walks one lifecycle:
+
+```text
+Unloaded -> Requested -> Loading -> CpuReady -> GpuUploading -> Resident -> EvictPending -> Unloaded
+```
+
+`Failed` branches from `Loading` and `GpuUploading`, and every in-flight state can cancel back to `Unloaded`. A cell reports four independent facts: **Resident** (its data is in memory), **Visible**, **Simulated** and **Interactive**. The legal transitions are a single table (`FCellLifecycle`), and only the streaming manager on the main thread moves a cell's state; gameplay code reads state and requests cells, it never forces a transition.
+
+`CellOwnership.h` resolves **single ownership**: every streamed entity, simulation agent, journal record and scatter instance belongs to exactly one cell, the one its `FWorldPosition` falls in. Cells are half-open, so a position on a boundary belongs to the cell on the positive side, and the answer is computed in integers so it does not depend on the origin the position was read through. Add the `CellOwner` component to an entity to give it an `ECellUnloadPolicy`. See [Mowo World Cells](/docs/technology/world-cells/) for the full behavior and [Math and large worlds](/docs/programming/math-and-large-worlds/) for `FWorldPosition`.
+
+## Mowo Predictive Streaming (MPS)
+
+MPS scores cells so the streamer requests the ones the player is about to need. `FPredictiveStreamingConfig` holds the tuning, each field bound to an `mps.*` console variable: `enabled` (`mps.Enable`, default true), `horizonSeconds` (6 s), `maxLookaheadMeters` (800 m), `minSpeed` (2 m/s below which a source predicts nothing), `speculativeThreshold` (0.35), `maxSpeculativeInFlight` (4) and the memory-pressure terms. A prediction never comes from distance alone: at least one of velocity, route, scripted hints or gameplay must contribute. `FStreamingPipeline` limits items and bytes in flight through IO, decompress and upload, applying backpressure so a request that cannot enter stays in the scorer's order where a better cell can still overtake it. `FStreamingScorer` can explain every score (`FScoreExplanation`), which the editor's streaming views show. See [Mowo Predictive Streaming](/docs/technology/predictive-streaming/).
+
+## Mowo Simulation Lattice (MSL)
+
+MSL gives every simulated entity one answer to "how much of me should run": a tier from **S0** (full: combat or interaction range) through **S1** near, **S2** mid and **S3** far (an aggregate model of route and schedule) to **S4** dormant (persistent state only). A profile per entity class turns importance (proximity, visibility, combat, quest, interaction, audio, network relevance) into a tier, with hysteresis so a score at a boundary does not flip the tier every frame, and each tier into an update interval for each channel (`Decision`, `Pathfinding`, `Perception`, `Animation`, `Physics`, `Cosmetics`).
+
+A game registers profiles at module start:
+
+```cpp wrap
+#include "MSL/SimulationLattice.h"
+
+Mowo::FSimulationProfile profile = Mowo::FSimulationProfileRegistry::MakeDefaultProfile("Pedestrian");
+profile.maxDistance = 150.0f;
+profile.despawnWhenDormant = true;
+Mowo::FSimulationProfileRegistry::Get().Register(profile);
+```
+
+The lattice assigns tiers and runs a deadline scheduler under a CPU budget; your domain plugs its behavior in through `ISimulationLod`. See [Mowo Simulation Lattice](/docs/technology/simulation-lattice/) and [Gameplay: Simulation Lattice and Environmental Memory](/docs/gameplay/simulation-lattice-and-environmental-memory/).
+
+## On-device inference (ML)
+
+The ML module wraps ONNX Runtime so no runtime header leaks to consumers. `FOnnxSession` is one loaded model (float32 tensors) and runs on the CPU or, where the platform has one, the GPU, following the **Inference Device** setting (`ml.ExecutionProvider`). Two consumers ship with the engine: `FSpeechRecognizer`, the on-device speech-to-text behind auto-subtitles, and `FTextureEnhancer`, the 4x upscaler and normal, roughness and height generators the importer offers. The models live in a separate archive that a game package carries only when it opts into auto-subtitles. This is an inference runtime for these features, not a framework for training. See [Accessibility](/docs/gameplay/accessibility/) and [Importing](/docs/content-pipeline/importing/).
+
+## Where to go next
+
+- [Subsystems](/docs/programming/subsystems/) for how systems like these are created and ticked.
+- [Threading and jobs](/docs/programming/threading-and-jobs/) before you add parallel work to a system.
+- [Mowo World Technologies](/docs/technology/) for the whole family these modules implement.

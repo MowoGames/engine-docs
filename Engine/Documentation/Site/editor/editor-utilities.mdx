@@ -1,14 +1,18 @@
 ---
 title: Editor utilities
 sidebarTitle: Editor utilities
-description: Automate the open level with Details buttons, C++ or Visual Scripting utility classes, Tools > Run Script and Run on Selection in the Asset Browser.
+description: Automate the open level with Details buttons, C++ or Visual Scripting utilities, Run Script, Editor Utility panels, batch runs and Run on Selection.
 order: 25
 sources:
   - Engine/Features/EditorUtility/EditorUtility.mfeature
   - Engine/Features/EditorUtility/Api/EditorUtility/AEditorUtilityActor.h
   - Engine/Features/EditorUtility/Api/EditorUtility/MEditorUtilityStatics.h
   - Engine/Features/EditorUtility/Api/EditorUtility/EditorUtilityRunner.h
-verifiedAt: 6967790a0
+  - Engine/Features/EditorUtility/Api/EditorUtility/AEditorUtilityPanel.h
+  - Engine/Features/EditorUtility/Api/EditorUtility/EditorUtilityPanelModel.h
+  - Engine/Source/Editor/EditorFramework/Api/EditorFramework/EditorUtilityPanels.h
+  - Engine/Source/Editor/EditorFramework/Api/EditorFramework/EditorCommandlets.h
+verifiedAt: 52a234c3d
 ---
 
 Repetitive level work, such as renaming every light in a room, snapping props to a grid or checking that every door has a tag, belongs in a script. The **Editor Utility** Feature or Kit lets you write that script as a class, run it from a button or a menu, and undo it with one Ctrl+Z.
@@ -63,6 +67,64 @@ The whole run is one entry in the undo history, labelled with the utility's name
 
 Changes to actors that were not selected, and state an actor keeps that has no entity component behind it, are not recorded. Do those edits through the node library's commands.
 
+## Utility panels
+
+A **utility panel** is a tool window for your team, such as a batch renamer, a level checklist or a data importer. It docks, floats and stays in your layout like any other panel. **Tools > Utilities** lists every utility panel; choose one to open it.
+
+<Tabs>
+<Tab label="Visual Scripting">
+Create a Visual Script class whose parent is `AEditorUtilityPanel`. The panel is built from the class:
+
+- Every variable marked **Instance Editable** is a field: a check box for a bool, a text box for an int, uint, float or text. The variable's category, tooltip, range and read-only setting apply. Variables of other types do not appear.
+- Every custom function that has no parameters and returns nothing is a button.
+
+Pressing a button creates one of the class in the open level with the values in the fields, runs the function as one undo step, copies the variables back into the fields, and removes the actor again. To show a result, have the function set a variable, such as a count of renamed actors.
+
+The panel keeps the values you typed when you close it or restart the editor, because they are saved with the layout.
+</Tab>
+<Tab label="C++">
+Derive from `AEditorUtilityPanel` and mark functions `CallInEditor`; each one with no parameters becomes a button.
+
+For a panel with your own widgets, register it from your editor module with `FEditorUtilityPanels::Get().Register`, giving an id, a title, an optional icon and a `Create` function that returns the panel's widget. Call `Unregister` with the same id when your module shuts down.
+
+```cpp title="MyToolsEditorModule.cpp" nocompile
+Mowo::FEditorUtilityPanelDesc desc;
+desc.Id = "LevelChecklist";
+desc.Title = "Level Checklist";
+desc.Create = []() {
+	Mowo::FEditorDockPanelInstance instance;
+	instance.Surface = BuildChecklistWidget();
+	return instance;
+};
+Mowo::FEditorUtilityPanels::Get().Register(std::move(desc));
+```
+</Tab>
+</Tabs>
+
+A utility panel is not listed under **Window > Features**. Like other panels, it does no work while its tab is hidden behind another one.
+
+## Running from the command line
+
+The editor can run one command without a window and exit, so a build machine or a script can use your utilities:
+
+```bash
+MowoEditor --project MyGame.mproject --run=EditorUtility --utility=RenameLights
+MowoEditor --project MyGame.mproject --run=EditorUtilityPanel --panel=LevelChecklist --button=CheckDoors --set MinWidth=120
+MowoEditor --project MyGame.mproject --run=help
+```
+
+The editor starts hidden, opens the project the same way a normal start does, runs one full editor frame so everything that finishes starting up on its first frame is ready, then runs the command at the start of the next frame and exits with the command's exit code. If the editor stops before that point, the exit code is non-zero. Output goes to the console and to the project log.
+
+| Command | Arguments | Does |
+|---|---|---|
+| `EditorUtility` | `--utility=<Class>`, optional `--assets=<path;path>` | Runs a utility class, or its `RunOnAssets` with the listed assets. |
+| `EditorUtilityPanel` | `--panel=<Class> --button=<Function>`, any number of `--set <Field>=<Value>` | Fills in a utility panel's fields, presses one button, and prints every field afterwards. |
+| `help` | none | Lists every command. |
+
+The exit code is 0 on success, 1 when the utility failed, 2 when an argument is wrong, and 64 when no command has that name. A command name is not case-sensitive.
+
+A Feature or Kit, or your own editor module, can add a command with `FEditorCommandlets::Get().Register`, giving a name, a one-line summary, the usage text and a function that receives the arguments and returns the exit code.
+
 ## The Editor Utility node library
 
 The nodes live under **Editor Utility** in the Visual Script palette. They work from any graph, but only a run started from the editor has an editor to talk to.
@@ -89,3 +151,4 @@ Everything a utility reports goes to the **Scripts** page of the Message Log: a 
 - Utilities run on the open level only. They do not run in a packaged game.
 - A run is synchronous. It cannot wait for Play or for a frame to pass.
 - `CallInEditor` buttons are available on actors and components. An asset has no Details button; use a utility's **Run on Selection** instead.
+- A command-line run saves nothing by itself. A utility that changes the level must save it, for example with the **Save Level** node.

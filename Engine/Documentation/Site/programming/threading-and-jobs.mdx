@@ -1,0 +1,183 @@
+---
+title: Threading and jobs
+description: Pick the right tool for parallel C++ work (job system, background pool, task graphs, dedicated threads, render thread) and the rules that keep the frame fast.
+order: 13
+sources:
+  - Engine/Source/Core/Threading/Api/Threading/JobSystem.h
+  - Engine/Source/Core/Threading/Api/Threading/BackgroundPool.h
+  - Engine/Source/Core/Threading/Api/Threading/FTaskGraph.h
+  - Engine/Source/Core/Threading/Api/Threading/ENamedThreads.h
+  - Engine/Source/Core/Threading/Api/Threading/FAsyncTask.h
+  - Engine/Source/Core/Threading/Api/Threading/FRunnable.h
+  - Engine/Source/Core/Threading/Api/Threading/Thread.h
+  - Engine/Source/Core/Threading/Api/Threading/ThreadSignal.h
+  - Engine/Source/Core/Threading/Api/Threading/FThreadPhase.h
+  - Engine/Source/Core/Threading/Api/Threading/DeferredDeleteQueue.h
+  - Engine/Source/Core/Threading/Api/Threading/FRenderingThread.h
+verifiedAt: 39f5ff6b6e
+---
+
+The engine runs a game thread, a render thread, an RHI thread (the thread that submits GPU work) and a pool of workers. This page helps you choose where your code runs and shows the API for each choice. The short examples of `JobSystem` and `FBackgroundPool` are also in [Core libraries](/docs/programming/core-libraries/); this page is the full guide.
+
+## Which tool to use
+
+| You want to | Use |
+| --- | --- |
+| Split a loop across all cores, inside the frame | `JobSystem::ParallelFor` |
+| Run one short job and know when it is done | `JobSystem::Submit` with a `JobCounter` |
+| Run work that must never slow the frame (an import, a file scan, a save) | `FBackgroundPool` |
+| Chain tasks, or pin a task to the game or render thread | `FTaskGraph` |
+| Run a typed unit of work with input and output and wait on it | `FAsyncTask` |
+| Serialize access to something that is not thread safe without a mutex | `FPipe` |
+| Own a long-lived loop (a watcher, a listener) | `FRunnable` and `FRunnableThread` |
+
+If two entries fit, take the earlier one: the job system and the task graph reuse threads the engine already has, and a dedicated thread costs a stack and a scheduler slot for the whole session.
+
+## The job system
+
+`JobSystem::Get()` is a work-stealing pool. It starts with the engine, sized to the CPU's logical processors minus two (at least one worker); on a CPU with performance and efficiency cores it steers `High` priority jobs to the performance cores. <Source path="Engine/Source/Core/Threading/Api/Threading/JobSystem.h" />
+
+```cpp wrap
+#include "Core/Platform.h"
+#include "Threading/JobSystem.h"
+
+#include <cstdint>
+#include <vector>
+
+std::vector<float> values(10000, 1.0f);
+Mowo::JobSystem& jobs = Mowo::JobSystem::Get();
+
+Mowo::JobCounterPtr done = jobs.ParallelFor(static_cast<uint32_t>(values.size()), [&values](uint32_t begin, uint32_t end) {
+	for (uint32_t i = begin; i < end; ++i) {
+		values[i] *= 2.0f;
+	}
+});
+jobs.WaitForCounter(done);
+```
+
+- `JobPriority` is `High`, `Normal` (the default) or `Low`.
+- A `JobCounter` counts jobs that have not finished. `Submit(job, counter)` raises it and the job lowers it when it ends; `counter->IsComplete()` and `jobs.WaitForCounter(counter)` read it.
+- `SubmitWithDependency(job, dependency, completionCounter)` holds a job back until another counter reaches zero. A `High` dependent raises the priority of the jobs that signal its dependency, so it never waits behind `Low` jobs.
+- `ParallelFor(count, func)` picks a batch size that gives each worker about four batches. Pass a batch size before `func` to choose it. The callback receives `[begin, end)`.
+- `WaitForCounter` does not sleep while it can help: it runs the counter's own queued jobs on the calling thread. A job that throws still counts as finished, and the first exception is rethrown on the thread that waits, like `std::future`.
+- `SubmitToMainThread(job)` queues work the game thread runs once per frame, for anything that touches the scene or the UI.
+- `JobSystem::IsWorkerThread()` tells you whether you are on a pool worker.
+
+<Callout type="warning">
+A worker that waits for its own pool to drain can deadlock it. Block on the pool only from a thread for which `IsWorkerThread()` is false. A producer that can outrun the workers must throttle itself: the queues are unbounded and `Submit` never blocks.
+</Callout>
+
+### Low priority is not background
+
+A `Low` job still runs on an engine worker. `job.BackgroundWorkerReserve` (default 3) caps how many workers `Low` jobs hold at once, so `High` and `Normal` work always finds a free worker; 0 removes the cap. A `Low` job cannot be interrupted once it runs, so keep each one short. For long work use the background pool.
+
+## The background pool
+
+`FBackgroundPool::Get()` is a small set of below-normal-priority threads, pinned to the efficiency cores on a hybrid CPU. It starts on the first use. Use it for work that must never compete with the frame. <Source path="Engine/Source/Core/Threading/Api/Threading/BackgroundPool.h" />
+
+```cpp wrap
+#include "Core/Platform.h"
+#include "Threading/BackgroundPool.h"
+
+#include <future>
+
+std::future<int> result = Mowo::FBackgroundPool::Get().Async([] {
+	return 42;
+});
+const int value = result.get();
+```
+
+- `Async(callable, args...)` returns a `std::future` that carries the result or the exception. `AsyncMustFinish` is the same for work shutdown must not cut off.
+- `Submit(job, counter, mustFinish, onDiscard)` is the counter form. Jobs run in submission order.
+- At shutdown the pool raises `FBackgroundPool::IsCancelRequested()` and discards cancellable jobs that have not started (their `onDiscard` runs, so a waiter is released). A long job polls `IsCancelRequested()` between units of work and returns early. A job that must finish, such as a cache save, sets `mustFinish`.
+- `job.BackgroundShutdownMs` (default 3000) is how long shutdown waits for running jobs.
+- `job.BackgroundThreads` sets the thread count; 0 means a quarter of the logical processors, between 2 and 4.
+- A pool job must not wait for another pool job: the pool is small on purpose, and a chain that waits inside it can starve itself.
+- On a platform without threads (the browser) `RunsInline()` is true and every job runs on the calling thread inside `Submit`; the futures from `Async` are already ready.
+
+## Task graphs
+
+`FTaskGraph::Get().AddTask(body, thread, prerequisites)` schedules a task and returns an `FGraphEventRef`. A task waits until every prerequisite event completes, and it is handed to its thread only then, so a waiting task never occupies a worker. <Source path="Engine/Source/Core/Threading/Api/Threading/FTaskGraph.h" />
+
+```cpp wrap
+#include "Core/Platform.h"
+#include "Threading/FTaskGraph.h"
+
+using namespace Mowo;
+
+FGraphEventRef load = FTaskGraph::Get().AddTask([] {
+}, ENamedThreads::AnyBackground);
+
+FGraphEventRef use = load->Then([] {
+}, ENamedThreads::GameThread);
+
+use->Wait();
+```
+
+`ENamedThreads` names where a task runs:
+
+| Value | Runs on |
+| --- | --- |
+| `AnyThread` | Any pool worker |
+| `AnyHiPriThread` | A pool worker that is idle now, if there is one |
+| `AnyBackground` | The background pool (a `Low` job when `job.BackgroundPool` is 0) |
+| `GameThread` | The main thread, the next time it pumps its queue |
+| `RenderThread` | The render thread |
+| `RHIThread` | The thread that submits GPU work |
+| `AudioThread` | Reserved: nothing posts to it today |
+
+- `event->Then(body, thread)` runs `body` after the event and returns the next event, so chains compose.
+- `WaitAll(events)` and `WaitAny(events)` join fan-outs; `FGraphEvent::WaitFor(ms)` waits with a timeout.
+- `ParallelFor(count, body)` runs `[0, count)` in chunks and blocks until done.
+- `Wait()` does not idle: the game thread runs main-thread tasks while it waits, and a worker runs queued jobs. It is not re-entrant: waiting on a task of the same graph from inside a task deadlocks.
+
+### Serial work with FPipe
+
+An `FPipe` runs the tasks launched on it one at a time in launch order, on whatever threads the graph picks. Use it for a cache, an index or a sink that is not thread safe: no mutex makes a worker sleep, and no thread idles between jobs. <Source path="Engine/Source/Core/Threading/Api/Threading/FTaskGraph.h" />
+
+```cpp wrap
+#include "Core/Platform.h"
+#include "Threading/FTaskGraph.h"
+
+static Mowo::FPipe s_cachePipe("MyCache");
+
+s_cachePipe.Launch([] {
+});
+s_cachePipe.WaitUntilEmpty();
+```
+
+### Typed work units
+
+`FAsyncTask<Derived>` is a work unit with state: derive from it, add inputs and outputs as members and a `DoWork()` method, then `Start()` and `Wait()`. Read the output only after `Wait()` returns. `Cancel()` is best effort: it waits for a running `DoWork`, so a cooperative stop needs a flag your `DoWork` polls. <Source path="Engine/Source/Core/Threading/Api/Threading/FAsyncTask.h" />
+
+## Dedicated threads
+
+For a long-lived loop that owns its thread, derive from `FRunnable` and start it with `FRunnableThread::Create(runnable, name, priority)`. `EThreadPriority` runs from `BelowNormal` to `TimeCritical`. <Source path="Engine/Source/Core/Threading/Api/Threading/FRunnable.h" />
+
+- `Init()` runs on the new thread; returning `false` aborts and `Exit()` does not run.
+- `Run()` is the body. Poll a stop flag your class owns.
+- `Stop()` is called from another thread to set that flag. `FRunnableThread::Stop()` calls it and then joins; the destructor stops a thread that still runs.
+- `FRunnableThread` owns the runnable and deletes it after `Exit()`.
+
+`ThreadSignal` is an auto-reset event (`Signal`, `Wait`, `WaitFor(ms)`), and `Thread` is a thin `std::thread` wrapper that sets a name and an affinity mask. Name every thread you start so it shows in the debugger and the profiler.
+
+## Thread checks
+
+`Thread::IsMainThread()` and `Thread::IsRenderThread()` answer where you are. `MOWO_ASSERT_MAIN_THREAD()`, `MOWO_ASSERT_RENDER_THREAD()` and `MOWO_ASSERT_NOT_MAIN_THREAD()` check it in builds that have assertions.
+
+## The render thread
+
+The renderer records a frame on its own thread. `FRenderingThread::Enqueue(command)` queues a command on it, `Flush()` waits until the queue is empty and `IsInRenderingThread()` tells you where you are. Game code seldom needs these; the rule that matters is the one for console variables, covered in [Core libraries](/docs/programming/core-libraries/): a variable that render code reads is registered `RenderThreadSafe`, so every pass of a frame sees the value the game thread had when it queued that frame.
+
+Do not hold a pointer to game-thread data across a frame boundary in a render command. Copy what the command needs. When a GPU resource may still be read by a frame in flight, hand its destruction to `DeferredDeleteQueue::Get().Submit(lambda)`: the lambda runs a few frames later (3 by default) instead of at once. <Source path="Engine/Source/Core/Threading/Api/Threading/DeferredDeleteQueue.h" />
+
+## Finding a stall
+
+When the game thread waits on the render thread, the log used to say only that a submit took a long time. Each frame thread now publishes the phase it is in (`FThreadPhase::Set(EPhaseThread::Game, "name")`, or `FScopedThreadPhase` for a scope), and a thread that waits through `FThreadPhase::WaitLogged` names the phase the others are stuck in. `t.StallLogMs` logs a `[Stall]` line, with the frame's phases, for any frame whose own work exceeds that many milliseconds. `t.HitchLogMs` does the same with a `[Hitch]` line for shorter frames. Both default to 0 (off) in optimised builds; in debug builds the defaults are 1000 and 200. Phase names must be string literals. See also [Profiling](/docs/programming/profiling/).
+
+## Rules that prevent most bugs
+
+- Never allocate from the frame allocator on a worker for data that outlives the frame, and never use it from render-thread code. See [Memory and allocators](/docs/programming/memory-and-allocators/).
+- The collector runs on the main thread and can delete an `MObject` under a worker that holds only a raw pointer. Do not touch objects from a worker unless you hold a reference the collector sees or a `TWeakObjectPtr`; hand results back with `SubmitToMainThread` or a `GameThread` task. See [Objects and garbage collection](/docs/programming/objects-and-gc/).
+- Capture by value what a job uses after your function returns. A job that holds a reference to a stack variable runs after the variable is gone.
+- Unsubscribe or cancel before anything a callback captures is destroyed.

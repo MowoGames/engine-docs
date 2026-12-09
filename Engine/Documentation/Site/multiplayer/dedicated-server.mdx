@@ -6,7 +6,7 @@ sources:
   - Engine/Source/Network/Networking/Api/Networking/PlatformInit.h
   - Engine/Features/DiscordPlatform/DiscordPlatform.mfeature
   - Engine/Features/MowoOnlinePlatform/MowoOnlinePlatform.mfeature
-verifiedAt: 6967790a0
+verifiedAt: 38383f8f57
 ---
 
 `MowoServer` is the headless dedicated server. It loads a scene, runs the full runtime simulation with no window and no renderer, and hosts through the same `FNetSession` layer a listen server uses, with no host pawn. Listen-server co-op stays the default for shipped games; the dedicated server is the option for standalone hosting, and it is the process multiplayer Play in Editor starts in **Dedicated Server** net mode.
@@ -19,7 +19,7 @@ verifiedAt: 6967790a0
 2. It loads the `--map` scene, or the project's start scene, or an empty world when neither is set.
 3. With a game mode, it initializes that `AGameMode` on the actor world without a local player. Each player who joins is spawned through `AGameMode::RestartPlayer`; without a game mode, joining players get bare replicated pawns.
 4. It hosts the session with `spawnHostPawn` off, relevancy off, no lobby or rich presence, and no host-wide uplink cap (only the per-client budget applies).
-5. When the scene has a sector manifest (`<scene>.sectors`), it streams the level like the player does: each joined player's pawn carries a `StreamingSourceComponent`, so the sectors around every player load on the server, with their collision proxies and entities (NPCs, props). The server has no camera and builds no meshes. It shares one `FWorldStreamingDriver` with the player host <Source symbol="FWorldStreamingDriver" />. With no player connected nothing streams in.
+5. When the scene has a sector manifest (`<scene>.sectors`), it streams the level like the player does: each joined player's pawn carries a `StreamingSourceComponent`, so the sectors around every player load on the server, with their collision proxies and entities (NPCs, props). The server has no camera and builds no meshes. A landscape's collision includes its surface displacement, read from the height offsets the level saved (or the cook baked) beside it (see [Landscape](/docs/editor/landscape/)), so players stand on the ground their clients draw. It shares one `FWorldStreamingDriver` with the player host <Source symbol="FWorldStreamingDriver" />. With no player connected nothing streams in.
 6. Every tick it runs the scene's runtime systems, including `ReplicationManager`, at `--tickrate`. The server tick for [lag compensation](/docs/multiplayer/prediction-and-lag-compensation/) follows the same rate.
 
 ## Build and run
@@ -84,8 +84,53 @@ curl http://127.0.0.1:8099/status
 
 `--target Server` produces a headless server package instead of the branded player. A packaged server mounts the same encrypted, signed content as the game and reports crashes through the game's crash settings. Its `<Name>Server.Data/Packs` folder holds two archives: the engine pak, named by a UUID like every pak in a package and mounted by the descriptor inside it (it carries the project manifest and the engine's own content), and `Content.meaf`, the cooked game content in a single archive. There are no shader paks, because the server has no renderer. The server needs no `--project` and no particular working directory; it reads the manifest from the engine pak, mounts the content, loads the project's start scene and hosts. Ctrl-C (or SIGTERM) stops it cleanly with exit code 0. See [Shipping](/docs/shipping/) and the [mbt CLI reference](/docs/reference/mbt-cli/).
 
+## Read the server's log
+
+The server logs to stdout, so a supervisor or a terminal sees it directly. These are the lines worth looking for, in the order a healthy start produces them:
+
+| Line | Meaning |
+|---|---|
+| `Mounted content pak …` / `Mounted … at root` | The content archives of a package were mounted |
+| `Project loaded: <name> (map: …, mode: …)` | The project, start scene and game mode class were read |
+| `Game mode initialized: <class> (dedicated — no local player)` | The game mode is running with no local player |
+| `Authoritative world up — scene '<name>'` | The scene is loaded and simulated |
+| `Hosting on port <n> (max <n> clients) through FNetSession` | The session is up |
+| `Join authentication ENABLED (<n> verifier(s) configured)` or `DISABLED — all connections accepted without auth` | Whether an identity provider is configured |
+| `Player <id> connected` / `disconnected` | A peer joined or left |
+
+Lines that mean something is wrong: `Failed to load scene '<path>' — starting an empty world` (a bad `--map`), `Game mode class '<name>' is not a registered MCLASS — falling back to AGameMode`, `Failed to open project`, `Failed to host on port <n>` (the port is in use), and `--allocator <url> could not start; the server runs unlisted`. `Disconnecting peer <id> — <reason>` names why the server dropped a client, for example an anti-cheat gate that requires trusted clients.
+
+## Server console variables
+
+Pass any of these with `--cvar=<name>=<value>`, or set them in the project's config. They are the same settings the options above feed.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `server.StatusPort` | `0` (off) | Serve `/status` and `/healthz` as JSON on loopback |
+| `net.auth.SteamSession` | `false` | Also accept Steam auth-session tickets bound to this server; `--steam-session-auth` overrides |
+| `net.auth.RejectVacBanned` | `false` | Refuse Steam accounts with a VAC ban instead of only logging it |
+| `net.auth.MowoIdVerifyUrl` | empty | The endpoint that verifies Mowo ID tokens; empty turns Mowo ID players away |
+| `net.auth.DiscordApplicationId` | empty | Accept Discord tokens issued to this application; empty turns Discord players away |
+| `net.Transport` | `composite` | `composite` (ENet plus the platform relay for SteamID64 targets), `enet`, `gns` (GameNetworkingSockets over IP) or `steam` |
+| `net.encrypt` | `on` | ENet encryption: `on` for every link, `auto` for non-private addresses only, `off` |
+| `net.max_connections_per_ip` | `8` | Simultaneous connections from one non-loopback address; `0` is unlimited |
+| `net.connects_per_second_per_ip` | `2` | Sustained new connections per second from one address (burst 6); `0` is unlimited |
+| `net.peer_byte_budget` | `6000` | Outgoing bytes per second per client |
+
+A dedicated server always listens directly (`net.AllowDirectHost` is for listen servers). The security limits (`net.max_connections_per_ip`, the rate limits, the budgets) are policy: a build with cheats off does not let a console or command line change them, so set them from the project's config. See [Transport and encryption](/docs/multiplayer/transport-and-encryption/) and [Bandwidth and relevancy](/docs/multiplayer/bandwidth-and-relevancy/).
+
+## Capacity and tick rate
+
+`--tickrate` is both the frame cap and the fixed server tick, so a server that cannot finish a tick in `1000 / tickrate` ms falls behind and clients feel it as rubber-banding. The status endpoint's `tickMs.p95` is the number to watch. Per client, the outgoing budget is 6000 bytes per second (48 kbit/s); a dedicated server has no host-wide uplink cap, so `--maxclients` times 6000 bytes per second is the figure your network card has to sustain. The Play in Editor session uses 60 Hz.
+
+## Run it on Linux
+
+The same package flow works for a Linux host; see [How-to: a Linux dedicated server](/docs/multiplayer/how-to-linux-dedicated-server/) for packaging, `mbt deploy ssh`, a supervisor unit and the firewall. Linux is not available in the installed build yet.
+
 ## Related
 
+- [Testing multiplayer](/docs/multiplayer/testing-multiplayer/) for running a dedicated server next to the editor.
+- [Listen server](/docs/multiplayer/listen-server/) for the other way to host.
 - [Sessions and hosting](/docs/multiplayer/sessions-and-hosting/) for the session layer the server hosts through.
 - [Transport and encryption](/docs/multiplayer/transport-and-encryption/) for the transports it listens on.
 - [Play in Editor](/docs/editor/play-in-editor/) for multiplayer PIE against a server process.

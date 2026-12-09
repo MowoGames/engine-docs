@@ -1,0 +1,199 @@
+---
+title: Events and messaging
+description: Choose between the typed event bus, delegates, lifecycle delegates and timers, and learn the threading and unload rules that stop a subscription dangling.
+order: 18
+sources:
+  - Engine/Source/Core/Events/Api/Events/Event.h
+  - Engine/Source/Core/Events/Api/Events/EventBus.h
+  - Engine/Source/Core/Events/Api/Events/EventDispatcher.h
+  - Engine/Source/Core/Events/Api/Events/GameEvents.h
+  - Engine/Source/Core/Events/Api/Events/WindowEvents.h
+  - Engine/Source/Core/Events/Api/Events/KeyEvents.h
+  - Engine/Source/Core/Events/Api/Events/MouseEvents.h
+  - Engine/Source/Core/Core/Api/Core/Delegate.h
+  - Engine/Source/Core/Core/Api/Core/FCoreDelegates.h
+  - Engine/Source/Core/Core/Api/Core/FCoreMObjectDelegates.h
+  - Engine/Source/Core/Core/Api/Core/FTimerManager.h
+verifiedAt: 39f5ff6b6e
+---
+
+The engine gives you four ways for code to tell other code that something happened. They are not interchangeable: each has a different owner, thread rule and cost. This page helps you choose, then shows each one.
+
+## Which one
+
+| You want to | Use |
+| --- | --- |
+| Announce a typed fact with a payload to anyone who cares (a level loaded, a window resized) | The event bus (`EventBus`) |
+| Let one object tell its listeners about itself (a health component's `OnDeath`) | A `MulticastDelegate` member |
+| React to an engine lifecycle moment (engine is up, scene switched, project closing) | `FCoreDelegates` |
+| Run a callback after a delay or every N seconds | `FTimerManager`, usually the world's |
+
+Visual Scripting graphs bind to delegates, not to the event bus; see [Delegates and async actions](/docs/programming/delegates-and-async/) and [Script events](/docs/programming/script-events/).
+
+## The event bus
+
+An event is a class that derives from `Event` and names itself with `MOWO_EVENT(name, categories)`. The macro supplies the name, a type id and the category. The type id is registered by name inside the Events module, so an event defined in your game module and posted from another module resolves to one id.
+
+```cpp title="Events/QuestEvents.h"
+#pragma once
+
+#include "Events/Event.h"
+
+#include <string>
+
+namespace MyGame {
+
+class QuestCompletedEvent : public Mowo::Event {
+public:
+	MOWO_EVENT(QuestCompletedEvent, Mowo::EventCategory::Game)
+
+	QuestCompletedEvent(const std::string& questName, int reward)
+	    : m_questName(questName), m_reward(reward) {
+	}
+
+	const std::string& GetQuestName() const {
+		return m_questName;
+	}
+	int GetReward() const {
+		return m_reward;
+	}
+
+	std::string ToString() const override {
+		return std::string(GetName()) + "(" + m_questName + ")";
+	}
+
+private:
+	std::string m_questName;
+	int m_reward;
+};
+
+} // namespace MyGame
+```
+
+Subscribe, post and unsubscribe:
+
+```cpp wrap
+#include "Events/EventBus.h"
+#include "Events/GameEvents.h"
+
+#include <functional>
+
+Mowo::FEventSubscription sub = Mowo::EventBus::Get().Subscribe<Mowo::LevelLoadedEvent>(
+    std::function<void(Mowo::LevelLoadedEvent&)>([](Mowo::LevelLoadedEvent& event) {
+	    const std::string& level = event.GetLevelName();
+	    (void)level;
+    }));
+
+// Queued: handlers run when the engine drains the queue at a fixed point in the frame.
+Mowo::EventBus::Get().Post<Mowo::LevelLoadedEvent>("Forest");
+
+// Immediate: handlers run now, on this call stack.
+Mowo::EventBus::Get().DispatchImmediate<Mowo::GamePausedEvent>(true);
+
+Mowo::EventBus::Get().Unsubscribe(sub);
+```
+
+The `MOWO_SUBSCRIBE`, `MOWO_POST_EVENT` and `MOWO_DISPATCH_EVENT` macros are shorthands for the three calls. `Subscribe` takes a `std::function<void(T&)>`, so wrap a lambda as above.
+
+### Queued or immediate
+
+- **`Post`** copies nothing: it constructs the event on the heap and queues it. The engine calls `EventBus::ProcessEvents()` once per frame on the main thread, which swaps the queue out and dispatches each event. Events posted by a handler during processing wait for the next frame. `Post` is safe to call from any thread; handlers still run on the main thread.
+- **`DispatchImmediate`** runs the handlers right now on the calling thread, with the stack-allocated event you pass or construct. Use it when the sender needs the handlers done before it continues. It is not thread-marshalled.
+
+A handler may `Post`, `Subscribe` or `Unsubscribe` on the same bus from inside its own dispatch: the bus lock is recursive and a listener removed mid-dispatch is nulled in place and compacted after the walk.
+
+### Handled events
+
+Every event has a `handled` flag. Dispatch stops at the first handler that sets `event.handled = true`, and later handlers do not run. A queued event also passes through the pre-dispatch hook first (`SetPreDispatchHook`): the application installs it to route input and window events before per-type handlers, and an event it marks handled is not dispatched further. Do not replace that hook from game code.
+
+`Event::IsInCategory` and the `EventCategory` flags (`Application`, `Input`, `Keyboard`, `Mouse`, `Window`, `Game`) let you filter without knowing the concrete type.
+
+### Events the engine defines
+
+| Header | Events |
+| --- | --- |
+| `Events/GameEvents.h` | `GamePausedEvent`, `GameStateChangedEvent`, `LevelLoadedEvent`, `LevelUnloadedEvent` |
+| `Events/WindowEvents.h` | `WindowResizeEvent`, `WindowCloseEvent`, `WindowFocusEvent`, `WindowMovedEvent`, `WindowMinimizedEvent` |
+| `Events/KeyEvents.h` | `KeyPressedEvent`, `KeyReleasedEvent`, `KeyTypedEvent` |
+| `Events/MouseEvents.h` | `MouseButtonPressedEvent`, `MouseButtonReleasedEvent`, `MouseMovedEvent`, `MouseScrolledEvent` |
+
+For gameplay input, use the [input system](/docs/gameplay/input/) rather than listening to raw key events.
+
+### The lifetime rule
+
+The bus is a process singleton. A subscription whose lambda captures an object shorter-lived than the process **must** be unsubscribed before that object dies; an abandoned subscription dangles for the rest of the run. Keep the `FEventSubscription` as a member and call `Unsubscribe` in your shutdown.
+
+The engine adds a safety net for hot reload. Each subscription remembers the module it was made from (`FModuleAnchor::Here()`), and when a game module unloads the bus unsubscribes everything that module owns and drops queued events whose class the module defined, so a [live coding](/docs/programming/live-coding/) or hot-reload cycle does not leave callbacks into freed code. `FTimerManager` does the same for timers. The net does not replace unsubscribing: it only runs at unload.
+
+## Delegates
+
+`Delegate<R(Args...)>` holds one callable; `MulticastDelegate<Args...>` holds many. Declare one as a member when the event belongs to an object:
+
+```cpp title="HealthModel.h"
+#pragma once
+
+#include "Core/Delegate.h"
+
+class HealthModel {
+public:
+	Mowo::MulticastDelegate<float> OnChanged;
+
+	void Apply(float delta) {
+		m_health += delta;
+		OnChanged.Broadcast(m_health);
+	}
+
+private:
+	float m_health = 100.0f;
+};
+```
+
+`Add` returns an `FDelegateHandle`; `Remove(handle)` takes it back out. `AddWeak(object, &T::Method)` and `AddWeakLambda(object, lambda)` bind to an `MObject` weakly, so a listener whose object was collected is skipped and dropped. See [Core libraries](/docs/programming/core-libraries/) for the broadcast rules (a listener may add or remove listeners while the delegate broadcasts).
+
+## Lifecycle delegates
+
+`FCoreDelegates` exposes static `MulticastDelegate`s for engine moments. Callbacks fire on the thread that broadcasts; the header documents which slots are main-thread.
+
+| Delegate | Fires |
+| --- | --- |
+| `OnPostEngineInit` | After every subsystem is up, before the first frame. |
+| `OnPostFirstFrame` | After the first frame is submitted, once warm-up costs are paid. |
+| `OnTickStart(dt)`, `OnTickEnd(dt)` | Top of the frame loop and after present. |
+| `OnPreSceneSwitch`, `OnPostSceneSwitch` | Around a scene switch, at the frame boundary. |
+| `OnProjectLoaded`, `OnProjectClosing` | After a project opens; before it closes. |
+| `OnPreGarbageCollect`, `OnPostGarbageCollect` | Around a collection; clear weak references the collector cannot trace. |
+| `OnAppEnterBackground`, `OnAppEnterForeground`, `OnAppLowMemory` | Mobile lifecycle only. Flush saves on enter-background: on iOS the process may never run again. |
+| `OnPreEngineShutdown`, `OnEngineExit` | Before modules shut down (VFS still works); after every subsystem is gone. |
+| `OnAssetReloaded(FName)` | The editor reloaded an asset whose file changed on disk; the payload is the asset's id as text. Editor only. |
+
+`FCoreMObjectDelegates::OnObjectCreated` and `OnObjectDestroyed` report `MObject` lifecycle.
+
+## Timers
+
+`FTimerManager` runs delayed and repeating callbacks. It counts the frame delta, so timers stop while the engine is paused.
+
+```cpp wrap
+#include "Core/FTimerManager.h"
+
+#include <functional>
+
+Mowo::FTimerHandle handle;
+Mowo::FTimerManager::Get().SetTimer(handle, [] {
+	// runs every 2 seconds
+}, 2.0f, true);
+
+Mowo::FTimerManager::Get().PauseTimer(handle);
+Mowo::FTimerManager::Get().UnPauseTimer(handle);
+Mowo::FTimerManager::Get().ClearTimer(handle);
+```
+
+- A looping timer re-arms after each fire; a non-looping one clears itself.
+- `SetTimerForObject(handle, object, callback, delay, loop)` drops the timer without firing if `object` is gone by the deadline, so a callback that captured it never runs against a dead object.
+- `FTimerHandle` carries a generation: clearing a stale handle cannot cancel a timer that reused its slot.
+- `FTimerManager::Get()` is the engine-scope manager. In gameplay code use the world's manager (`MWorld::GetTimerManager()`): a timer set on the engine manager outlives the world, and the pointers it captured dangle when it fires.
+
+## Where to go next
+
+- [Delegates and async actions](/docs/programming/delegates-and-async/) for exposing delegates to Visual Scripting.
+- [Threading and jobs](/docs/programming/threading-and-jobs/) for what to do when the work belongs on another thread.
+- [Subsystems](/docs/programming/subsystems/) for the engine singletons that own much of this wiring.

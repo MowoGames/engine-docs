@@ -9,7 +9,9 @@ sources:
   - Engine/Source/Gameplay/AssetSystem/Api/AssetSystem/Assets/MaterialGraph.h
   - Engine/Source/Gameplay/AssetSystem/Api/AssetSystem/Assets/MaterialFunction.h
   - Engine/Source/Render/Renderer/Api/Renderer/MaterialShaderCompileService.h
-verifiedAt: 6967790a0
+  - Engine/Source/Gameplay/SceneRenderer/Api/Renderer/HairVelocityHistory.h
+  - Engine/Source/Gameplay/SceneRenderer/Api/Renderer/HairSelfShadow.h
+verifiedAt: 37c95f4067
 ---
 
 A Mowo material is a physically based parameter set: base color, metallic, roughness, normal, emissive, ambient occlusion and opacity, plus a shading model and flags for clear coat, anisotropy, subsurface, hair, detail maps and parallax. You author it as a node graph in the Material Editor and save it as a `.mat` file. Material instances (`.matinst`) override a parent's parameters, and material functions (`.matfunc`) are reusable sub-graphs. The renderer draws opaque materials in the G-Buffer pass and translucent ones in the forward pass.
@@ -33,7 +35,9 @@ You never run a command to see a material. The first time the editor draws a gra
 
 Saving a material in the Material Editor starts its compile straight away. A graph that fails to compile is reported in the **Message Log** and as a notification, and keeps the folded look.
 
-The compiled blobs go into the project's shader cache, `.Mowo/Cache/ShaderCache/`, one folder per graphics backend and engine version. The next session reads them from there, so a material compiles once per machine. The cache is disposable: delete it and the editor compiles again on demand. A different backend or an engine update compiles into a new folder rather than reusing blobs built for other shaders.
+The compiler is one build tool process that the editor keeps running between edits (`mbt shaders --serve`), so a save does not pay a process start each time; `editor.MaterialShaderServer 0` runs one process per batch instead. If the server cannot start or exits, the editor compiles the batch in a one-shot process and does so for the rest of the session.
+
+The compiled blobs go into the project's shader cache, `.Mowo/Cache/ShaderCache/`, one folder per graphics backend and engine version. The next session reads them from there, so a material compiles once per machine. The cache is disposable: delete it and the editor compiles again on demand. A different backend or an engine update compiles into a new folder rather than reusing blobs built for other shaders; the editor deletes the folder an engine update left behind for the same backend when it creates the new one.
 
 ### Cooking
 
@@ -60,11 +64,11 @@ Its **Domain** decides where the graph runs (<Source symbol="MaterialGraph" />):
 | Group | Nodes |
 |---|---|
 | Constants | Constant, Constant3 Vector, Time |
-| Math | Multiply, Add, Lerp, One Minus, Dot, Normalize, Saturate, Power, Clamp, Sine, Length, Frac, DDX, DDY, Distance Blend, Subtract, Divide, Min, Max, Abs, Floor, Ceil, Sqrt, Cosine, Step |
+| Math | Multiply, Add, Lerp, One Minus, Dot, Normalize, Saturate, Power, Clamp, Sine, Length, Frac, DDX, DDY, Distance Blend, Subtract, Divide, Min, Max, Abs, Floor, Ceil, Sqrt, Cosine, Step, Blend Normals |
 | Coordinates | Texture Coordinate, Panner, Rotator, Tiling & Offset |
 | Vectors | World Normal, View Direction, World Position, Vertex Color |
 | Scene | Scene Depth, Custom Depth, Custom Stencil (Post Process domain only; they read zero elsewhere) |
-| Procedural | Value Noise |
+| Procedural | Value Noise, Roughness Variation, Macro Variation |
 | Texture | Texture Sample, Texture Sample Array |
 | Parameters | Scalar Parameter, Vector Parameter, Static Bool, Static Switch |
 | Utility | Fresnel, Normal Map, Mask, Custom HLSL, Material Function Call |
@@ -74,11 +78,63 @@ Its **Domain** decides where the graph runs (<Source symbol="MaterialGraph" />):
 
 What the larger features give you:
 
-- **Layers**: whole surfaces blended under a mask. All layers compile into one shader and one draw.
+- **Layers**: whole surfaces blended under a mask. All layers compile into one shader and one draw. Wire a height (a texture's height channel, or a **Vertex Color** channel for meshes painted per vertex) into **Height** and the top layer wins where it stands proud instead of crossfading; **Height Transition** on the blend sets how wide that transition is.
+- **Blend Normals**: combines two tangent-space normals so the second (a detail map, or the upper layer) follows the slopes of the first. **Reoriented** rotates the detail onto the base exactly; **Whiteout** is cheaper and keeps more of the detail's strength. A Lerp or Add of two normals flattens both, which is why this node exists.
 - **Functions**: reusable sub-graphs saved as `.matfunc` assets, called with Material Function Call.
 - **Static switches**: compile-time branches. The unselected branch emits no code and uses no texture slot. A material may produce at most `r.Material.MaxStaticPermutations` (default 32) permutations.
 - **Parameters**: named scalar and vector lanes that material instances change without recompiling.
-- **Custom HLSL**: an expression of your own, compiled into the graph's evaluator.
+- **Custom HLSL**: an expression of your own, compiled into the graph's evaluator; see [Custom HLSL](#custom-hlsl).
+
+### Custom HLSL
+
+The **Custom HLSL** node holds your own expression. Its **Code** field in the details rail is the body of a function:
+
+```hlsl
+float4 MatCustom_<id>(float4 In0, float4 In1, float4 In2, float4 In3, FMaterialInputs In)
+```
+
+You write the body and end it with a `return`, for example `return In0 * 2.0;`. The four inputs are the node's pins; an unwired pin reads zero. `In` carries `UV`, `Time`, `WorldNormal`, `ViewDir`, `WorldPosition` and `VertexColor`. The node never constant-folds, so the folded fallback look (shown until the compiled shader lands) reads it as zero. See [Shader authoring](/docs/rendering/shader-authoring/) for what a custom body may and may not do.
+
+### Material functions
+
+A material function is a sub-graph you write once and call from many materials. It is a `.matfunc` asset, edited in the **Material Function Editor**, and it never compiles on its own: each call is inlined into the calling graph at compile time, so a function costs exactly what its nodes cost.
+
+<Steps>
+<Step title="Make the function">
+Open any material in the Material Editor. At the bottom of the **Functions** list in the node palette is **New Material Function...**. It creates `NewFunction.matfunc` (then `NewFunction2.matfunc` and so on) in the project's `Assets/MaterialFunctions` folder and opens it. A new function already holds one input wired to its output, so it compiles straight away.
+</Step>
+<Step title="Declare its pins">
+In a function document the palette shows a **Function Pins** group (and hides **Layers**). Add a **Function Input** for each parameter: it carries a pin name, a default that a caller leaves unwired gets, and a type, scalar or four-channel. Add a **Function Output** for the result. Build the body between them with ordinary nodes. The category and description are saved with the function.
+</Step>
+<Step title="Call it">
+Open the material that should use it and click the function's row in the **Functions** list of the palette. A **Material Function Call** node appears with one input pin per Function Input, in the order the function declares them, and one output.
+</Step>
+</Steps>
+
+Editing and saving a function changes the text every caller compiles, so every material that calls it recompiles on the next draw. A function that reaches itself through any chain of calls is refused with an error that names the cycle. A call node with no function assigned is reported in the graph diagnostics.
+
+The engine ships a starter set under `Content/MaterialFunctions`: `CheapContrast`, `Desaturate`, `Fresnel`, `HeightLerp`, `NormalBlend`, `Panner`, `Remap`, `TriplanarWeights`, `UVRotate` and `WorldAlignedBlend`. They appear in the **Functions** list beside your own. A function of the same path in your project shadows the shipped one.
+
+### Layered materials
+
+A layered material builds the whole surface from several layers and blends them, and every layer compiles into one shader and one draw. Two nodes carry a complete surface along a single wire (a "layer bus") instead of one value:
+
+- **Make Material Attributes** packs the seven PBR channels (Base Color, Metallic, Roughness, Normal, Emissive, Ambient Occlusion, Opacity) into one layer. Its pins mirror the Output node's, and a pin you leave unwired uses the same fallback value the Output node has.
+- **Material Layer Blend** crossfades two layers (**Base Layer** and **Top Layer**) under a mask (**Alpha**: 0 keeps the base, 1 keeps the top). Chain blends to stack as many layers as you need. Wire a height into its **Height** pin and the crossfade becomes a height lerp, so the top layer wins where it stands proud of the base, like gravel settling into mortar, instead of dissolving between two textures.
+
+<Steps>
+<Step title="Build each layer">
+Make one **Make Material Attributes** node per surface (rock, mud, moss) and feed it that surface's textures. Use **Normal Map** nodes for the normals: the layer nodes unpack them on the way in.
+</Step>
+<Step title="Blend them">
+Add a **Material Layer Blend**, wire the lower surface to **Base Layer** and the upper to **Top Layer**, and drive **Alpha** from a mask: a Vertex Color channel, a painted texture or a noise node. Set **Height Transition** on the blend to widen or narrow the height crossfade.
+</Step>
+<Step title="Send the stack to the output">
+Wire the last blend into the Output node's **Material Attributes** pin. This is the base, not an exclusive mode: a channel pin you wire directly on the Output node still overrides the stack for that one channel, so you can tweak a stack without taking it apart.
+</Step>
+</Steps>
+
+A layer and an ordinary four-channel value are not interchangeable. Wiring one into the other's pin is a compile error, not a silent conversion, because a coerced material would render plausibly and wrongly. The **Layers** group is not shown while you edit a material function.
 
 ## Shading models
 
@@ -100,6 +156,18 @@ The shading model is a per-material setting, not a graph expression (<Source sym
 
 A skinned hair material can sway without any simulation. Set `hair_card_sway` in the material file (there is no editor toggle yet; the other keys are `hair_sway_source`, `hair_sway_strength`, `hair_sway_falloff`, `hair_sway_flutter`, `hair_sway_inertia` and `hair_sway_max_offset`) and the vertex shader leans each card with the shared wind field (gusts included) and lags it behind the head's travel; the root stays pinned and the tip carries the motion. The weight along a card comes from a configurable channel: **UV V** or **UV U** (either direction) or a vertex-colour channel, shaped by a falloff exponent (higher keeps the upper card stiff). Source, strength, flutter (a fast tip shimmer), inertia (how much of the head's step the hair lags by) and a maximum tip offset in metres are per material. The sway costs one extra bone-arena slot per draw, adds no motion vector, and applies to the G-Buffer and the shadow passes; custom depth, selection, decal masks, forward lit and the pre-skin used by Global Illumination draw the cards unswayed. Without a weather actor only the head's travel moves the hair. The sway is a look, not a solver: there is no card-to-card collision, and no conversion from cards to strand guides is offered, because cards carry no reliable root and tip, strand count or hair topology to build guides from. Author strands in the hair editor when you need real hair simulation.
 
+### Hair strand level of detail
+
+A groom that is small on screen draws fewer strands. Its projected diameter in pixels, squared and multiplied by `r.HairStrands.LOD.StrandsPerPixel` (default 1), is the number of strands it may draw; past that it draws every 2nd, 4th, 8th or 16th strand (`r.HairStrands.LOD.MaxStride`, default 16) and makes each kept strand that many times wider, so the groom covers the same area at a fraction of the cost. A 30 cm groom of 10 000 strands keeps all of them while it fills a quarter of a 1080p screen, draws a quarter of them about 5 m away and a sixteenth at 10 m. Because the steps are powers of two, the strands kept at one level are also kept at the next closer level, so changing level adds or removes strands rather than replacing them. Shadows and motion vectors use the same strands. Turn it off with `r.HairStrands.LOD 0` (**Hair Level of Detail** in **Project Settings > Rendering > Geometry > Hair and Materials**). The distant level is thinned strands, not hair cards.
+
+### Hair strand motion vectors
+
+A Hair Strands component's strands write their own motion into the velocity buffer that temporal anti-aliasing, the upscalers, frame generation and motion blur read. Each frame the renderer pairs a groom with its points from the frame before and records how far every strand point travelled, so a swinging ponytail resolves sharply instead of leaving a smeared trail. Strand pixels are treated like alpha-tested foliage when the history is checked, because a strand one pixel wide alternates with whatever is behind it as the camera jitters. A groom has no strand motion (only the camera's) on the first frame it is drawn, on the frame after **Density** (`r.HairStrands.Density`) changes its strand count, and after any frame it was not drawn in. Turn the pass off with `r.HairStrands.Velocity 0` (**Project Settings > Rendering > Geometry > Hair and Materials > Hair Motion Vectors**); it costs one more draw of the ribbons per groom, only in frames where a temporal resolve needs velocity.
+
+### Hair self-shadowing
+
+Strands do not cast a solid shadow on each other. Each frame, every groom spreads its strands into a 32×32×32 density grid around its bounds. Each strand point then measures how much hair lies between it and the sun and takes the matching fraction of sunlight, so light reaches into a groom and fades with depth instead of stopping at the outermost layer. For a strand pixel, the sun's cascade shadow lookup starts `r.HairStrands.SelfShadow.Thickness` metres (default 0.05) toward the sun, which skips the strands in front, since the cascades store them as solid. A head, a hat or a wall farther away still shadows the hair, and the hair still shadows the face. `r.HairStrands.SelfShadow.DensityScale` (default 1) makes a groom more or less see-through. Contact shadows are skipped on self-shadowed strands. Only the sun is affected; local lights shadow hair as before. Turn it off with `r.HairStrands.SelfShadow 0` (**Project Settings > Rendering > Geometry > Hair and Materials > Hair Self-Shadowing**). The grid uses 128 KB of GPU memory per groom.
+
 The **Anisotropy** flag (0 to 1, either sign) stretches a surface's specular highlight into a brushed-metal streak. The streak direction follows the surface normal, not the camera: a fixed frame built from the normal, so moving or rolling the view never turns the brushing. The G-Buffer has no lane for an authored brush direction, so the direction is the same for every anisotropic material.
 
 ### Skin maps
@@ -118,7 +186,9 @@ A micro-normal detail with tiling and a mask is the existing detail normal: bind
 
 `r.OIT 1` switches the standard translucent path to weighted-blended order-independent transparency; water keeps the sorted pass.
 
-Translucent surfaces take their ambient light from the Global Illumination probes (without Global Illumination they use the sky-over-ground hemisphere scaled by the material's ambient occlusion, not a flat term), and reflective glass casts one reflection ray from High up. See [Sky, fog and reflections](/docs/rendering/sky-and-reflections/#reflections).
+**Reduced resolution** (on the Material Output node in the Material Editor, `reduced_resolution` in the file) draws a translucent material into the reduced-resolution translucency target, at `r.Translucency.SeparateResolution` of the screen's size, composited with a depth-aware upsample. Use it for large soft surfaces such as smoke cards, haze and glow shells. Water, thin translucent and Modulate materials ignore it, and a material graph uses it only with Alpha blending. See [Post-processing](/docs/rendering/post-processing-and-volumes/#reduced-resolution-translucency).
+
+Translucent surfaces take their ambient light from the Global Illumination probes (without Global Illumination they use the sky-over-ground hemisphere scaled by the material's ambient occlusion, not a flat term), and reflective glass casts one reflection ray from High up. Outside the browser build, the nearest reflective glass surface also gets a screen-space reflection traced from its own surface. See [Sky, fog and reflections](/docs/rendering/sky-and-reflections/#glass-reflections).
 
 Translucent surfaces are shadowed the way the opaque surfaces beside them are. The sun reaches them through the same cascades, soft shadows, virtual shadow map, far SDF shadows and cloud shadows, and its glint on water and clear coat is shadowed too. They take the sun, point and spot lights through the same surface response and falloff as an opaque surface, so a translucent and an opaque surface of the same colour under the same light match. Point, spot and Rect lights light them, Rect lights through the same area integral, each with its local shadow. A light that MegaLights shades gets a short screen-space shadow ray on translucent surfaces instead. A few light features still reach opaque surfaces only: IES profiles, cookies and light functions, contact and capsule shadows, and light channels. See [Shadows](/docs/rendering/shadows/).
 
@@ -154,7 +224,7 @@ A **Collection Parameter** node reads one named value of a `.mpc` Material Param
 ## Textures
 
 - Normal maps are block-compressed to BC5, which stores two channels. Every shader rebuilds Z with `MowoUnpackTangentNormal`; do the same in your own HLSL.
-- While a temporal upscaler is active, texture samples take a negative mip bias so they keep output-resolution detail (`r.MaterialMipBias.Auto`).
+- While a temporal upscaler is active, texture samples take a negative mip bias so they keep output-resolution detail (`r.MaterialMipBias.Auto`). TAA and TSR add half a level more, at native resolution too, for the softening their jitter causes (`r.MaterialMipBias.Jitter`).
 - Terrain and large surfaces can use [virtual texturing](/docs/rendering/virtual-texturing/).
 - Each texture picks its own filter: Nearest for pixel art, Bilinear, Trilinear or Anisotropic with a level. See [Filtering and pixel art](/docs/content-pipeline/importing/#filtering-and-pixel-art).
 
@@ -170,10 +240,28 @@ To hide repetition, a Texture Sample node has two more settings:
 
 | Setting | Choices |
 |---|---|
-| **Projection** | UV; Triplanar (world position blended by the world normal, with a tile size in metres and a blend sharpness); World top-down (world X and Z) |
-| **Anti-tiling** | Off; Hex tiling (three rotated and offset taps on a hex grid, blended by barycentric weights); Texture bombing (four random-offset, mirrored taps blended at the cell border) |
+| **Projection** | UV; Triplanar (world position blended by the world normal, with a tile size in metres and a blend sharpness); World top-down (world X and Z); Triplanar (object), which projects in the mesh's own space, so the pattern moves, turns and scales with the mesh instead of sliding across it |
+| **Anti-tiling** | Off; Hex tiling (three rotated and offset taps on a hex grid, blended by barycentric weights); Texture bombing (four random-offset, mirrored taps blended at the cell border); Stochastic (the hex taps blended around the texture's average colour so the overlap keeps its contrast instead of turning grey) |
 
-Hex tiling and bombing cost three and four samples, triplanar three times that again; use them on the one or two layers that visibly repeat. A triplanar sample reads colour and masks; wire a normal map through a UV projection (triplanar normals are not blended). **Distance Blend** crossfades its Near pin into its Far pin between two camera distances (10 m and 60 m by default); wire a low-frequency sample into Far for macro variation. Passes that carry no camera keep the Near value. **DDX** and **DDY** are screen derivatives, **Frac** is the fractional part; none of the derivative or texture nodes may feed World Position Offset.
+The node's Projection, Anti-tiling and Sampler Source are saved with the material; before this they were lost when the material was reopened. Object triplanar works on ordinary and Virtualized Geometry draws alike; only clusters drawn by the software rasterizer fall back to world space, since that path carries no object-space position to the pixel stage.
+
+Two procedural nodes break up large surfaces without a texture. Both read seamless 3D noise at the world position (wire an object-space position into **Position** to make it stick to a moving mesh), and their compile-time preview keeps the input unchanged:
+
+- **Roughness Variation** moves a roughness up and down by **Amount** (0 to 1) with features about **Size** metres across, so a wall or a floor does not shine evenly.
+- **Macro Variation** multiplies a colour by a slow brightness and slight warm or cool drift, at most **Strength** (0 to 1) away from 1, with the largest feature **Size** metres across. Use it where a tiling texture still reads as a grid from a distance.
+
+Hex tiling and bombing cost three and four samples, stochastic one more for the average, triplanar three times that again; use them on the one or two layers that visibly repeat. A triplanar sample reads colour and masks; wire a normal map through a UV projection (triplanar normals are not blended). **Distance Blend** crossfades its Near pin into its Far pin between two camera distances (10 m and 60 m by default); wire a low-frequency sample into Far for macro variation. Passes that carry no camera keep the Near value. **DDX** and **DDY** are screen derivatives, **Frac** is the fractional part; none of the derivative or texture nodes may feed World Position Offset.
+
+### Height maps, parallax and displacement
+
+A flat material's **Height Map** (0 is the surface, 1 the deepest point) does three things:
+
+- **Parallax occlusion mapping** marches the height field in the pixel shader, so bricks and cobbles look deep without extra geometry. **Parallax Height** (in the material's Advanced section) sets the depth.
+- **Parallax Self-Shadow** (0 to 1, on the Material Output's Details) darkens the parts of the parallax surface the height field hides from the sun. It shades the ambient and sky light only; the sun's direct light is not masked. It needs a directional light in the scene and is off below the High quality tier (`r.Parallax.SelfShadow`, see [Quality tiers](/docs/rendering/quality-tiers/)).
+- **Displacement** (on the Material Output, object units, centred on **Disp. Center**) moves the vertices along their normals by the same height map, at the material's base UV tiling, so the silhouette, shadows and motion vectors all carry the relief. A displaced draw does not also run the parallax march. It is on from the High quality tier (`r.Displacement`, see [Quality tiers](/docs/rendering/quality-tiers/)):
+  - Meshes drawn as [Virtualized Geometry](/docs/rendering/virtual-geometry/) move their clusters in the mesh stage (`r.Meshlet.Displacement`).
+  - Other static meshes get a displaced copy of each LOD, computed once on the GPU and kept until the material's height map, Displacement, Disp. Center or base UV tiling changes. LOD selection and crossfades work as on the source mesh; a level and its crossfade partner are both displaced before the mesh switches over. The normals and tangents follow the displaced surface (from the height map's slope and the mesh's UV density), so the relief lights correctly. Skinned, morphing, foliage, water and translucent meshes are not displaced. `r.Displacement.PoolMB` caps the memory the copies hold (least recently drawn go first), `r.Displacement.BuildsPerFrame` how many one frame computes; a mesh draws undisplaced until its copy exists.
+  - A [landscape](/docs/editor/landscape/) has its own Displacement, a terrain property rather than a material input, which raises and lowers the ground itself by the blended height of its painted layers, collision included. Because it changes the ground the game stands on, it is not a quality setting: it applies on every tier.
 
 ### Texture arrays
 

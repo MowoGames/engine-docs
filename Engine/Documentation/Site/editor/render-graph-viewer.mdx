@@ -1,0 +1,90 @@
+---
+title: Render Graph viewer
+sidebarTitle: Render Graph
+description: "Read the last frame's render graph: every pass with its reads, writes, barriers and GPU time, every transient resource and lifetime, and the r.RDG switches."
+order: 26
+verifiedAt: 37c95f4067
+---
+
+The renderer builds each frame as a graph: passes that declare which resources they read and write, so the engine can order them, place barriers, skip passes whose output nobody uses and let short-lived textures share memory. The Render Graph viewer shows that graph for the last frame the level viewport rendered. Use it to answer "which pass writes this texture?", "what runs on the async-compute queue?", "how much memory do the transients cost?" and "which pass is slow?". The graph model is described in [Frame pipeline](/docs/rendering/frame-pipeline/).
+
+Open it with **Window ▸ Debug & Profiling ▸ Render Graph**. It is a dock panel.
+
+<Screenshot id="editor-render-graph-viewer" alt="The Render Graph dock panel: toolbar with the name filter, Passes / Resources, Freeze, Refresh and Export JSON buttons; the pass table with columns Pass, Reads, Writes, Barriers and GPU ms; the r.RDG switch list on the right; and the status line with pass, resource and alias counts." caption="The Render Graph viewer listing the passes of the last frame." />
+
+## Passes
+
+The default view lists passes in the order they execute. Columns:
+
+| Column | Meaning |
+| --- | --- |
+| **#** | Execution order |
+| **Pass** | The pass name, followed by `[async]` when it runs on the async-compute queue and `[culled]` when the graph dropped it because its output reaches nothing |
+| **Reads** | Each resource the pass reads, with the state it needs it in |
+| **Writes** | Each resource the pass writes, with its state |
+| **Barriers** | How many resource transitions the executor issued before the pass |
+| **GPU ms** | The pass's GPU time, or `n/a` |
+
+States are `RenderTarget`, `DepthWrite`, `DepthRead`, `ShaderRead`, `UnorderedAccess`, `TransferSrc`, `TransferDst`, `Present` or `Undefined`. The first two columns stay in place while you scroll sideways.
+
+A pass takes its time from the GPU timing scope with the same name (or `Async:<name>` on the async lane). GPU time needs `r.GpuTimings`, which is on by default in debug, dev and debuggame builds and off in profile and release. Without it every row reads `n/a` and the status line says so.
+
+## Resources
+
+Press **Passes / Resources** to switch the table to the graph's resources:
+
+| Column | Meaning |
+| --- | --- |
+| **Resource** | The resource name |
+| **Kind** | `texture`, `buffer`, or `imported` for a resource that lives outside the graph (the swap chain, a persistent target) |
+| **Size** | Width by height for a texture, bytes for a buffer |
+| **Alias group** | Resources with the same number share one allocation because their lifetimes do not overlap; `-` means not aliased |
+| **Lifetime (pass #)** | The first and last execution position that touches it, or `unused` |
+
+The status line under the table sums it up: pass, resource and alias-group counts, and the transient memory with aliasing against what it would cost without (`transients 48.0 MB of 112.0 MB without aliasing`).
+
+## Filter, freeze, refresh, export
+
+- The **Filter by pass or resource name** box keeps passes whose name, or one of whose resources, contains the text (case-insensitive), and the resources those passes touch or that match.
+- **Freeze** stops the viewer from replacing its data when a new frame arrives, so you can read a frame that is gone. Press it again to resume.
+- **Refresh** reads the latest frame now. The viewer also refreshes itself regularly while the panel is shown.
+- **Export JSON** writes `RenderGraph.json` to the editor's working folder (not the project): passes with their reads, writes, barriers and GPU time, and resources with kind, size, alias group and lifetime, plus the transient totals. It reports the result in the status line. Two exports of the same scene before and after a change diff cleanly.
+
+Until the level viewport has rendered one frame the table is empty and the status line reads "No frame graph yet".
+
+## The r.RDG switches
+
+The list on the right edits every `r.RDG.*` console variable, with the variable's help text as a tooltip. Type a value in the box beside a variable and the variable is set; the viewer refreshes. These steer how the graph is compiled and run:
+
+| Variable | What it does |
+| --- | --- |
+| `r.RDG.AsyncCompute` | 0 runs everything inline, 1 (default) lets passes that opt in use the async-compute queue on Direct3D 12 and Vulkan, 2 forces every compute-shaped pass onto it, for testing |
+| `r.RDG.BatchBarriers` | 1 (default) issues a pass's image transitions as one barrier call instead of one per resource |
+| `r.RDG.SplitBarriers` | 1 begins a transient's transition right after its last use and ends it right before the next, so the GPU hides it behind other passes. Default 0 |
+| `r.RDG.PlacedAliasing` | 1 packs transients of different formats and sizes into shared heaps (Direct3D 12 and Vulkan). Default 0 |
+| `r.RDG.CullDeadPasses` | 1 drops passes whose writes never reach an imported or extracted resource, on the graphs that opt in; each culled pass is logged once. Default 0 |
+| `r.RDG.PassScopes` | 1 wraps every pass in a GPU marker named after it, so PIX, RenderDoc, Nsight and Xcode captures show pass names. Default on in builds that carry asserts |
+| `r.RDG.Validate` | 1 checks every compiled graph and logs each distinct problem once, naming the pass: a read before any write, an unused transient, a missing barrier, overlapping aliased lifetimes. Never changes how the graph runs. Default on in builds that carry asserts |
+| `r.RDG.PostChain` | 1 (default) records the head and tail of the post chain on the graph; takes effect at the next graph rebuild |
+| `r.RDG.TransientViewTargets` | 1 (default) makes frame-local post targets graph transients that alias with other scratch; takes effect at the next graph rebuild |
+
+## Compare a change
+
+<Steps>
+<Step title="Capture a baseline">
+Frame the scene you care about, press **Refresh**, then **Export JSON** and rename `RenderGraph.json` to `before.json`.
+</Step>
+<Step title="Change one switch">
+For example set `r.RDG.PlacedAliasing` to 1 and wait a frame or two.
+</Step>
+<Step title="Read the status line">
+The transient figure shows what aliasing saved. Export again and diff against `before.json` for the per-resource view.
+</Step>
+</Steps>
+
+## Related
+
+- [Frame pipeline](/docs/rendering/frame-pipeline/) for what the passes do.
+- [Debug views](/docs/rendering/debug-views/) for looking at the buffers they write.
+- [Profiler and debug views](/docs/editor/profiler/) for the CPU and GPU timeline.
+- [Console variables](/docs/reference/console-variables/) for every `r.*` setting.

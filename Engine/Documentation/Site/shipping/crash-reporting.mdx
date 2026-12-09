@@ -4,13 +4,14 @@ description: How the crash handler and out-of-process reporter capture a crash, 
 order: 7
 sources:
   - Engine/Source/Core/Core/Api/Core/FCrashHandler.h
+  - Engine/Source/Core/Core/Api/Core/CrashIpc.h
   - Engine/Source/Core/Core/Api/Core/CrashReportClientSettings.h
   - Engine/Source/Core/Core/Api/Core/FAssertions.h
   - Engine/Source/Core/Core/Api/Core/FDiagnosticReport.h
   - Engine/Source/Core/Core/Api/Core/Constants.h
   - Engine/Source/Platform/Http/Api/Http/SentryCrashUploader.h
   - Engine/Config/CrashReporting.example.ini
-verifiedAt: 1c61d8908
+verifiedAt: 17b807bea
 ---
 
 When a packaged game crashes, Mowo writes a report to disk and shows the player a crash dialog. With the player's consent the report goes to your own Sentry project, and with the build's symbols uploaded too, Sentry turns the raw dump into a readable call stack. A game that names no Sentry project keeps its reports on the player's disk.
@@ -25,7 +26,19 @@ This page follows a crash from the fault to the server, then covers what you con
 
 **The watchdog.** On Windows, `Install()` also starts the crash reporter executable in watchdog mode. When the game faults, the watchdog writes the minidump of the crashed process from outside, so the dump survives heap and stack corruption the crashed process could not write around. Without a watchdog, the handler writes the dump itself.
 
-**Hangs.** The main loop sends a heartbeat every frame. If it stops for 60 seconds, the watchdog writes a hang report with every thread's stack, without killing the game.
+**Hangs.** The main loop sends a heartbeat every frame, and the render and RHI threads send one whenever they start or finish a piece of work. If the main loop stops, or a render or RHI thread stays busy without a beat, for `mowo.HangDetection.ThresholdSec` (60 seconds by default), the watchdog writes `crash_<time>_hang` with every thread's stack, without killing the game. The report names the threads that stopped.
+
+**GPU and present hangs.** A GPU that stops completing work leaves the main thread waiting, not running: in the render or RHI drain at the top of a frame, the frame-in-flight wait or `Present`. The engine tells the watchdog when it is in such a wait and how many frames have reached the screen. When the main thread has waited for `mowo.HangDetection.GpuThresholdSec` (30 seconds by default, 0 turns it off) and no frame has completed, the watchdog writes the hang report early and tags it `reason = gpu_hang`, so the crash backend can tell a driver or device hang from a deadlock in game code. The GPU watch starts with the first frame on screen; startup stalls fall under the main threshold.
+
+**Hitch captures.** `mowo.HangDetection.HitchCaptureMs` takes a stack capture of every thread when the main thread goes that many milliseconds without a frame, short of a hang: `hitch_<time>.dmp` and `.txt` beside the crash reports. A hitch capture is never uploaded and is not shown by the crash dialog. It is on in debug builds (2000 ms) and off in the others; at most 8 are taken per session, starting once the first frame is on screen, and the newest 16 are kept.
+
+The three thresholds are console variables, so a game sets them in `Config/Engine.ini` under `[ConsoleVariables]` like any other.
+
+| Console variable | Default | Effect |
+| --- | --- | --- |
+| `mowo.HangDetection.ThresholdSec` | 60 | Seconds without a beat before a hang report |
+| `mowo.HangDetection.GpuThresholdSec` | 30 | Seconds waiting on the GPU or the present with no frame completing; 0 = off |
+| `mowo.HangDetection.HitchCaptureMs` | 2000 in debug builds, 0 elsewhere | Main-thread stall that gets a hitch capture; 0 = off |
 
 **Fast-fails.** A stack-buffer check, a control-flow-guard violation or a C runtime abort ends the process without running any exception handler, so the game cannot write its own report and no dump can be taken once it is gone. The watchdog reads the exit status instead: a process that ended with a fatal status (`0xC...`) without signalling writes `crash_<time>_fastfail.txt` with that status and the game's product and version, and the report goes to the same endpoint as any other.
 

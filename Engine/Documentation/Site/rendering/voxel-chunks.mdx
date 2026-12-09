@@ -2,16 +2,14 @@
 title: Voxel chunk meshes
 description: Draw thousands of voxel chunks from an 8-byte packed vertex, with per-vertex light and ambient occlusion, sun shadows and one shared quad index buffer.
 order: 17
-status: in-development
+status: partial
 sources:
   - Engine/Source/Render/Renderer/Api/Renderer/VoxelMesh.h
   - Engine/Source/Gameplay/SceneTypes/Api/SceneTypes/Components/VoxelChunkMeshComponent.h
-verifiedAt: 6967790a0
+verifiedAt: e227011bed
 ---
 
 A voxel world is thousands of meshes made of axis-aligned quads. The regular mesh format spends 72 bytes on every vertex; a voxel chunk mesh spends 8, and shares one index buffer between all chunks. A chunk of 8 000 quads takes 251 KB instead of 2.3 MB, about nine times less.
-
-<Status />
 
 ## Build a chunk mesh
 
@@ -48,5 +46,61 @@ The atlas is a square grid of tiles, `atlasTilesPerRow` to a side, and a vertex'
 - Draws in every view, not only the main one: the editor viewport, Play, screenshots and scene captures each cull the chunks against their own frustum and draw those they see.
 
 <Callout type="warning">
-Not supported yet: shadows from point and spot lights, translucent layers such as water and glass, reflection captures and ray tracing. Global Illumination sees a chunk only as a coarse box of its bounds (see [Global Illumination](/docs/rendering/global-illumination/#distance-lights-and-voxel-worlds)). A cutout layer clips in the view but casts a solid shadow.
+Not supported yet: shadows from point and spot lights (voxel chunks are drawn into the sun cascades only), translucent layers such as water and glass, reflection captures and ray tracing. Global Illumination sees a chunk only as a coarse box of its bounds (see [Global Illumination](/docs/rendering/global-illumination/#distance-lights-and-voxel-worlds)). A cutout layer clips in the view but casts a solid shadow.
 </Callout>
+
+## The packed vertex
+
+A vertex is two 32-bit words, 8 bytes. `FVoxelVertex::Make(x, y, z, face, ao, u, v, layer, sky, block)` packs them, and each field masks its argument to its width:
+
+| Field | Range | Meaning |
+|---|---|---|
+| x, y, z | 0 to 32 | Chunk-local position in voxel units. 32 is inclusive, so a 32-voxel chunk's far face is reachable |
+| face | 0 to 5 | Which way the quad faces: 0 is +X, 1 is -X, 2 is +Y, 3 is -Y, 4 is +Z, 5 is -Z. `FVoxelVertex::FaceNormal(face)` gives the unit normal |
+| ao | 0 to 3 | Ambient occlusion, 0 fully occluded to 3 open |
+| u, v | 0 to 63 | Texture repeats along the quad's two tangents |
+| layer | 0 to 1023 | Which tile of the atlas the quad uses |
+| sky | 0 to 15 | Sky light, which darkens the ambient term |
+| block | 0 to 15 | Block light, which acts as emission |
+
+Four consecutive vertices are one quad, in order around its rim and counter-clockwise as seen from outside, drawn as the triangles (a, b, c) and (a, c, d). The index buffer is one shared quad pattern, so a chunk stores vertices only. A mesh may hold up to 131 072 quads (`FVoxelMesh::kMaxQuads`); a 32 by 32 by 32 chunk's worst case, a checkerboard, is 98 304, so every real chunk fits.
+
+To make ambient occlusion shade without an anisotropy artifact, flip a quad's diagonal by rotating its four vertices by one. Do not emit different indices.
+
+`FVoxelMesh::ExpandToLit` produces the regular 72-byte mesh for the same geometry (positions scaled by the voxel size, face normals, the repeat in the first UV set and the layer in the second). Use it for picking and collision on the CPU or in tests. Light and ambient occlusion do not travel into it, and it is never used to draw.
+
+## The component
+
+`VoxelChunkMesh` (category Rendering) draws one chunk:
+
+| Field | Default | Range | Meaning |
+|---|---|---|---|
+| Voxel Size | 0.25 m | 0.01 to 16 | World size of one voxel |
+| LOD Scale | 1 | 1 to 64 | Multiplies the voxel size, so a coarser mesh of the same chunk covers the same volume |
+| Tint | white | color | Multiplies the albedo |
+| Roughness | 0.9 | 0 to 1 | Surface roughness for the whole chunk |
+| Atlas Tiles Per Row | 16 | 1 to 64 | The atlas is a square grid this many tiles to a side |
+| Light Channels | 1 | bitmask | Which lights affect the chunk |
+| Cast Shadows, Receive Shadows | on | | Sun-cascade shadows |
+
+`mesh`, `pendingMesh` and `atlas` are set in code; they are runtime-only and are not saved with a level. Place the entity at the chunk's origin, since the entity's transform is the chunk origin.
+
+## Settings
+
+| Console variable | Default | What it does |
+|---|---|---|
+| `r.Voxel.PoolBudgetMB` | 1024 | Video memory the voxel vertex pool may grow to, in 32 MB blocks. A mesh that does not fit is refused: `Create` returns null |
+| `r.Voxel.UploadBudgetKB` | 4096 | Chunk mesh bytes sent to the GPU per frame in one batch. The rest of the queue waits for the next frame; 0 means no limit |
+| `r.Voxel.UploadMaxInFlight` | 2 | Upload batches kept in flight before the queue is held. The asynchronous upload slots are shared with texture streaming and the dynamic mesh pool |
+| `r.Voxel.BlockLightEmission` | 1.5 | Block light as emission: the albedo times the squared block light times this value |
+
+## Troubleshooting
+
+- **`FVoxelMesh::Create` returns null.** The vertex count is not a multiple of four, the list is empty, it has more than 131 072 quads, or the pool is at `r.Voxel.PoolBudgetMB`. Check `FVoxelMesh::GetPoolStats()` for `RejectedMeshes`.
+- **A new chunk does not show.** The mesh draws once `IsGpuReady()` is true, a frame or two after creation. With a large edit burst the upload budget spreads the batches across frames; raise `r.Voxel.UploadBudgetKB`.
+- **A remeshed chunk blinks.** Assign the new mesh to `pendingMesh`, not `mesh`. The old mesh keeps drawing until the new one is ready.
+- **Chunks look flat in the dark.** Sky light and block light are per-vertex values you compute in the mesher. Zero in both gives a chunk with no ambient light and no emission.
+- **The atlas looks shifted by a tile.** `Atlas Tiles Per Row` must match the grid of your atlas texture.
+- **You need the cost of many chunks.** See [Many small meshes](/docs/rendering/large-scenes/#many-small-meshes) for measured frame times of thousands of chunk entities.
+
+For meshes that are not voxel quads, see [Meshes built at runtime](/docs/rendering/runtime-meshes/).

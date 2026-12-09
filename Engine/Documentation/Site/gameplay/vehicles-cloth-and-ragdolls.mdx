@@ -9,13 +9,15 @@ sources:
   - Engine/Source/Gameplay/Game/Api/Game/MVehicleStatics.h
   - Engine/Source/Simulation/Physics/Api/Physics/Components/ClothComponent.h
   - Engine/Source/Simulation/Physics/Api/Physics/ClothSystem.h
+  - Engine/Source/Simulation/Physics/Api/Physics/ClothBudget.h
   - Engine/Source/Simulation/Physics/Api/Physics/Components/RagdollComponent.h
   - Engine/Source/Simulation/Physics/Api/Physics/RagdollSystem.h
   - Engine/Source/Simulation/Physics/Api/Physics/Components/PhysicsAssetComponent.h
   - Engine/Source/Simulation/Physics/Api/Physics/PhysicsAsset.h
   - Engine/Source/Simulation/Physics/Api/Physics/Components/PhysicalAnimationComponent.h
   - Engine/Source/Simulation/Physics/Api/Physics/PhysicalAnimationSystem.h
-verifiedAt: 6967790a0
+  - Engine/Source/Gameplay/Game/Api/Game/AActor.h
+verifiedAt: 37c95f4067
 ---
 
 These features sit on top of the core [physics](/docs/gameplay/physics/) setup. Each is a reflected component you add from the Add Component picker and tune in the Details panel.
@@ -24,6 +26,8 @@ These features sit on top of the core [physics](/docs/gameplay/physics/) setup. 
 
 A `Vehicle` component turns a dynamic rigid body into a Jolt wheeled vehicle. <Source symbol="VehicleComponent" />
 
+Motorcycles, trailers, boats, aircraft and helicopters, and vehicle damage, seats, engine audio, fuel and weather grip, are covered in [Open-world vehicles and destruction states](/docs/gameplay/vehicles-and-destruction-states/).
+
 | Group | Fields |
 | --- | --- |
 | Engine | `maxEngineTorque`, `minRPM`, `maxRPM`, `torqueCurve` (RPM fraction to torque fraction; empty uses Jolt's curve) |
@@ -31,7 +35,7 @@ A `Vehicle` component turns a dynamic rigid body into a Jolt wheeled vehicle. <S
 | Drivetrain | `differentialRatio` (the final drive), `limitedSlipRatio` and, when both axles are driven, `frontTorqueSplit` |
 | Steering and drive | `maxSteerDegrees`, `rearWheelDrive` |
 | Tires | `longitudinalFrictionCurve`, `lateralFrictionCurve` |
-| Stability | `antiRollStiffness`: the spring constant in N/m of a bar joining the left and right wheel of each axle; 0 is off. `downforce` presses the car down with the square of its speed, and `maxTiltDegrees` keeps its up direction within that angle of the world up so it cannot roll onto its roof (180 is off) |
+| Stability | `antiRollStiffness`: the spring constant in N/m of a bar joining the left and right wheel of each axle; 0 is off. `downforce` presses the car along its own down axis with the square of its speed, in newtons per (m/s)²; it acts on every physics substep, so it is the same at any frame rate, and `maxTiltDegrees` keeps its up direction within that angle of the world up so it cannot roll onto its roof (180 is off) |
 | Wheels | `wheels`, one entry per wheel |
 
 Each wheel entry sets its chassis-local `position`, `radius` and `width`, whether it `steering`, is `driven` or takes the `handbrake`, its own `maxSteerDegrees`, suspension length, frequency and damping, brake torques and a friction scale. The mesh that turns with a wheel is named in `visualChildName`, a child of the vehicle; the older `visualChildIndex` still works but shifts whenever a child is added. A six-wheel truck and a trike are the same component with a different table. When the table is empty, the four-wheel layout comes from `wheelRadius`, `axleOffset` and `trackHalfWidth`.
@@ -65,6 +69,40 @@ A manual gearbox holds the gear in `gearRequest` (-1 reverse, 0 neutral) and a `
 
 The Vehicle Kit Feature or Kit's **Drivable Vehicle** placeable builds everything it needs when it has none of it: a dynamic body, a collider, the vehicle with four wheels, a body mesh and four wheel meshes. Only the pawn the player possesses gets a chase camera, so a level can hold many vehicles. A gamepad drives it too: the left stick steers, the triggers are throttle and brake and the south button is the handbrake. A resting stick inside `inputDeadzone` does nothing, and the pedals ease in and out at `pedalRiseRate` and `pedalFallRate` instead of jumping.
 
+In a hosted or joined game a vehicle with a `NetworkObject` is simulated by the host alone. The player's input travels as moves, the host holds each move's input on the `Vehicle` component and replicates the pose Jolt reached, and the driving client predicts with a simple model and is corrected to the host's vehicle; the details are in [prediction and lag compensation](/docs/multiplayer/prediction-and-lag-compensation/). The Vehicle Kit's pawn does this for you when it is possessed.
+
+### Set up a car from scratch
+
+<Steps>
+<Step title="Body">
+Create an actor with a dynamic rigid body and a box collider the size of the chassis. A rigid body can be authored up to 200 000 kg.
+</Step>
+<Step title="Add Vehicle">
+**Add Component**, then **Vehicle**. With an empty `wheels` table you get the four-wheel layout from `wheelRadius`, `axleOffset` and `trackHalfWidth`; fill the table when you need another layout. Select the vehicle in the viewport and check that each wheel's suspension travel is drawn at the position of your wheel meshes.
+</Step>
+<Step title="Hook up the wheel meshes">
+Give the actor one child mesh per wheel and name each in the wheel entry's `visualChildName`. A wheel with no named child still drives, but nothing visible turns.
+</Step>
+<Step title="Drive it">
+Write `throttle`, `steer`, `brake` and `handbrake` each frame from Visual Scripting or C++, or place the Vehicle Kit's **Drivable Vehicle**, which does it for you ([How to drive a vehicle](/docs/gameplay/how-to-drive-a-vehicle/)).
+</Step>
+<Step title="Tune it">
+Open the **Vehicle Setup** panel from the **Open Tuning** button under the component and change one thing at a time. While the game runs changes go into the running vehicle, but they are thrown away when you stop, so note the numbers you like.
+</Step>
+</Steps>
+
+### When it drives wrong
+
+| Symptom | Check |
+|---|---|
+| The car does not move | `driven` is off on every wheel, or `maxEngineTorque` is too low for the body's mass |
+| It rolls onto its roof in a hard turn | Raise `antiRollStiffness` (a few tens of thousands for a tall, narrow car), set `maxTiltDegrees`, or lower the centre of mass |
+| It slides everywhere | Check the tyre curves and the surface under the wheel (`surface` in `wheelStates`); wet or snowy ground lowers grip, see [weather grip](/docs/gameplay/vehicles-and-destruction-states/#weather-grip) |
+| It brakes into a locked skid | Turn on `absEnabled`; ABS stands down below walking pace |
+| The wheels spin on launch | Turn on `tractionControlEnabled` |
+| Wheels do not turn visually | `visualChildName` does not match a child of the vehicle |
+| Wheel gauge is red in the air | That is the expected state: the suspension draws red while the wheel hangs |
+
 ## Cloth and soft bodies
 
 A `Cloth` component builds a Jolt soft body. Its `source` picks what is simulated: <Source symbol="ClothComponent" />
@@ -75,7 +113,68 @@ A `Cloth` component builds a Jolt soft body. Its `source` picks what is simulate
 | `Skinned Mesh` | One submesh (`submeshIndex`) of the entity's skinned mesh. Each vertex may drift up to `maxDistance` from its skinned position; 0 keeps it skinned. A mask painted in the Skeletal Mesh editor's **Cloth Paint** section, or the red vertex color with `maskFromVertexColor`, scales that distance per vertex. |
 | `Soft Body (Mesh)` | The entity's static mesh as a free soft body, such as a cushion or jelly. `pressure` keeps a closed mesh's volume; 0 lets it slump. |
 
-`stretchCompliance` and `bendCompliance` set the stiffness (0 is rigid), `iterations` the solver budget, plus `mass`, `linearDamping` and `gravityFactor`. Cloth collides with the world like any dynamic body.
+`stretchCompliance` and `bendCompliance` set the stiffness (0 is rigid), `iterations` the solver budget, plus `mass`, `linearDamping` and `gravityFactor`.
+
+### Collision with the world
+
+Cloth collides with every body inside its bounds at each solver iteration: static level geometry, crates, other characters' capsules and ragdoll bodies. The **Collide With** switches pick which of them count, by the object channel each body is set to in its collision settings:
+
+| Field | Bodies it covers |
+| --- | --- |
+| `collideWorldStatic` | Level geometry that never moves |
+| `collideWorldDynamic` | Moving objects, and channels without a switch of their own (Weapon, Camera, Visibility) |
+| `collidePawns` | Characters' capsules |
+| `collidePhysicsBodies` | Simulated bodies, such as ragdoll limbs |
+| `collideProjectiles` | Projectiles |
+
+All of them are on by default. A body set to ignore or only overlap World Dynamic lets cloth pass through it as well, and triggers never push cloth. The bodies of the character the cloth belongs to never do either: that is every collider and character capsule on the root of the cloth entity's hierarchy and below it. The character's own shape comes from the bone shapes below, because a capsule is wider than the body and would hold a cape off the character's back.
+
+### Self collision
+
+Turn on `selfCollision` to keep parts of the cloth from passing through each other, such as a cape folding over itself or a skirt pressed between the legs. Each particle becomes a sphere of `selfCollisionRadius` (2 cm by default). Particles that are close together on the flat cloth are never tested against each other, so the radius may be larger than the spacing between them. It is off by default because it costs more than the rest of the cloth's corrections; turn it on for cloth that folds.
+
+### Tethers
+
+Tethers (long-range attachments) stop long cloth from stretching under its own weight, however few `iterations` it gets. Each free particle is tied to the nearest particle that does not simulate: the pinned edge of a grid, or a hard-skinned vertex (Max Distance 0) of a skinned mesh. It may not get farther from that particle than it was at rest. A soft body has no such particles, so it gets no tethers.
+
+| Field | Effect |
+| --- | --- |
+| `tetherMode` (**Tethers**) | `Geodesic` (the default) measures the rest distance along the cloth, so a hem is tied around a fold, not straight through the body. `Euclidean` measures a straight line. `None` turns tethers off |
+| `tetherStiffness` | 1 is a hard limit. Lower values close only part of the excess each solver iteration, so a heavy hem can bounce past its length before it settles |
+| `tetherScale` | Scales every rest distance: 1.1 lets the cloth stretch 10% |
+
+Changing `tetherMode`, `tetherScale`, or `tetherStiffness` between 1 and a lower value rebuilds the cloth. Cloth saved before tethers existed loads with `tetherMode` set to `None`, so an existing cape hangs as it did until you turn tethers on.
+
+When a newer version of the editor added a Cloth field, an older editor keeps that field and writes it back unchanged when you save, so opening the level there loses nothing. Cloth saved in a newer cloth format than the editor reads is reported like any other newer data, and the editor will not save over that level.
+
+### Collision with the character
+
+With `collideWithBones` on (the default), the cloth collides with the spheres, capsules and boxes of a physics asset, posed by the entity's animator every frame. This works whether or not a ragdoll is running. The shapes come from `collisionAsset`, a physics asset used only as this cloth's colliders, so it can be slimmer than the ragdoll's. When `collisionAsset` is empty, the shapes come from the entity's `PhysicsAsset` component. Bodies whose collision is off in the physics asset editor are left out. `collisionThickness` is added to every shape, and `collisionFriction` slows particles sliding over them. The runtime `colliderCount` shows how many shapes were found; 0 with an asset set means no body names a bone of this skeleton, and the log says so.
+
+A fast limb can cross a thin sheet between two frames. To catch it, the bone shapes are swept from where they were on the last frame to where they are now, in up to `collisionSubsteps` (**Max Collision Substeps**, 8 by default) steps. A frame with fast motion uses more steps, and a still frame uses one. A particle the limb meets on the way moves with the limb and ends up on the side it was hit from. If a very fast swing still passes through, raise `collisionSubsteps` or `collisionThickness`. A teleport is never swept.
+
+### Teleports
+
+When an actor jumps, its cloth should not be dragged across the gap. A move of the owner farther than `teleportDistance` (3 m by default) in one frame, or a turn sharper than `teleportRotation` degrees, counts as a teleport. Set either to 0 to turn that check off. `teleportMode` (**On Teleport**) picks what happens:
+
+| Mode | Effect |
+| --- | --- |
+| `Reset` (the default) | The cloth starts again from the skin, or from the flat grid at its owner, as on its first frame |
+| `Teleport` | The cloth keeps its shape relative to its owner, moves with it and loses its speed |
+
+A short warp stays under `teleportDistance`, so use **Teleport To** on the actor for respawns and warps. It moves the actor like **Set Actor Location** and resets the cloth on the actor and everything attached to it. Level travel resets every cloth in the destination after the player and carried actors are placed. From C++, `ClothSystem::RequestTeleport(entity, mode)` and `RequestTeleportAll(mode)` do the same. The runtime `teleportCount` counts the teleports the cloth has handled.
+
+### How many cloths simulate
+
+`mas.Cloth.MaxActive` caps how many cloths and soft bodies simulate at once; 0 (the default) is no cap. The [Mowo Animation Scheduler (MAS)](/docs/technology/animation-scheduler/) ranks them every frame:
+
+- **Always Simulate** (`alwaysSimulate`) cloths come first, for the player's cape or a story-critical flag.
+- The rest rank by how large they are on screen, from the main camera, blended half and half with their animator's MAS importance when the entity has one, then multiplied by **Budget Priority** (`budgetPriority`, 1 by default, 0 to 10).
+- A cloth on an animator whose [animation LOD](/docs/technology/animation-scheduler/) level is coarser than `mas.Cloth.MaxLODLevel` (**Cloth Up To**), and whose level has also dropped **Secondary Physics**, does not simulate even under the cap. The default, 3, keeps cloth simulating at every level, as it did before cloth read the animation LOD at all, so existing characters are unchanged. Set it to **Never** (-1) to let cloth stop wherever spring bones do (`a.LOD.SecondaryMaxLevel`, level 1 by default), or to a level in between.
+
+A cloth that loses its slot blends onto the skinned pose over `mas.Cloth.BlendSeconds` (0.25 s) and then stops simulating: a skinned cloth follows its skin exactly, a pinned grid is carried with its owner, and a free soft body holds still. It keeps its slot while it blends, so the cap is never exceeded during a hand-over. One that gets a slot back starts from the skinned pose and blends free over the same time. Two rules stop cloths from trading a slot every frame: a simulating cloth holds a bonus of `mas.Cloth.Hysteresis` (0.1) that a challenger must beat, and it keeps a slot it just took for `mas.Cloth.MinActiveSeconds` (0.5 s), unless an Always Simulate cloth needs it.
+
+The runtime `simulationState` (0 culled, 1 blending in, 2 simulating, 3 blending out), `simulationWeight` and `budgetScore` show where a cloth stands. The cloth variables are in the **Cloth Cap** section of **Project Settings › Animation**, and the [Render Budget Governor](/docs/technology/render-budget-governor/) lowers the cap when the game thread or the job workers fall behind.
 
 <Screenshot id="gameplay-cloth-paint" alt="Mowo Editor Skeletal Mesh editor with a character's cape submesh selected and the Cloth Paint section open; the cape's collar painted dark (held) and the hem painted bright (free) in the viewport" caption="Paint where a skinned cloth may move: dark stays on the skin, bright swings." />
 

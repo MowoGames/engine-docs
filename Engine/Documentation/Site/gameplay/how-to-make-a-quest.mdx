@@ -1,0 +1,215 @@
+---
+title: "How-to: make a quest"
+sidebarTitle: "How-to: quest"
+description: Write a quest asset with kill, reach, interact and event objectives, start it from a level or a dialogue, show progress on the HUD and react when it finishes.
+order: 46
+sources:
+  - Engine/Source/Gameplay/Narrative/Api/Narrative/QuestAsset.h
+  - Engine/Source/Gameplay/Narrative/Api/Narrative/QuestSystem.h
+  - Engine/Source/Gameplay/Narrative/Api/Narrative/MQuestStatics.h
+  - Engine/Source/Gameplay/Narrative/Api/Narrative/MQuestStartComponent.h
+  - Engine/Source/Gameplay/Narrative/Api/Narrative/MQuestInteractComponent.h
+  - Engine/Source/Gameplay/Narrative/Api/Narrative/DialogueAsset.h
+  - Engine/Source/Gameplay/Narrative/Api/Narrative/MDialogueComponent.h
+  - Engine/Source/Gameplay/Narrative/Api/Narrative/MDialogueStatics.h
+verifiedAt: f1b9a1c5b3
+---
+
+A quest is a text asset: a name, a list of objectives and what happens when they are done. The quest system watches the game for you. It counts kills, notices when a player reaches a place, and waits for the events you report. This guide writes a two-objective quest, starts it, shows progress, hands it out through a conversation and reacts to its end. The full reference is [Quests, dialogue and subtitles](/docs/gameplay/narrative/).
+
+<Flow steps={["Quest asset", "Start: level or dialogue", "Objectives advance", "HUD shows progress", "Quest completes", "Reward event, next quest"]} highlight={2} caption="The life of a quest. The system advances objectives from the game; you start the quest and react to the end." />
+
+## Before you start
+
+You need a level with a player character, a few enemies that can die (see [How-to: make an enemy](/docs/gameplay/how-to-make-an-enemy/)) and a place to send the player.
+
+## 1. Write the quest
+
+<Steps>
+<Step title="Create the asset">
+In the Asset Browser click **+ Add** (or right-click a folder), open **More** and choose **Quest** under the Gameplay heading. Name it `q_clear_camp`; the file is `q_clear_camp.quest`.
+</Step>
+<Step title="Describe the objectives">
+A quest file is text in the engine's data format. Open it in a text editor and write:
+</Step>
+</Steps>
+
+```mdf title="Assets/Quests/q_clear_camp.quest"
+Quest "q_clear_camp" {
+    schema_version: 1
+    name_key: "q_clear_camp.name"
+    name_text: "Clear the Camp"
+    parallel: false
+    reward_event: "camp_cleared"
+    next_quests: ["Assets/Quests/q_report_back.quest"]
+
+    Objective "kill_raiders" {
+        text_key: "q_clear_camp.kill"
+        text_text: "Kill the raiders"
+        type: Kill
+        target_tag: "Enemy.Raider"
+        count: 5
+    }
+    Objective "reach_camp" {
+        text_key: "q_clear_camp.reach"
+        text_text: "Reach the camp"
+        type: ReachLocation
+        position: vec3(120, 4, -35)
+        radius: 8.0
+    }
+}
+```
+
+Every user-facing string has a `_key` (the localization key) and a `_text` (the authored English), so the quest can be translated without editing it.
+
+### Objective types
+
+| `type` | Advances when | Fields it uses |
+| --- | --- | --- |
+| `Kill` | An actor dies whose tags match `target_tag` hierarchically, or whose class is `target_class`; with neither set, every death counts | `target_tag` or `target_class`, `count` |
+| `ReachLocation` | Any player's pawn, local or remote, is within `radius` of `position` | `position`, `radius` (default 3) |
+| `Interact` | A player uses the Interactable component of an actor that has a matching quest-interact component, or `ReportInteract(actor)` is called for it | `count` |
+| `Collect` | A player gains an item named like the objective's `event` (or, with no `event`, its `target_tag`): a pickup, an inventory add, or `ReportQuestEvent(event, amount)` | `event` or `target_tag`, `count` |
+| `CustomEvent` | `ReportQuestEvent(event, amount)` names the objective's `event` | `event`, `count` |
+
+Other quest fields: `parallel` (default `false`: objectives complete in order; `true` lets them complete in any order), `prerequisites` (quest ids that must be completed first), `next_quests` (paths started when this one completes), and `reward_event` (see step 5 below). An objective can be `optional` (the quest completes without it, and it is not held back by the order) or `hidden` (the HUD text and progress skip it).
+
+### Make the kills count
+
+A `Kill` objective matches an actor's own gameplay tags, so tag your enemies.
+
+<Steps>
+<Step title="Declare the tag">
+Open **Edit ▸ Project Settings ▸ Gameplay Tags**, add `Enemy.Raider`, and press Apply. See [Gameplay tags](/docs/gameplay/gameplay-tags/).
+</Step>
+<Step title="Tag the actors">
+Select each raider and, in Details, add `Enemy.Raider` to the **Tags** list. In code, call `AddTag(FGameplayTag::Get("Enemy.Raider"))`. Matching is hierarchical, so an actor tagged `Enemy.Raider.Archer` counts for `Enemy.Raider`.
+</Step>
+</Steps>
+
+Kills arrive through the same death broadcast as every other system (`FDamageSystem::OnAnyDeath`; see [Damage types and effects](/docs/gameplay/damage-types-and-effects/)), so an enemy killed by any weapon, trap or explosion counts.
+
+## 2. Start the quest
+
+Pick the way that fits:
+
+- **When the level begins.** Add a `MQuestStartComponent` to any placed actor, set `questPath` to the quest file and leave `autoStart` on (the default). The quest starts at the beginning of play, and again after a level Restart.
+- **From a quest giver.** Turn `autoStart` off and add an Interactable component to the same actor. The player accepts the quest by using it. See [A quest giver](#a-quest-giver) below.
+- **From a conversation.** A dialogue node can start a quest. See the dialogue section below.
+- **From a graph or C++.** Call `StartQuest(idOrPath)` on `MQuestStatics`. It returns false when the quest cannot be loaded or cannot start.
+
+```cpp title="StartQuest.cpp" wrap
+#include "Narrative/QuestSystem.h"
+
+using namespace Mowo;
+
+QuestSystem::OnQuestCompleted().Add([](const FQuestEventInfo& info) {
+	// A quest finished; info names which.
+	(void)info;
+});
+```
+
+`QuestSystem` exposes the start, completion, failure and objective-update broadcasts, plus `OnQuestReward` that carries the reward event name, as static delegates for C++ code. <Source symbol="QuestSystem" />
+
+## 3. Advance the other objective types
+
+The reach objective needs nothing from you: the system checks every player's position. Interact and event objectives need a report:
+
+<Steps>
+<Step title="Interact objectives">
+Add a `MQuestInteractComponent` to the actor the player should use and fill `questId` and `objectiveId`. Give the actor an Interactable component as well: using it advances the objective, with no graph. An actor without one can call `ReportInteract(actor)` from its own interact code or graph.
+</Step>
+<Step title="Collect objectives">
+Name the objective's `event` after the item, for example `Coin`. Every item a player gains counts: a Pickup component's **Item Name** (in the bag, as score or as a custom pickup) and anything added to the player's Inventory component. Items an enemy or another non-player actor gains do not count.
+</Step>
+<Step title="Event objectives">
+Call `ReportQuestEvent("crate_delivered", 1)` wherever the thing happens. Any active objective of type `Collect` or `CustomEvent` whose `event` matches advances by the amount.
+</Step>
+<Step title="By hand">
+`AdvanceObjective(questId, objectiveId, amount)`, `CompleteObjective(questId, objectiveId)` and `FailQuest(questId)` give you direct control when the rules are your own.
+</Step>
+</Steps>
+
+## 4. Show progress
+
+`GetActiveQuestName()` and `GetActiveObjectiveText()` return the current texts, and `GetObjectiveProgress(questId, objectiveId)` the count. A HUD widget can bind text to `quest.name`, `quest.objective` and `quest.progress` so it never needs a graph; progress reads as `current / required`, for example `3 / 5`. See [UI](/docs/ui/).
+
+`IsQuestActive(id)` and `IsQuestCompleted(id)` let other systems ask, for example a door that only opens once the quest is done.
+
+## A quest giver
+
+A quest giver needs no graph and no dialogue. It is an actor with an Interactable component and a `MQuestStartComponent` that has `autoStart` off:
+
+- **Offering.** While the quest can start (it is not running or done, and every prerequisite is completed), the Interactable shows **Accept Prompt** (default *Accept quest*). Using it starts the quest. Items the player already carries count toward its Collect objectives when it starts; **Count Carried Items** turns that off.
+- **Turning in.** Set **Turn In Objective** to the objective the player finishes by coming back, for example a `CustomEvent` objective `return`. Once every other required objective is done, the Interactable shows **Turn In Prompt** (default *Turn in*) and using it completes that objective, which completes the quest. With no turn-in objective the quest completes on its own.
+- **State.** `GetGiverState()` returns `Unavailable`, `Available`, `InProgress`, `ReadyToTurnIn` or `Completed`, and **On Giver State Changed** fires whenever it changes. Use them for a marker over the giver's head or a HUD hint. While **Manage Interactable** is on (the default), the giver turns its Interactable on only when there is something to do there. Turn it off for a giver that also talks through the same Interactable.
+- **One use is not enough.** Leave the Interactable's **Single Use** off. Otherwise the quest can be accepted but never turned in.
+
+`InteractWithGiver(player)` does what using the Interactable does, for a graph or C++ that drives the giver some other way. <Source symbol="MQuestStartComponent" />
+
+## Hand it out with dialogue
+
+A conversation can give and finish quests. Create a dialogue asset the same way (**+ Add ▸ More ▸ Dialogue**) and write the nodes:
+
+```mdf title="Assets/Dialogue/dlg_guard.dialogue"
+Dialogue "dlg_guard" {
+    schema_version: 1
+    start_node: "greet"
+
+    Node "greet" {
+        speaker_text: "Gate Guard"
+        text_text: "Halt. State your business."
+
+        Choice {
+            text_text: "I'm looking for work."
+            target: "give_quest"
+        }
+        Choice {
+            text_text: "The camp is cleared."
+            target: "reward"
+            condition_quest: "q_clear_camp"
+            condition_state: Active
+        }
+    }
+    Node "give_quest" {
+        text_text: "Clear the raider camp and I'll pay well."
+        start_quest: "Assets/Quests/q_clear_camp.quest"
+    }
+    Node "reward" {
+        text_text: "Impressive. Here's your pay."
+        complete_quest: "q_clear_camp"
+    }
+}
+```
+
+Add a `MDialogueComponent` (`dialoguePath`, `autoStart`) to the guard so the NPC is talkable, and drive the screen from `MDialogueStatics`: `StartDialogue(actor)`, then `Advance`, `Choose(index)` and `EndDialogue`, reading the line with `GetDialogueSpeaker`, `GetDialogueText`, `GetChoiceCount` and `GetChoiceText`. A choice can be gated on a quest's state with `condition_quest` and `condition_state`, so the second choice only appears while the quest is active. One conversation runs at a time.
+
+## 5. React when it ends
+
+When a quest completes the system:
+
+1. Broadcasts `OnQuestCompleted` with the quest.
+2. Fires the `reward_event` text if there is one, through `OnQuestReward`.
+3. Starts each quest in `next_quests`.
+
+Visual Scripting classes in the world also receive the quest events as input pins, so a graph named like the pin runs: `OnQuestStarted`, `OnQuestObjectiveUpdated`, `OnQuestCompleted` and `OnQuestFailed` carry the quest id as a string, and `OnQuestEvent` carries the reward event. A reward graph can give money, open a gate or play music without the quest knowing about it. See [Calling C++](/docs/visual-scripting/calling-cpp/) for how pins work.
+
+## Quests and saving
+
+Quest state is saved in the same slot as the world, so a quest started before you saved is still started after you load. See [How-to: save and load a game](/docs/gameplay/how-to-save-and-load/).
+
+## Quests and Restart
+
+A level Restart (the Game Rules' Restart, the result screen's **Restart** button, `RestartLevel` on the game mode) returns the quest log to its state when play began. A quest taken or finished since then can be taken again, givers offer it again, and auto-started quests start over. From code, `ResetQuest(idOrPath)` does this for one quest and `ResetAll()` for the whole log; both are refused on a client. `StartQuest` refuses a completed quest until it is reset. <Source symbol="QuestSystem" />
+
+## Multiplayer
+
+The quest log belongs to the host, and clients see it through a replicated record. A client may start a quest, report an event and report an interact on an actor within reach; the host still checks prerequisites. `AdvanceObjective`, `CompleteObjective` and `FailQuest` are denied on a client with a warning in the log, so a client cannot write itself a finished quest.
+
+## Common problems
+
+- **A kill does not count.** The dead actor lacks the objective's tag, or the objective is not active yet. With `parallel: false` only the first unfinished objective advances.
+- **The quest never starts.** `questPath` is empty or wrong, or the quest has a prerequisite that is not completed. `StartQuest` returns false. A giver with `autoStart` off also needs an Interactable component on the same actor; without one the log warns that nothing starts the quest.
+- **Coins do not count.** The objective's `event` is not the pickup's **Item Name**, the objective is not active yet, or the coin went to an actor that is not a player.
+- **The reach objective does not complete.** The `radius` is smaller than the player can reach, or it is measured from the pawn, not the camera. Raise it while testing.
+- **The next quest does not begin.** A path in `next_quests` is wrong, or its prerequisites are not met.

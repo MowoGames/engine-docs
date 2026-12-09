@@ -1,0 +1,140 @@
+---
+title: "How-to: a Linux dedicated server"
+sidebarTitle: "How-to: Linux dedicated server"
+description: Package the headless MowoServer for Linux, copy it to a server with mbt deploy ssh, run it under a supervisor, open its port and watch its health.
+order: 17
+status: in-development
+sources:
+  - Engine/Documentation/Generated/cli.json
+  - Engine/Documentation/Generated/console.json
+  - Engine/Config/Toolchains.ini
+verifiedAt: 38383f8f57
+---
+
+Hosting a match on a rented Linux machine is the usual way to run a competitive or persistent game. The engine's dedicated server, `MowoServer`, is built for it: it has no window and no renderer, stops cleanly on SIGTERM and logs to an unbuffered stdout. This page takes you from a project to a server process on a Linux host: package, copy, run, supervise and monitor.
+
+<Callout type="warning">
+Linux is not available as a platform of the installed build yet. The engine's targets link in a Linux container, but no editor, game or server window has run on Linux, and the installed build ships no Linux binaries. This page describes what the `mbt` verbs and the server do; the steps that need a Linux machine have not been proven end to end. Read [Platforms and graphics APIs](/docs/reference/platforms/) for the current state, and test every step on your own host before you rely on it. Separately, a server package of any platform needs the Server target's own engine build, which the installed build does not include yet (see [Targets and link modes](/docs/shipping/targets-and-modes/)).
+</Callout>
+
+For the server itself (what it loads, its options and how it authenticates players) read [Dedicated server](/docs/multiplayer/dedicated-server/) first. This page is only the Linux half.
+
+## What you need
+
+- An engine build that can target Linux. Cross-compiling from another host needs a glibc sysroot: `mbt thirdparty sysroot` fetches the one pinned in `Toolchains.ini`, or point `MOWO_LINUX_SYSROOT` at your own. Without one the build stops and says so.
+- A project whose `.mproject` opens in the editor, with at least one level and, if players authenticate, the platform settings described in [Online platforms](/docs/multiplayer/online-platforms/).
+- A Linux x64 server you can reach over `ssh`, with `scp` available. The server needs no GPU.
+- The project's crypto keys. A release package refuses to build without `Config/DefaultCrypto.ini` unless you pass `--unprotected`, which ships plaintext content. See [Signing and encryption keys](/docs/shipping/signing-and-encryption-keys/).
+
+## Package the server for Linux
+
+<Steps>
+<Step title="Check the environment">
+Run `./mbt.cmd doctor`. It reports the toolchain and the platform SDKs it found.
+</Step>
+<Step title="Package">
+```powershell
+./mbt.cmd package --target Server --platform linux --project MyGame.mproject --config release --output Saved/Packaged/MyGameServer
+```
+`--target Server` builds the headless, GPU-free flavour of the host (no shaders, an executable branded `<Product>Server`). `--platform linux` makes the build step target Linux. `release` is the default configuration. `--output` names the folder the package lands in.
+</Step>
+<Step title="Read the result">
+A modular, server or non-Windows package puts the real host under `<Product>Server.Data/Binaries/`, with a thin launcher at the root. The packager compiles that launcher only on a non-Windows host, so a Linux server package made on Windows has none: start the host in `Binaries/` directly, or package on Linux. `<Product>Server.Data/Packs/` holds two archives, the engine pak and `Content.meaf`; there are no shader archives because a server never renders.
+</Step>
+</Steps>
+
+<Callout type="note">
+Installers and code signing are Windows-host steps: `--installer` and `--sign` do not apply to a Linux server package. A server is a folder you copy, not something you install.
+</Callout>
+
+## Copy it to the server
+
+`mbt deploy ssh` copies only the files that changed, using a hash manifest it keeps on the server, so the second deploy of a large package is quick.
+
+```powershell
+./mbt.cmd deploy ssh --host deploy@game-eu-1 --dir /opt/mygame --source Saved/Packaged/MyGameServer --dry-run
+./mbt.cmd deploy ssh --host deploy@game-eu-1 --dir /opt/mygame --source Saved/Packaged/MyGameServer
+```
+
+Run it once with `--dry-run` to see what would be uploaded and deleted without changing the server. `--full` ignores the server's manifest and uploads every file. `--port` sets the `ssh` port.
+
+<Callout type="warning">
+`--exe` defaults to `MowoServer`. A packaged server's executable is the branded `<Product>Server`, so pass `--exe MyGameServer` whenever you use `--run`.
+</Callout>
+
+## Start it
+
+Start the server on the machine, from any directory. A packaged server reads its project manifest from the engine pak, so it needs no `--project` and no particular working directory.
+
+```bash
+/opt/mygame/MyGameServer --map=Assets/Maps/Level01.mmap --port=7777 --maxclients=16 --tickrate=60
+```
+
+Or start it from your workstation and follow its console with the same tool:
+
+```powershell
+./mbt.cmd run ssh --host deploy@game-eu-1 --dir /opt/mygame --exe MyGameServer --args "--port=7777 --maxclients=16"
+```
+
+`--seconds` sets how long to stay attached; `0` (the default) waits until you press Ctrl+C. Every option the server takes is in the table on [Dedicated server](/docs/multiplayer/dedicated-server/#build-and-run). The defaults are port 7777, 4 clients and 60 Hz.
+
+### Open the port
+
+The server listens on UDP. Allow the `--port` value (7777 unless you changed it) through the host firewall and any cloud security group. With `platform.steamEnabled` on, it also logs on as a Steam game server and uses the query port one above the session port, so open that as well. Players behind a NAT need nothing: only the server's port has to be reachable.
+
+## Run it under a supervisor
+
+The server exits with code 0 on SIGTERM, SIGINT or a closed console after telling clients the session closed, so a plain `systemd` service behaves well. This is an example unit, not something the engine writes for you:
+
+```ini title="/etc/systemd/system/mygame.service"
+[Unit]
+Description=MyGame dedicated server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=mygame
+WorkingDirectory=/opt/mygame
+ExecStart=/opt/mygame/MyGameServer --port=7777 --maxclients=16 --tickrate=60 --cvar=server.StatusPort=8099
+Restart=on-failure
+KillSignal=SIGTERM
+TimeoutStopSec=30
+
+[Install]
+WantedBy=multi-user.target
+```
+
+Because the server logs to stdout without buffering, `journalctl -u mygame -f` shows lines as they happen.
+
+## Watch its health
+
+With `server.StatusPort` set (it is `0`, off, by default) the server answers on loopback only:
+
+```bash
+curl http://127.0.0.1:8099/status
+curl http://127.0.0.1:8099/healthz
+```
+
+`/status` returns one JSON object: `hosting`, `uptimeSeconds`, `tickRate`, `tickMs` (`mean`, `p95`, `max`), `players`, `maxClients`, `workingSetBytes` and `scene`. `/healthz` returns `{"status":"ok"}`. The endpoint is read-only and bound to loopback, so a monitoring agent on the same machine reads it. Reach it from elsewhere through an SSH tunnel or a reverse proxy you control. A `tickMs.p95` above the frame budget of your tick rate (about 16.7 ms at 60 Hz) means the server is falling behind; see [Bandwidth and relevancy](/docs/multiplayer/bandwidth-and-relevancy/) and the number of players you allow.
+
+## Authenticate and register
+
+A server with no identity provider accepts every connection and says so in its log. Before you open it to the internet, give it one: `--appid` with a ticket key for Steam, `--mowoid-verify-url` for Mowo ID, or `--discord-app`. See [Authenticate players](/docs/multiplayer/dedicated-server/#authenticate-players). To have a matchmaker place matches on a fleet of these servers, register each with `--allocator <url>`; see [Matchmaking](/docs/multiplayer/matchmaking/).
+
+## Troubleshooting
+
+| Symptom | Check |
+|---|---|
+| The build stops asking for a sysroot | Run `mbt thirdparty sysroot` or set `MOWO_LINUX_SYSROOT` |
+| `package` refuses because of keys | Generate `Config/DefaultCrypto.ini` or pass `--unprotected` for a throwaway test |
+| The server starts and no client connects | The UDP port is closed in the firewall or the cloud security group |
+| Clients connect and are dropped after 15 seconds | An identity provider is configured and the client sent no valid credential |
+| `deploy ssh --run` starts nothing | `--exe` still names `MowoServer`; pass the branded name |
+| The server is killed on a deploy | The supervisor restarted it; stop the service before you replace files |
+
+## Related
+
+- [Dedicated server](/docs/multiplayer/dedicated-server/) for options, authentication and the status endpoint.
+- [Package a game](/docs/shipping/package-a-game/) for the package layout and `mbt package` options.
+- [Linux packaging](/docs/shipping/how-to-package-for-linux/) for the game on Linux.
+- [mbt CLI reference](/docs/reference/mbt-cli/) for every `package`, `deploy` and `run` option.

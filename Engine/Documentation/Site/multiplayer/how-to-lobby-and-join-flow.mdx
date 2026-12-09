@@ -1,0 +1,92 @@
+---
+title: "How-to: a lobby and join flow"
+sidebarTitle: "How-to: lobby and join"
+description: Put the co-op lobby screen in a menu so players can host, browse, direct-connect, ready up and start a run, and handle the ways a join ends.
+order: 16
+sources:
+  - Engine/Source/Gameplay/MiriGraphics/Api/MiriGraphics/Widgets/MGraphicsLobbyScreen.h
+  - Engine/Source/Gameplay/MiriGraphics/Api/MiriGraphics/Lobby/IMiriGraphicsLobbySource.h
+  - Engine/Source/Gameplay/MiriGraphics/Api/MiriGraphics/Lobby/FMiriGraphicsLobbyModel.h
+  - Engine/Source/Network/Networking/Api/Networking/Session/FNetSession.h
+  - Engine/Source/Network/Networking/Api/Networking/Session/NetSessionTypes.h
+  - Engine/Source/Network/Networking/Api/Networking/Subsystems/MNetSessionSubsystem.h
+verifiedAt: 38383f8f57
+---
+
+A co-op game needs a front door: somewhere a player hosts a session, finds a friend's session or types an address, waits for the crew to ready up and starts the run. The packaged player ships that screen. You place one `LobbyScreen` node in a MiriGraphics menu, wire two events, and the screen does the rest. This page builds the flow and lists what each state shows, so you know what to expect when you test it.
+
+The session calls behind the screen (`HostSession`, `JoinSession`, the lobby phase) are described on [Sessions and hosting](/docs/multiplayer/sessions-and-hosting/). Read that page for the settings; this one is about the screen.
+
+## What the screen shows
+
+`MGraphicsLobbyScreen` <Source symbol="MGraphicsLobbyScreen" /> has one body that changes with the player's state. It reads the session through a lobby source the player installs, and rebuilds itself only when something it draws changed, so a roster update or a server list arriving shows up with no wiring on your side.
+
+| State | What the player sees |
+|---|---|
+| Not in a session | **Sessions** list with a **Refresh** button (when the platform can list sessions), a **Host a session** card with **Host Session**, and a **Direct connect** card with an `address:port` field and **Connect** |
+| Connecting | A connecting view with **Cancel** |
+| In a session, between runs | The crew as cards (name, ready state, host marker, a reconnecting marker for a dropped player) plus **Open slot** cards up to `maxPlayers`, a status line such as "Waiting for 2 players to ready up", and the footer: **Ready Up** or **Not Ready**, **Start Run** for the host, **Start Anyway** for the host while someone is not ready, **Leave Session** |
+| In a session, out on a run | A call-back card with **Return to Lobby** for the host and **Leave Session** |
+| The last session ended | A banner over the browser with the reason ("Your last session ended"), cleared with **Dismiss** |
+
+The browser lists joinable sessions first, then full ones, then sorts by name. Listing needs a platform that advertises sessions: with Steam available the list shows Steam lobbies and **Join** goes over Steam P2P. Without Steam there is no list; the screen offers only **Host Session** and **Direct connect**.
+
+A session hosted from the screen uses the same settings as one hosted with `--host-session` <Source symbol="FNetSessionSettings" />: the maximum player count from the project's `platform.defaultMaxPlayers` (4 when unset), a Steam lobby when `platform.steamEnabled` is on, and `--player-name` and `--port` from the command line.
+
+## Build the flow
+
+<Steps>
+<Step title="Place the screen">
+In the UI designer, add a node of class `LobbyScreen` to your main menu asset and give it a name. It fills the area you give it. In the `.ui` file it is the node with `class: "LobbyScreen"`; see [Game screens](/docs/ui/game-screens/) for the file format.
+</Step>
+<Step title="Wire its events">
+The node fires two events. `closed` fires from its **Back** button (the browser's way out; the button appears only when `closed` has an action), and `run_started` fires when the host starts a run. Wire them like any other MiriGraphics event, with a `PlayAnim:` verb, a `VisualScript:Class.Event` action or a C++ action handler; see [Events](/docs/ui/game-screens/#events). A typical menu pops the lobby on `closed` and swaps to the HUD on `run_started`.
+</Step>
+<Step title="Open it from a button">
+Give your main menu a **Multiplayer** button whose action pushes the screen that contains the lobby node.
+</Step>
+<Step title="Start a run from code or Visual Scripting if you need to">
+The screen's buttons call the same functions you can call yourself. From Visual Scripting or UI, the Net Session subsystem wraps the lobby <Source symbol="MNetSessionSubsystem" />: `SetReady`, `StartRun`, `ReturnToLobby`, `GetPhase`, the roster by index and `LeaveSession`. Every call is a safe no-op outside a session.
+</Step>
+</Steps>
+
+<Callout type="note">
+The `run_started` event is registered by the screen but is not in the events table on the Game screens page. Wire it as you would `closed`.
+</Callout>
+
+<Screenshot id="multiplayer-lobby-screen-roster" alt="A running game with the LobbyScreen showing the crew view: three player cards (one marked as host, one ready), one Open slot card, the status line 'Waiting for 1 player to ready up', and the footer buttons Ready Up and Leave Session." caption="The lobby between runs." />
+
+## Join from another machine
+
+A direct session joined from another machine needs the host's **join key**. The host's lobby view shows a line "Join key ..." under the session name, and the player on the other machine types it after the address in **Direct connect** as `host:port#KEY`. The address field accepts a host name, `host:port` or `[v6]:port`; the port defaults to 7777, and a port outside 1 to 65535 or a host with spaces is refused before anything dials <Source symbol="FNetSession::GetJoinKey" />. The key is empty on loopback and on Steam joins. Why a key exists and when it is not needed is covered on [Transport and encryption](/docs/multiplayer/transport-and-encryption/#join-keys).
+
+A join can also come from outside the game: a Steam friend's invite, or `--connect` and `--join-steam` on the command line. Those go through the same session layer and skip the screen; see [Sessions and hosting](/docs/multiplayer/sessions-and-hosting/#run-a-co-op-session-from-the-command-line) and [Online platforms](/docs/multiplayer/online-platforms/).
+
+## What happens when a join fails
+
+The session reports why through `GetFailure()`, and the screen shows `GetLastExitReason()` in its banner. The ones a player can fix:
+
+| Failure | Tell the player |
+|---|---|
+| `ServerFull` | The session is at `maxPlayers` |
+| `RunInProgress` | The host only takes new players in the lobby (`lateJoinPolicy = LobbyOnly`) and a run is under way |
+| `ContentMismatch` | The game version or DLC differs from the host's |
+| `ProtocolMismatch` | The host runs a different network protocol or component schema |
+| `Timeout` | No welcome within the connect timeout (15 s by default) |
+| `Kicked`, `Banned` | The host removed this player |
+
+The full list, and what a dropped link does (the host holds the slot for 60 seconds and the client retries on its own), is on [Sessions and hosting](/docs/multiplayer/sessions-and-hosting/#session-state). When a client's session ends for good, the runtime returns it to the project's start scene.
+
+## Test the flow
+
+Run two copies on one machine. Start the first, choose **Host Session**, then start the second with `--player-name=Bob` and use **Direct connect** with `127.0.0.1:7777` (loopback needs no key). Or let the editor do it: **Play As Client** in the Play menu starts a server and extra clients for you; see [Testing multiplayer](/docs/multiplayer/testing-multiplayer/).
+
+## Writing your own lobby
+
+You can skip the screen and build a lobby of your own from the session calls: host with `HostSession`, show the join key from `GetJoinKey`, listen with `SetOnPhaseChanged` and `SetOnPlayerJoined`, and use `SetLocalReady`, `AreAllPlayersReady` and `ServerStartRun`. The screen is built on an interface any host can implement, `IMiriGraphicsLobbySource`, which is the contract between a lobby UI and the session layer <Source symbol="IMiriGraphicsLobbySource" />.
+
+## Related
+
+- [Sessions and hosting](/docs/multiplayer/sessions-and-hosting/)
+- [Matchmaking](/docs/multiplayer/matchmaking/) for tickets instead of a browser.
+- [Player state](/docs/multiplayer/player-state/) for names and teams on the scoreboard.

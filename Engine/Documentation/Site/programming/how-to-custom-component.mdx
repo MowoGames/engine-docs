@@ -1,0 +1,203 @@
+---
+title: "How to: write a custom component"
+sidebarTitle: "How to: custom component"
+description: Create a stamina component in your game module, expose it to the Details panel and Visual Scripting, rebuild without restarting, and add it to an actor.
+order: 22
+sources:
+  - Engine/Source/Gameplay/Game/Api/Game/MActorComponent.h
+  - Engine/Source/Gameplay/Game/Api/Game/MHealthComponent.h
+  - Engine/Source/Gameplay/Game/Api/Game/Framework/GameplayFramework.h
+  - Engine/Source/Simulation/ECS/Api/ECS/Component.h
+  - Engine/Source/Core/Reflection/Api/Reflection/Reflect.h
+verifiedAt: 495168d16e
+---
+
+In this guide you write a **stamina component**: a piece of reusable behavior that drains while an actor sprints, regenerates when it rests, and can be tuned in the editor and read from a Visual Scripting graph. You build it into your project's game module, reload it into the running editor and attach it to an actor.
+
+You need a project with a game module (see [Game modules](/docs/programming/game-module/)). If the project has none yet, the first **New C++ Class** below creates it.
+
+<Callout type="note">
+Before writing one, check the [gameplay component library](/docs/gameplay/gameplay-components/): health, damage, pickups, interaction, inventory, objectives, checkpoints, spawners, teams, game rules, overlap volumes and a simple AI are already there, addable to any actor. This guide writes an **actor component**: an object with state and methods that lives on an actor. For plain data that thousands of entities share and a system processes in bulk, write an ECS component instead; the [last section](#variant-an-ecs-component) shows the shape. [Components](/docs/gameplay/components/) explains when to pick which.
+</Callout>
+
+<Steps>
+<Step title="Create the class">
+Choose **Tools > New C++ Class...**. In the dialog pick **Actor Component** as the parent, type `MStaminaComponent` as the name and choose **Create**. The dialog previews the two files it will write and rejects an invalid name. A first class also scaffolds the module.
+
+You get a header at `Code/<Module>/Api/<Module>/MStaminaComponent.h` and a source at `Code/<Module>/Impl/MStaminaComponent.cpp`. (A project made from a template nests the module one folder deeper; the dialog's path preview shows exactly where.) The same thing from a terminal:
+
+```bash
+./mbt.cmd newclass MStaminaComponent --project MyGame --parent component
+```
+</Step>
+<Step title="Declare the data">
+Open the header in your IDE. Name the header after the class: the editor finds a class's source by its header name.
+
+```cpp title="MStaminaComponent.h" nocompile
+#pragma once
+
+#include "Game/MActorComponent.h"
+
+#include "MStaminaComponent.generated.h"
+
+namespace Mowo {
+
+MCLASS()
+class MStaminaComponent : public MActorComponent {
+public:
+	MGENERATED_BODY()
+
+	void BeginPlay() override;
+	void TickComponent(float deltaSeconds) override;
+
+	MOWO_TOOLTIP("Spends stamina now. Returns false, and spends nothing, when there is not enough.")
+	MFUNCTION()
+	bool TrySpend(float amount);
+
+	MOWO_TOOLTIP("Stamina as a fraction of the maximum, 0 to 1.")
+	MFUNCTION()
+	float GetStaminaPercent() const;
+
+	MOWO_TOOLTIP("Tells the component whether its owner is sprinting this frame.")
+	MFUNCTION()
+	void SetSprinting(bool sprinting) {
+		m_sprinting = sprinting;
+	}
+
+	MPROPERTY(EditAnywhere)
+	MCATEGORY("Stamina")
+	float maxStamina = 100.0f;
+
+	MPROPERTY(EditAnywhere)
+	MCATEGORY("Stamina")
+	float drainPerSecond = 20.0f;
+
+	MPROPERTY(EditAnywhere)
+	MCATEGORY("Stamina")
+	float regenPerSecond = 12.0f;
+
+private:
+	float m_stamina = 0.0f;
+	bool m_sprinting = false;
+};
+
+} // namespace Mowo
+```
+
+What each marker does:
+
+- `MCLASS()` registers the class with reflection. `MGENERATED_BODY()` is required, and the header's **last** include must be its `.generated.h`, which the header tool writes during the build.
+- `MPROPERTY(EditAnywhere)` shows the field in the Details panel on the class defaults and on placed instances, and saves it with the level. `MCATEGORY` groups it.
+- `MFUNCTION()` exposes a function to Visual Scripting as a node, and `MOWO_TOOLTIP` is the text under it. Parameters and return types must be ones reflection can carry: numbers, booleans, strings, vectors and reflected types.
+- `m_stamina` and `m_sprinting` have no markup. They are runtime state, not saved and not shown.
+
+See the [specifier reference](/docs/programming/specifiers/) for every specifier.
+</Step>
+<Step title="Write the behavior">
+```cpp title="MStaminaComponent.cpp" nocompile
+#include "stdafx.h"
+#include "MyGame/MStaminaComponent.h"
+
+#include "Math/MathUtils.h"
+
+namespace Mowo {
+
+void MStaminaComponent::BeginPlay() {
+	MActorComponent::BeginPlay();
+	m_stamina = maxStamina;
+}
+
+void MStaminaComponent::TickComponent(float deltaSeconds) {
+	MActorComponent::TickComponent(deltaSeconds);
+
+	const float rate = m_sprinting ? -drainPerSecond : regenPerSecond;
+	m_stamina = FMathUtils::Clamp(m_stamina + rate * deltaSeconds, 0.0f, maxStamina);
+}
+
+bool MStaminaComponent::TrySpend(float amount) {
+	if (m_stamina < amount) {
+		return false;
+	}
+
+	m_stamina -= amount;
+	return true;
+}
+
+float MStaminaComponent::GetStaminaPercent() const {
+	return maxStamina > 0.0f ? m_stamina / maxStamina : 0.0f;
+}
+
+} // namespace Mowo
+```
+
+Put gameplay startup in `BeginPlay`, not `OnRegister`: `OnRegister` also runs in the editor when a level loads, so it must not start anything that ticks. If the component sets something up outside itself in `OnRegister`, undo it in `OnUnregister`.
+</Step>
+<Step title="Rebuild and reload">
+With the editor running, choose **Build > Compile Game Module**. A progress card shows the build, then the swap: actors whose class lives in the module are saved, the module is replaced, and the actors come back with their property values. Nothing needs a restart. If the compile fails, the **C++ compiler** page of the Message Log lists each error with its file and line.
+
+From a terminal the same build is `./mbt.cmd build -t MyGame --hot-reload --frozen-engine --extra-source MyGame/Source`. See [Working with C++](/docs/editor/working-with-cpp/).
+</Step>
+<Step title="Add it to an actor">
+Select an actor in the viewport or the Outliner. In the Details panel open the **Add Component** picker, search `Stamina` and pick **MStaminaComponent**. The component appears in Details with a **Stamina** category holding `maxStamina`, `drainPerSecond` and `regenPerSecond`, plus the inherited tick settings. Change a value, then press Play.
+
+<Screenshot id="programming-custom-component-details" alt="Mowo Editor Details panel for a selected actor with an MStaminaComponent section expanded: the Stamina category shows Max Stamina 100, Drain Per Second 20 and Regen Per Second 12, and the tick settings sit below it" caption="The reflected fields of the new component, ready to tune." />
+</Step>
+<Step title="Use it from code and from a graph">
+From C++ on the owning actor:
+
+```cpp wrap
+#include "Game/AActor.h"
+
+#include "MyGame/MStaminaComponent.h"
+
+bool TryDash(Mowo::AActor* actor) {
+	Mowo::MStaminaComponent* stamina = actor->FindComponent<Mowo::MStaminaComponent>();
+	return stamina && stamina->TrySpend(25.0f);
+}
+```
+
+From Visual Scripting, get the component from the actor and call **Try Spend**, **Get Stamina Percent** or **Set Sprinting**. The node catalogue is built from the reflected `MFUNCTION`s, so there is nothing to register by hand.
+</Step>
+</Steps>
+
+## Rules that keep the component working
+
+- **Work with the library through the world.** To count toward objectives and Game Rules, report events with `FGameplayEvents` (`ActorKilled`, `ItemCollected`, `ScoreAwarded`); to hurt anything, call `FGameplayFramework::ApplyDamage`, which reaches the target's Health component.
+
+- **Object pointers are `TObjectPtr`.** If you add an `MPROPERTY` that points at an `MObject` or an actor, declare it `TObjectPtr<T>`; incremental garbage collection hides an object that a raw pointer writes during marking. See [Objects and garbage collection](/docs/programming/objects-and-gc/).
+- **Set fields the hot reload cannot carry to `MOWO_RUNTIME_ONLY`.** A struct that hides a heap pointer, such as one holding a `std::string` or a container, returns to its constructor default after a reload.
+- **Tick only when you must.** `tickEnabled`, `tickInterval` and `tickGroupOverride` are inherited reflected fields. A component that only reacts to calls can set `tickEnabled` false in its defaults.
+- **Add fields freely, rename with care.** A saved level matches properties by name: a new field keeps its default on old levels and a removed one is ignored. A rename needs a redirect; see [Serialization and versioning](/docs/programming/serialization-and-versioning/).
+
+## Variant: an ECS component
+
+When the data belongs to many entities and one loop processes it, write a struct instead. It has no methods and no lifecycle; a system does the work.
+
+```cpp title="StaminaData.h" nocompile
+#pragma once
+
+#include "Core/Platform.h"
+#include "ECS/Component.h"
+#include "Reflection/Reflect.h"
+
+#include "StaminaData.generated.h"
+
+namespace Mowo {
+
+struct MOWO_REFLECTED_NAMED("StaminaData") MCATEGORY("Gameplay") MOWO_TOOLTIP("Stamina that drains and regenerates.") StaminaData {
+	MOWO_COMPONENT(StaminaData)
+
+	MOWO_RANGE(1.0f, 500.0f) float maxStamina = 100.0f;
+	MOWO_RUNTIME_ONLY float current = 100.0f;
+};
+
+} // namespace Mowo
+```
+
+Name the header after the struct. Then iterate it with `world.ForEach<StaminaData>(...)` in a system and register that system with the scene; the steps are in [Entity-component system](/docs/gameplay/ecs/#register-a-system-with-the-scene).
+
+## Where to go next
+
+- [Components](/docs/gameplay/components/) for the engine's own components, triggers and movement.
+- [Script events](/docs/programming/script-events/) to let a graph override your C++ events.
+- [Data assets](/docs/programming/data-assets/) when the tuning should live in a shareable asset instead of on each actor.

@@ -42,7 +42,7 @@ sources:
   - Engine/Source/Gameplay/Game/Api/Game/MPhysicsInteractableStatics.h
   - Engine/Source/Gameplay/Game/Api/Game/MPhysicsStatics.h
   - Engine/Source/Gameplay/Game/Api/Game/MConstraintStatics.h
-verifiedAt: 1c61d8908
+verifiedAt: 70d40ee588
 ---
 
 Mowo simulates physics with [Jolt Physics](https://github.com/jrouwe/JoltPhysics). You describe bodies with reflected ECS components, a `PhysicsSystem` steps the simulation at a fixed rate, and a `PhysicsWorld` answers ray casts, sweeps and overlaps. Each scene has its own physics world.
@@ -61,22 +61,24 @@ The physics step runs at a fixed tick, 60 Hz (1/60 s) unless the project sets an
 | `p.InterpolateCharacters` | on | Renders character controllers at the lerp between their last two fixed-step positions. Off shows the latest step as is. |
 | `p.Deterministic` | off | Single-threaded Jolt jobs and contact events sorted by body pair, for bit-identical replays on the same binary and CPU |
 | `p.Threads` | -1 | Upper bound on Jolt worker threads; -1 uses the whole engine pool |
+| `p.HeightFieldEditHeadroom` | 2 m | Room below a height field's lowest sample that its collision can encode, so run-time edits such as [Temporal Geometry](/docs/technology/temporal-geometry/) ruts and craters sink the ground in place; a deeper edit rebuilds the shape in the same body. Read when a height field is built. C++ pushes edited samples with `PhysicsSystem::RefreshHeightFieldRegion`. |
 | `p.VelocitySteps` | 10 | Solver velocity iterations per step (Jolt's default). More settle tall stacks and piles harder; fewer make the step cheaper. Read when the world comes up |
 | `p.PositionSteps` | 2 | Solver position iterations per step (Jolt's default): how hard penetrations are pushed apart. Read when the world comes up |
 | `p.CharacterEdgeRemoval` | off | Character controllers spend extra effort removing ghost contacts on the internal edges of a triangle mesh, so a capsule slides over seams instead of catching. Read when a controller is created |
 | `p.OverlapDuringPhysics` | on | Runs the frame's physics steps on a worker while the `DuringPhysics` actor tick group runs |
 | `p.QueryDuringStep` | on | Traces, sweeps and overlaps run while a step is in flight instead of waiting for it, so `DuringPhysics` ticks and AI perception keep the overlap. A query then sees bodies as of the step in progress. Set 0 to make every query wait for the step again |
-| `p.MaxBodies` | 10240 | Rigid bodies one physics world can hold. Read when the world comes up |
-| `p.MaxBodyPairs` | 10240 | Body pairs the broad phase can queue per step |
-| `p.MaxContactConstraints` | 4096 | Contacts the solver can hold per step; past it contacts are dropped and a warning is logged |
+| `p.MaxBodies` | 131072 | Rigid bodies one physics world can hold. Jolt sizes its body table when the world comes up, at roughly 30 bytes per slot (about 4 MB at the default) before any body exists; raise it for a bigger open world (a million slots is about 30 MB). A level can override it in World Settings |
+| `p.MaxBodyPairs` | 65536 | Body pairs the broad phase can queue per step, 8 bytes each |
+| `p.MaxContactConstraints` | 16384 | Contacts the solver can hold per step; past it contacts are dropped and a warning is logged |
 | `p.TempAllocatorMB` | 10 | Scratch memory one step may use, in megabytes |
 | `p.AsyncColliderCook` | 8 | A frame that has to cook at least this many mesh or hull colliders from model geometry (a level load) cooks them on the background pool; their bodies appear on the ticks after the shape is ready. 0 cooks on the game thread |
 | `p.OptimizeBroadPhaseThreshold` | 256 | A frame that adds at least this many bodies (a level load) ends with one broad phase rebuild; 0 turns it off |
+| `p.OptimizeBroadPhaseMinIntervalSec` | 30 | After the first bulk load, a world rebuilds its broad phase for a big batch at most this often: a streamed sector brings a batch that is already inserted as a balanced subtree, so rebuilding the whole tree for each one is a hitch for little gain. 0 rebuilds after every big batch |
 | `p.Debug` | off | Master switch for the physics debug visualizer; `p.DebugShapes`, `p.DebugContacts`, `p.DebugCOM`, `p.DebugAABB`, `p.DebugVelocity` and `p.DebugConstraints` pick what it draws |
 | `p.Stats` | 0 | Logs a physics stats snapshot every N frames |
 | `p.LOD` | -1 | Distance simulation LOD: -1 is on while an interest point is set (the camera is one), 0 off, 1 on |
 | `p.LODSleepRadius` | 150 | Dynamic bodies farther than this from every interest point are force-deactivated, in meters |
-| `p.LODWakeRadius` | 120 | A deactivated body wakes when an interest point comes back within this radius |
+| `p.LODWakeRadius` | 120 | A deactivated body wakes when an interest point comes back within this radius. It must be below the sleep radius: at or past it, simulation LOD uses 0.8 of the sleep radius and logs one warning, and the Physics settings page clamps it the same way when you apply |
 
 **Max Substeps**, **Async Physics Tick**, **Velocity Steps**, **Position Steps**, **Character Mesh Edge Smoothing** and the **Capacity** group (Max Bodies, Max Body Pairs, Max Contact Constraints, Temp Allocator, Broad Phase Rebuild Threshold, Queries During Physics Step) are also on the **Engine › Physics** page of Project Settings.
 
@@ -210,7 +212,13 @@ Beyond the closest hit, the filtered API offers:
 
 Multi queries report every overlap the trace passed through, in order, followed by the blocking hit. For hundreds of rays per frame, `FTraceBatch` sets up the filter once and spreads the rays across worker threads.
 
+`ExecuteRayExtentBatch` casts a batch of rays that do not stop at the first surface: each ray reports the distance to the nearest and the farthest surface it entered. With `backFaces` set to `Ignore`, a downward ray finds the top of a roof and the ground below it in one cast. `QueryBoundsTop` returns the highest top of any body whose bounds overlap a box, so such a ray can start above everything there instead of inside a slab. <Source symbol="PhysicsWorld" />
+
 For quick checks from gameplay code and Visual Scripting, `MGameplayStatics` offers `LineTraceByChannel`, `SphereTraceByChannel`, their multi-hit forms, and `OverlapSphereActors` and `OverlapBoxActors`, which resolve hits to actors. `LineTraceAny`, `SphereTraceAny`, `AnyOverlapSphere` and `AnyOverlapBox` are the yes-or-no forms, `PointOverlapActors` lists the bodies at a point, and `OverlapSphereByProfile` takes a preset name such as `Pawn`. `SetTraceComplexity` (0 both, 1 simple only, 2 complex only), `SetTraceBackFaces` and `SetTraceIgnoreTriggers` set how the traces that follow behave, and `ResetTraceOptions` puts them back. <Source symbol="MGameplayStatics" />
+
+## Static geometry changes
+
+A cache built from static collision, such as cover points or roofs, can listen with `PhysicsSystem::AddStaticGeometryListener`. Once per physics update, on the game thread, the listener receives the world bounds of every static body that was added, removed or moved since the last update. A moved body is reported twice, once with its old bounds and once with its new ones. That covers props moved in the editor, level cells streamed in or out and walls destroyed. Remove the listener with `RemoveStaticGeometryListener`. <Source symbol="PhysicsSystem::AddStaticGeometryListener" />
 
 ## Contact events
 
@@ -230,8 +238,10 @@ physics->OnCollisionEnterEvents().Add([](uint64_t entityId, const Mowo::Collisio
 ```
 
 <Callout type="warning">
-`SetOnCollisionEnter` and its siblings hold a single callback each, and engine systems already claim them. Setting your own replaces theirs. Use the multicast event above.
+`SetOnCollisionEnter` and its siblings hold a single callback each, so a second caller silently replaces the first. Use the multicast event above.
 </Callout>
+
+The multicast event runs inside the physics step, once per contact. For a reaction (a sound, an effect, damage, a noise for AI), consume the **Impact** and **Scrape** channels of the world's interaction event router instead: the step only buffers contacts, and the router delivers them right after the step, before the PostPhysics systems run, so a reaction lands in the frame of the contact: one per body pair per frame, small knocks on one tile merged, in an order you choose. The engine's contact sounds, destruction states, breakables, vehicle damage, vehicle audio and the Visual Scripting **On Hit** event all work this way. See [Mowo Unified World Interaction](/docs/technology/unified-world-interaction/).
 
 ## Retune a live body
 
@@ -376,7 +386,7 @@ A `Rope` component simulates a rope as a chain of `segments` points held togethe
 
 ## Contact sounds
 
-Hits, scrapes and rolls can drive sound without per-actor code. Physics reports each contact with the surface type of both shapes (`CollisionInfo::surface` and `otherSurface`), and the contact sound system gathers them into one event per body pair at 30 Hz: an impact carries the impulse, a slide the tangential speed and a roll the spinning speed. A second hit on the same pair inside 0.12 s is swallowed, and a body that has gone to sleep makes no sound. <Source symbol="FContactAudioAggregator" />
+Hits, scrapes and rolls can drive sound without per-actor code. Physics reports each contact with the surface type of both shapes, the interaction event router delivers it as an Impact or Scrape event, and the contact sound system gathers them into one event per body pair at 30 Hz: an impact carries the impulse, a slide the tangential speed and a roll the spinning speed. A second hit on the same pair inside 0.12 s is swallowed, and a body that has gone to sleep makes no sound. <Source symbol="FContactAudioAggregator" />
 
 Rules in an `FContactSoundTable` choose the sound: a rule names the kind, optionally one or both surfaces, and a cue. The most specific rule wins (a surface pair beats a single surface beats the catch-all) and a pair matches in either order. Volume and pitch follow the impulse or speed between `minInput` and `maxInput`. Impacts are limited to a budget per time window so a pile collapsing does not flood the voice budget, and a slide or roll is a loop that starts with the contact, follows its speed and stops a moment after it ends. <Source symbol="FContactSoundSystem" />
 

@@ -1,0 +1,119 @@
+---
+title: Listen server
+description: "How a listen-server game works: one player hosts and plays, what that means for authority, joining, privacy and limits, and when to pick a dedicated server."
+order: 21
+sources:
+  - Engine/Source/Network/Networking/Api/Networking/Session/FNetSession.h
+  - Engine/Source/Network/Networking/Api/Networking/Session/NetSessionTypes.h
+  - Engine/Source/Network/Networking/Api/Networking/Subsystems/MNetSessionSubsystem.h
+  - Engine/Source/Network/Networking/Api/Networking/CompositeTransport.h
+  - Engine/Source/Network/Networking/Api/Networking/PlatformInit.h
+verifiedAt: c2b68dac83
+---
+
+A listen server is the default way a Mowo game is played together: one player's machine runs the world and plays in it, and everyone else connects to that machine. There is no server to rent and no second executable. The cost is that one player's computer and home connection carry everyone's game. This page explains what that means, how players find and join a host, and how it differs from a [dedicated server](/docs/multiplayer/dedicated-server/).
+
+## What the host is
+
+The host process runs the full authoritative simulation and also draws and plays like any client. The hosting player is admitted as player id 1 on peer 0, and gets a pawn through the same path as everyone else, so host and client code is the same code <Source symbol="FNetSession" />. A pawn is placed through the world's `AGameMode` (`RestartPlayer`, which spawns the game mode's Default Pawn Prefab when it has one) when there is one; otherwise from the session's `playerPawnPrefab`; otherwise through the class set with `SetPlayerPawnClass`; otherwise as a bare networked entity. Clients build each pawn's ghost from the prefab it was spawned from, and the owning client possesses its own ([details](/docs/multiplayer/sessions-and-hosting/#host-a-session)).
+
+Everything the [network model](/docs/multiplayer/) says about authority applies to the host as the one machine that cannot be wrong: it owns spawns, destroys and replicated state, and it decides whether a client's RPC or hit claim is accepted.
+
+Two things follow from the host also being a player:
+
+- **The host has no latency to itself.** Its own movement, shots and pickups resolve instantly, and a client's resolve a round trip later. For a competitive game this is an advantage you have to design around, or avoid by using a dedicated server. [Prediction and lag compensation](/docs/multiplayer/prediction-and-lag-compensation/) narrows the gap for clients.
+- **When the host leaves, the session ends.** There is no host migration. A host that quits or crashes gives clients `HostEndedSession` (it said goodbye) or, after the automatic rejoin attempts fail, `HostLost`, and the runtime returns them to the project's start scene <Source symbol="ENetSessionFailure" />.
+
+## Start and join a session
+
+A game with the packaged player's lobby screen already has the buttons; see [How-to: a lobby and join flow](/docs/multiplayer/how-to-lobby-and-join-flow/). The same calls are available from code, from Visual Scripting through `MNetSessionSubsystem`, and from the command line.
+
+<Tabs>
+<Tab label="Command line">
+
+```powershell
+MowoGame.exe --project=MyGame.mproject --host-session --player-name=Alice --port=7777
+MowoGame.exe --project=MyGame.mproject --connect=192.168.1.20:7777#KEY --player-name=Bob
+```
+
+`--host-session` hosts with the project's settings: the player cap is the project's `platform.defaultMaxPlayers` (4 by default), a Steam lobby is created when `platform.steamEnabled` is on, and `--player-name` and `--port` apply. `--connect` takes `host[:port][#key]`; the port defaults to 7777.
+
+</Tab>
+<Tab label="C++">
+
+```cpp title="HostAndJoin.cpp"
+#include "Networking/Session/FNetSession.h"
+#include "Networking/Session/NetSessionTypes.h"
+
+static bool Host(Mowo::MWorld* world) {
+	Mowo::FNetSessionSettings settings;
+	settings.sessionName = "Friday crew";
+	settings.playerName = "Alice";
+	settings.maxPlayers = 4;
+
+	return Mowo::FNetSession::Get().HostSession(world, settings);
+}
+```
+
+</Tab>
+<Tab label="Visual Scripting">
+
+`MNetSessionSubsystem` wraps the lobby: `IsInSession`, `IsHost`, `SetReady`, `AreAllPlayersReady`, `StartRun`, `ReturnToLobby`, the roster by index and `LeaveSession`. Every call is a safe no-op outside a session. Hosting and joining from a menu use the lobby screen's own buttons.
+
+</Tab>
+</Tabs>
+
+The settings, the lobby phase, kick and ban, and map travel are all on [Sessions and hosting](/docs/multiplayer/sessions-and-hosting/).
+
+## How players reach the host
+
+A listen server is reachable by two routes, and which you offer is a decision about privacy.
+
+| Route | How a player joins | What the joiner learns |
+|---|---|---|
+| Steam relay | An invite, a friend's **Join** or a lobby from the browser, by SteamID64 | Nothing about the host's address; the traffic goes through Steam's relay |
+| Direct UDP | `--connect address:port#key`, or a typed address in the lobby screen's **Direct connect** | The host's IP address |
+
+With Steam running, a listen server hosts through the relay only by default. **Network Privacy** in Project Settings (**Relay only** or **Allow direct**, stored as `platform.allowDirectHosting`), the `net.AllowDirectHost` console variable (default 0) or the session's `directListen` setting open the direct listener as well, for LAN and typed-address joins <Source symbol="FCompositeTransport" />. Without Steam, a listen server is direct-only. A [dedicated server](/docs/multiplayer/dedicated-server/) always listens directly.
+
+### The join key
+
+A direct join from another machine needs the host's **join key**. `GetJoinKey()` returns `<address>:<port>#<key>`; show it in your lobby UI. The key is empty on loopback, on Steam joins, and when a configured `net.psk` authenticates the session instead. Every direct link is encrypted by default (`net.encrypt` is `on`). See [Transport and encryption](/docs/multiplayer/transport-and-encryption/).
+
+<Callout type="warning">
+A direct listener needs a reachable UDP port. Players behind a router that does not forward the port cannot join an address you hand them. Steam relay and platform lobbies avoid that; a bare `--connect` does not.
+</Callout>
+
+## Size the session for a home connection
+
+The host's uplink is shared by all clients. The session divides `hostUplinkBytesPerSecond` (30000 by default) among `maxPlayers - 1` clients and gives each the lower of that and `net.peer_byte_budget` (6000). Five players fit comfortably; a lobby of 16 gives each client 2000 bytes per second. Plan the player cap and the number of replicated objects together; [Bandwidth and relevancy](/docs/multiplayer/bandwidth-and-relevancy/) has the table and the knobs.
+
+The host also pays for the simulation of every player, physics and AI, on top of rendering. A scene that runs well alone can drop the host below the snapshot rate when the crew is full. Test the busiest level with the full player count.
+
+## Joining late, leaving and rejoining
+
+- **Late joiners.** `lateJoinPolicy` is `Anytime` by default; `LobbyOnly` refuses new players with `RunInProgress` while a run is under way, though a dropped crew member can still rejoin their held slot.
+- **A dropped client** keeps its slot, pawn and network ids for `net.rejoin_grace_seconds` (60) and retries on its own three times, two seconds apart.
+- **The host's own pawn.** Hosting from code with `spawnHostPawn` off leaves the local player's pawn to your game mode. Multiplayer Play in Editor in listen mode does exactly that.
+
+## Listen server in Play in Editor
+
+Choose **Net Mode ▸ Listen Server (viewport hosts)** in the Play dropdown, then **Play As Client**. The editor's own play world hosts and the extra clients (`MowoGame` processes) connect to it over loopback. The viewport is the server, so no `MowoServer` is needed. In this mode the session allows `Multiplayer Clients + 1` players and runs with no Steam lobby and no rich presence. See [Testing multiplayer](/docs/multiplayer/testing-multiplayer/).
+
+## Choose listen or dedicated
+
+| | Listen server | Dedicated server |
+|---|---|---|
+| Who pays | The hosting player's machine and connection | A machine you run |
+| Host advantage | The host plays with zero latency | Nobody does |
+| If the host leaves | The session ends | The session continues without any one player |
+| Cheating | The host is trusted | The server is trusted; clients are not |
+| Setup for players | None: host from the menu | Players need an address or a matchmaker |
+
+A co-op game with friends is a good fit for a listen server. A competitive game with matchmaking usually wants a dedicated server; see [Matchmaking](/docs/multiplayer/matchmaking/) and [Linux dedicated server](/docs/multiplayer/how-to-linux-dedicated-server/).
+
+## Related
+
+- [Sessions and hosting](/docs/multiplayer/sessions-and-hosting/) for every session call and setting.
+- [Online platforms](/docs/multiplayer/online-platforms/) and [Steam features](/docs/multiplayer/steam-features/) for lobbies and invites.
+- [Anti-cheat](/docs/multiplayer/anti-cheat/) for what a trusted host changes.

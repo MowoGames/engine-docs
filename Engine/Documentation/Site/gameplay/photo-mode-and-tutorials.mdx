@@ -1,0 +1,176 @@
+---
+title: Photo mode and tutorials
+description: The engine has no ready-made photo mode or tutorial system. Build both from the camera, time, input, UI, quest and save pieces it does ship.
+order: 47
+sources:
+  - Engine/Source/Gameplay/Game/Api/Game/MGameplayStatics.h
+  - Engine/Source/Gameplay/Game/Api/Game/MCameraStatics.h
+  - Engine/Source/Gameplay/Camera/Api/Camera/Components/CameraControllerComponent.h
+  - Engine/Source/Gameplay/Game/Api/Game/APlayerController.h
+  - Engine/Source/Gameplay/MiriGraphics/Api/MiriGraphics/Statics/MUIStatics.h
+  - Engine/Source/Gameplay/Narrative/Api/Narrative/MQuestStatics.h
+  - Engine/Source/Gameplay/Narrative/Api/Narrative/MSubtitleStatics.h
+  - Engine/Source/Gameplay/Game/Api/Game/MSaveStatics.h
+  - Engine/Source/Gameplay/Game/Api/Game/MScreenshotStatics.h
+  - Engine/Source/Gameplay/Game/Api/Game/ScreenshotService.h
+verifiedAt: 58b9f20c73
+---
+
+Two features that many games ship are not engine features: a **photo mode** (stop the action, fly a camera around, tweak the look, take a picture) and a **tutorial** (teach the controls step by step, once). The engine does not carry a dedicated system for either, so this page shows how to assemble each from parts that exist, and says where a part is missing. Nothing here needs a game module; every step can be a Visual Scripting graph.
+
+## Photo mode
+
+A photo mode is a state your game enters and leaves. Entering it stops gameplay, swaps the camera and the input and shows a small UI. Leaving it undoes all of that.
+
+<Flow steps={["Player presses Photo", "Stop gameplay", "Switch to a photo camera", "Swap input context", "Show photo UI", "Exit restores all"]} highlight={2} caption="The shape of a photo mode. Each box is one call from a graph or a few lines of C++." />
+
+### Stop the action
+
+`MGameplayStatics::SetGamePaused(true)` pauses the world's game time: actors stop ticking and `GetWorldDeltaSeconds` reads zero. `SetGlobalTimeDilation(x)` scales game time instead (0.5 is slow motion), and `1` restores it. <Source symbol="MGameplayStatics" /> Use dilation for a slow-motion shot and pause for a still one.
+
+<Callout type="warning">
+A pause hands every actor a delta of zero, so an actor that moves in its own tick freezes with the world. Actors have a **Tick Even When Paused** option (`tickEvenWhenPaused`, in the Tick category of Details): with it on, the actor keeps ticking with the real frame delta while the game is paused. Turn it on for the photo camera actor and for the actors of your photo UI. The camera system's view-target blends and camera shakes already run on the real-time clock, so they continue through a pause. The `CameraController` component moves by whatever delta its system is handed, and this page does not claim that delta stays non-zero in a pause: move the photo camera from an actor with `tickEvenWhenPaused`, or use a very small time dilation instead of a full pause.
+</Callout>
+
+### Move a camera
+
+- **A free camera.** Add a camera actor with a `CameraController` component set to mode `Free`: WASD and mouse, like the editor's fly camera. Its look and smoothing settings (`mouseSensitivity`, `invertY`, `gamepadLookSensitivity`, `minPitch`, `maxPitch`) are in Details. See [Cameras](/docs/gameplay/camera/).
+- **Take the view.** `MCameraStatics::PushViewTarget(actor, seconds)` blends the view to that camera and keeps the previous view on a stack; `PopViewTarget(seconds)` hands it back, so leaving photo mode is one call. <Source symbol="MCameraStatics" />
+- **Start where the player is.** Before pushing, copy the gameplay camera's location and rotation onto the photo camera with `SetActorLocation` and `SetActorRotationEuler`, so the view does not jump.
+
+### Swap the controls
+
+`APlayerController::PushInputContext(name)` activates a named input mapping context on top of the current ones, and `PopInputContext(name)` removes it. The controller pops everything it pushed when it ends. Make a `PhotoMode` mapping context with the camera keys and the photo mode's own actions (take picture, change field of view, exit) and push it on entry. See [Input](/docs/gameplay/input/). <Source symbol="APlayerController" />
+
+### Offer a few look controls
+
+| Control | How |
+| --- | --- |
+| Field of view | `MCameraComponent::SetFieldOfView` on the photo camera |
+| Depth of field | A post-process volume's depth-of-field settings. The console variable `r.DoF.AutoFocus` (default 0) focuses on the depth under the screen centre for every scene; `r.DoF.AutoFocus.Speed` (default 4) is how fast focus moves |
+| Hide the HUD | `SetWidgetVisible(screen, widget, false)` on `MUIStatics`, or pop the HUD screen and push it back on exit |
+| Slow time | `SetGlobalTimeDilation` as above |
+
+### Show the photo UI
+
+A `.ui` screen pushed with `MUIStatics::PushScreen(path)` holds the hints and buttons; `PopScreen()` removes it. `SetBindingValue` and `SetWidgetText` fill in labels such as the current field of view. See [UI](/docs/ui/).
+
+### Taking the picture
+
+A screenshot request saves a PNG of the game view. It works in a packaged game and in Play-in-Editor. The picture is taken a frame or more after you ask, and the result arrives later, never inside the call. You choose one of two pictures:
+
+| Picture | What it contains | Cost in a packaged game |
+| --- | --- | --- |
+| Without UI | The rendered scene after post-processing and tone mapping, before the HUD is drawn | No stall. The frame is copied on the GPU and read back a few frames later |
+| With UI | What the player sees, HUD included | One blocking readback at the start of the next frame: a short hitch |
+
+From Visual Scripting, use the **Take Screenshot** node. It has an **Include UI** input and a **File Path** input; leave the path empty for an automatic name. It continues from **OnSaved** once the file is written and from **OnFailed** if it could not be. `MScreenshotStatics` has the same request as plain calls: `TakeScreenshot(includeUI)` and `TakeScreenshotToFile(path, includeUI)` return a request id for `IsScreenshotPending`. `GetLastScreenshotPath` returns the last file written, `DidLastScreenshotSucceed` says whether the last request worked, and `GetScreenshotDirectory` returns the folder. <Source path="Engine/Source/Gameplay/Game/Api/Game/MScreenshotStatics.h" />
+
+From C++, queue a request on `FScreenshotService`. The callback runs on the game thread:
+
+```cpp wrap
+#include <Game/ScreenshotService.h>
+#include <utility>
+
+Mowo::FScreenshotRequest request;
+request.IncludeUI = false;
+request.OnComplete = [](const Mowo::FScreenshotResult& result) {
+	if (result.Success) {
+		// result.Path is the PNG that was written; result.Error says why one failed.
+	}
+};
+Mowo::FScreenshotService::Get().Request(std::move(request));
+```
+
+<Source path="Engine/Source/Gameplay/Game/Api/Game/ScreenshotService.h" />
+
+**Where the files go.** Without a path, the picture is named `Screenshot_YYYYMMDD_HHMMSS.png` after the local time, with `_2`, `_3` and so on added for pictures in the same second. It goes into the project's Screenshots folder: `.Mowo/Saved/Screenshots` in the editor, and a `Screenshots` folder beside the save games in a packaged game. A relative path goes under that folder. An absolute path is used as it is. Any extension is replaced by `.png`, because PNG is the only format written. The PNG is stored without compression, so a 1920×1080 picture is about 8 MB.
+
+**From the console and the editor.** The `screenshot` console command takes the same picture: `screenshot ui` includes the UI, `screenshot noui` leaves it out, and a path after either sets the file. In the editor, **Tools ▸ Screenshots** has **Take Screenshot** and **Take Screenshot with UI**. They capture the level viewport, which during Play-in-Editor shows the game. **Project Settings ▸ Gameplay ▸ Screenshots** has two settings. **Directory** (`screenshot.Directory`) changes the folder; a relative folder is taken under the Saved folder. **Include UI** (`screenshot.IncludeUI`) is the console command's default.
+
+Things to know:
+
+- **Resolution.** The picture has the size of the game view. A frame drawn at a lower render scale is scaled up to that size, as it is on screen. There is no resolution multiplier at runtime. For larger stills use the editor's High Resolution Screenshot dialog (see [Viewport](/docs/editor/viewport/)) or the [Movie Render Queue](/docs/gameplay/movie-render-queue/).
+- **Split screen.** The picture without UI is player one's view. The picture with UI is the whole screen.
+- **HDR output.** With HDR output on, the scene picture is tone mapped to 8 bits and read back the blocking way, so it costs a short hitch too.
+- **In the editor** both pictures use the blocking readback. The picture with UI is the viewport area of the editor window.
+- **A pause.** The picture does not depend on game time, so it is taken during a pause. The Take Screenshot node continues the next time its graph runs: if a pause stops the actor whose graph holds the node, turn on Tick Even When Paused for that actor, as for the photo camera.
+- **No renderer, no picture.** On a dedicated server the request fails at once. A request that finds no rendered frame within 240 frames also fails, for example while the window stays minimized.
+- **Platform capture.** Many platforms and overlays also capture the screen themselves. On those, a photo mode that hides the HUD and shows a clean frame already lets the player take a picture.
+
+### Leaving
+
+Reverse the steps in order: pop the photo screen, pop the input context, `PopViewTarget`, restore time (`SetGamePaused(false)`, `SetGlobalTimeDilation(1)`), show the HUD again. Do the whole exit from one function so no path forgets a step.
+
+## Tutorials
+
+A tutorial is a list of steps. Each step tells the player to do something, waits until they do, and moves on. The engine already has a step tracker with saving: a quest.
+
+### Steps as quest objectives
+
+Write the tutorial as a quest with one objective per step, in order (`parallel: false`):
+
+```mdf title="Assets/Quests/q_tutorial.quest"
+Quest "q_tutorial" {
+    schema_version: 1
+    name_text: "Learn the Basics"
+    parallel: false
+
+    Objective "move" {
+        text_text: "Move with the movement keys"
+        type: CustomEvent
+        event: "tutorial_moved"
+        count: 1
+    }
+    Objective "jump" {
+        text_text: "Press Jump"
+        type: CustomEvent
+        event: "tutorial_jumped"
+        count: 1
+    }
+    Objective "reach" {
+        text_text: "Walk to the marker"
+        type: ReachLocation
+        position: vec3(10, 0, 4)
+        radius: 2.0
+    }
+}
+```
+
+The quest system starts it (a `MQuestStartComponent` on any placed actor starts it when the level begins), shows the active step on the HUD through the `quest.objective` binding, and saves its state with the game. See [How-to: make a quest](/docs/gameplay/how-to-make-a-quest/).
+
+### Detect the player's action
+
+Name an event graph `InputAction.<Name>` in a Visual Scripting class and it runs when that action starts, so `InputAction.Jump` can call `ReportQuestEvent("tutorial_jumped", 1)`. Add `.Held` or `.Released` to the graph name for the other phases. The step advances only while it is the active objective, so reporting early does nothing. For a movement step, check the player's velocity in a timer. See [Timers and timelines](/docs/gameplay/timers-and-timelines/).
+
+### Prompts
+
+| Prompt | Call |
+| --- | --- |
+| A line at the bottom of the screen | `MSubtitleStatics::ShowSubtitle(speaker, text, seconds)` or `ShowCaption(text, seconds)` |
+| A panel with a picture of a key | `MUIStatics::PushScreen(path)`, `SetWidgetText` to fill it, `PopScreen()` to hide it |
+| A spoken instruction | A sound cue with a caption, which the subtitle system shows by itself |
+| Screen readers | `MUIStatics::AnnounceToScreenReader(text, interrupt)`; it does nothing without a screen reader, so call it unconditionally |
+
+Write the prompt text with the action's name rather than a fixed key, because players can rebind keys. See [Input](/docs/gameplay/input/) for rebinding and [Accessibility](/docs/gameplay/accessibility/).
+
+### Show it only once
+
+Save a flag when the tutorial is finished so a returning player skips it. Put the flag in a progress object, which follows the profile and survives patches:
+
+1. At startup read `GetSaveGame("Profile")` and `GetBool("TutorialDone", false)`.
+2. If it is false, start the tutorial quest.
+3. When `OnQuestCompleted` fires for `q_tutorial`, call `SetBool("TutorialDone", true)` and `SaveGameToSlot("Profile")`.
+
+See [How-to: save and load a game](/docs/gameplay/how-to-save-and-load/). Add a "replay tutorial" button by starting the quest again.
+
+### Timed hints
+
+A hint that appears when the player is stuck is a timer that you cancel when they succeed. Start `SetTimerByPin(target, "ShowHint", 20, false)` when a puzzle begins, call `ClearTimer(handle)` when it is solved, and let the `ShowHint` event graph show a caption. See [Timers and timelines](/docs/gameplay/timers-and-timelines/).
+
+## Common problems
+
+- **The photo camera never moves.** The world is paused and nothing that moves it ticks. Turn on `tickEvenWhenPaused` on the camera actor.
+- **Controls still move the character.** The gameplay input context is still active. Pop it with `PopInputContext` before you push the photo context.
+- **The tutorial step never completes.** The objective is not active yet: with ordered objectives only the first unfinished one advances. Report the event after it becomes active.
+- **The tutorial shows every launch.** The flag was set but `SaveGameToSlot` was not called.

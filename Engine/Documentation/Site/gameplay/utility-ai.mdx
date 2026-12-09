@@ -1,0 +1,144 @@
+---
+title: Utility AI
+description: Score-based decisions for AI agents, with curved considerations, momentum against dithering, an evaluation budget, and behavior-tree and state-tree tasks.
+order: 21
+sources:
+  - Engine/Source/Simulation/AINavigation/Api/AINavigation/UtilitySetAsset.h
+  - Engine/Source/Simulation/AINavigation/Api/AINavigation/UtilityAI.h
+  - Engine/Source/Simulation/AINavigation/Api/AINavigation/UtilityAIComponent.h
+  - Engine/Source/Simulation/AINavigation/Api/AINavigation/UtilityAISystem.h
+  - Engine/Source/Simulation/AINavigation/Api/AINavigation/MUtilityAIStatics.h
+  - Engine/Source/Simulation/AINavigation/Api/AINavigation/BehaviorTreeAsset.h
+verifiedAt: 37c95f4067
+---
+
+Utility AI picks what an agent does by scoring every option it has and running the best one. Where a behavior tree walks fixed priorities, a utility set weighs everything at once: a guard low on health, near cover and out of ammo scores **Retreat** above **Attack** without a branch written for that case. It works with the [behavior trees and state trees](/docs/gameplay/ai/) you already have rather than replacing them.
+
+## When to use it
+
+| You have | Reach for |
+| --- | --- |
+| A fixed order of priorities (flee if hurt, else attack, else patrol) | A behavior tree with Observer Aborts |
+| A few clear phases with transitions (idle, combat, dead) | A state tree |
+| Many overlapping wants that trade off (health, ammo, distance, cover) | A utility set |
+| All of the above | A tree or state tree that runs a utility set for one phase, with the Run Utility task |
+
+See [How-to: make an enemy](/docs/gameplay/how-to-make-an-enemy/) for the tree route end to end.
+
+## Utility sets
+
+A utility set (`.utility`) holds the options. Create one with **+ Add** in the Asset Browser toolbar (or right-click empty space in a folder), open **More** and choose **Utility Set**, listed under the REGISTERED TYPES heading; it starts with an idle option and a chase option scored by distance. Double-click it to open the Utility Set editor.
+
+Each **option** has:
+
+| Field | Effect |
+| --- | --- |
+| Weight | Multiplies the option's score, so a vital option can outrank one with the same considerations |
+| Considerations | The factors that score it; the product of their scores times the weight is the option's score |
+| Action | What runs when it wins: **None** (choosing it is the whole action), a **Task** (any behavior-tree task: Move To, Wait, Play Montage, Run Visual Script Task, Run EQS Query, a native task) or **Run Behavior Tree** on a `.btree` |
+| Cooldown | Seconds the option scores zero after its action finishes |
+| Interruptible | Off: once its action starts it runs to completion, whatever outscores it |
+| Enabled | Off: the option never wins; Visual Scripting can toggle it per agent |
+
+The set itself has:
+
+| Field | Default | Effect |
+| --- | --- | --- |
+| Compensation | on | Offsets how multiplying many factors drags a score down, so an option with five considerations is not beaten by one with a single factor |
+| Momentum | 1.25 | The current option's score is multiplied by this when compared; a challenger must clearly beat it |
+| Min Commit Seconds | 0.5 | A freshly chosen option is kept this long whatever scores higher, unless its own score falls to zero |
+| Evaluation Interval | 0.25 s | Time between evaluations; 0 evaluates every tick the budget allows |
+| Selection | Best | **Best**, or **Weighted Random Top**: a weighted random pick among the options within Random Band of the best, so a crowd of identical agents does not move in lockstep |
+| Result Key | `UtilityOption` | The blackboard Name key the winner's name is written to; empty writes nothing |
+
+### A worked example
+
+A guard that attacks, takes cover or retreats:
+
+1. Create `Guard.utility` and keep the starting **Idle** option.
+2. Add **Attack** with a Distance To Key consideration on `TargetActor` (Input Min 0, Input Max 30, a Linear curve with **Invert** so closer scores higher) and a Blackboard consideration on a float key `Ammo01` (a Linear curve, so more ammo scores higher). Its action is **Run Behavior Tree** on your combat tree.
+3. Add **Retreat** with a Blackboard consideration on `Health01` with **Invert** (low health scores high). Its action is a **Move To** task toward a cover key. Give it a Cooldown so it does not re-trigger the moment it ends.
+4. Add **Take cover** with one consideration on `Ammo01` with **Invert** (an empty magazine scores high) and weight 0.8.
+5. Add the **Utility AI** component to the guard and pick the set. Write `Health01` and `Ammo01` into the blackboard from your damage and weapon code, or with Set Utility Input from a graph.
+6. Play, select the guard and open the Gameplay Debugger: **AI: Utility** shows every option's score. Adjust weights and curve shapes in the Simulate pane until the ranking matches what you want, without leaving the editor.
+
+If an option never wins, look first for a consideration that scores zero: any zero vetoes the option. If the agent flips between two options, raise Momentum or Min Commit Seconds.
+
+## The Utility Set editor
+
+The left panel lists the set and its options with their weights; the selected option opens its considerations under it. **Add option** in the toolbar, or the **+** beside the list, appends one; a name that is already taken gets a number, because Visual Scripting and the result key find options by name. Details edits whatever is selected:
+
+- **The set**: its name, result key, selection mode, compensation and timing.
+- **An option**: weight, cooldown, Interruptible, Enabled, the action it runs (a task with its key, asset or native id, or a behavior tree), and its considerations. The arrows in the section header move the option up or down: on equal scores the earlier option wins. The bin removes it.
+- **A consideration**: what it reads, with a picker for each input. Blackboard and Distance To Key offer the keys the set already uses plus the picked agent's live keys, Visual Script offers the project's scripts, and Native offers the ids game modules registered. Below that are the input range and the response curve's shape, slope, exponent, shifts and Invert; a Custom curve picks a `.curve` asset and channel.
+
+The centre draws the selected consideration's response curve over its 0..1 input and redraws it on every edit. Every change is one undo step (Ctrl+Z, Ctrl+Y).
+
+### Simulate
+
+The pane under the curve scores every option against an agent of the open level, or of the play world while Play runs. It uses the agent's live blackboard and position, so you see what the agent would pick with the set as edited, before saving. **Agent** picks the agent: agents running this set come first, then every other agent with a Utility AI component, a behavior tree or a state tree. **No agent** scores with every key unset. With **Live** on, the pane rescores four times a second.
+
+Each row shows an option's score and each consideration's input and score. The winner is starred, and the curve marks where the agent's input lands. When the agent is running this set, **running** names the option it chose from the saved set, so a difference shows what an unsaved edit changes. By default Simulate scores with a fresh memory: nothing is cooling down, nothing is disabled, and **Time Since Chosen** reads as on a first evaluation. Turn on **Agent memory** to score with the picked agent's memory instead, when it runs this set. Its cooldowns, options turned off from Visual Scripting, Time Since Chosen and current option carry over by option name, so reordering options does not break them. The starred option is then the one the agent would keep or switch to: its current option while the commitment window holds, and the current option's momentum counts against challengers. Under **Weighted Random Top** the star marks the option the random pick is drawn around.
+
+## Considerations and curves
+
+A consideration reads one input, maps it from its **Input Min**..**Input Max** onto 0..1, and shapes that with a curve into a score between 0 and 1. A zero score from any consideration vetoes its option.
+
+| Input | Reads |
+| --- | --- |
+| Blackboard | A numeric blackboard key (Int, Float, Bool or Enum) |
+| Distance To Key | Metres from the agent to a vector or actor key; with nothing to measure it reads as Input Max |
+| Time Since Chosen | Seconds since this option last won, which lets an option grow more attractive the longer it waits |
+| Random | A fresh number between Input Min and Input Max each evaluation |
+| Visual Script | A function in a `.vscript` that returns a number (the function named `Score` when none is given) |
+| Native | A C++ function registered with `FUtilityConsiderations::Register(id, fn)` |
+
+| Curve | Shape |
+| --- | --- |
+| Linear | y = m(x − c) + b |
+| Quadratic | y = m(x − c)^k + b, any exponent k; a fractional one mirrors below c so the curve stays continuous |
+| Logistic | y = 1 / (1 + e^(−m(x − c))) + b, an S-curve that switches around c |
+| Custom | A channel of a curve asset (`.curve`), drawn in the curve editor |
+
+Every curve has **Invert** (1 − y), so "low ammo is urgent" needs no second shape, and its output is clamped to 0..1.
+
+## Running a set
+
+Add a **Utility AI** component to an agent and pick its set. It shares the agent's behavior-tree or state-tree blackboard when the entity has one, so considerations read what perception and the trees write and the trees can branch on the winner. **Evaluation Interval Scale** makes one agent think faster or slower than the set says.
+
+To run utility inside a tree, add the **Run Utility** task to a behavior tree, or pick `RunUtility` as a state-tree state's task. It scores the set, writes the winner to its **Result Key** (the set's own key when empty) and runs the winner's action: the task is `Running` while that action runs and finishes with its result, and succeeds at once when the winner is selection-only. A state that runs it lasts while the winner's action does, so a state tree can hand a whole combat phase to utility and keep its transitions around it. Each agent's task keeps its own memory of momentum, cooldowns and enabled options across re-entries.
+
+## The evaluation budget
+
+Scoring every option of an agent is one **evaluation**. The world spends at most `ai.Utility.MaxEvaluationsPerFrame` (default 64) evaluations and `ai.Utility.BudgetMs` (default 0.5 ms) of game-thread time on them per frame, components and Run Utility tasks together. A due agent past the budget keeps running what it chose and is served first next frame: agents are taken longest-waiting first, so nobody starves.
+
+Crowd tiers set how often members think. A full-tier member evaluates at the set's interval, a bulk-tier member `ai.Utility.BulkIntervalScale` (default 4) times less often, and a particle-tier member never evaluates and keeps its last choice. `ai.Crowd.MaxFull` and `ai.Crowd.MaxBulk` decide who is in which tier, and the [Render Budget Governor](/docs/technology/render-budget-governor/) lowers them under game-thread load, so utility thinking scales down with the crowd. An agent of the [Simulation Lattice](/docs/gameplay/simulation-lattice-and-environmental-memory/) evaluates when its Decision channel is due, like the trees.
+
+The three variables are in the **Utility AI** section of **Project Settings › Engine › AI**.
+
+## Visual Scripting
+
+`MUtilityAIStatics` reaches an actor's utility AI, whether it comes from the component or a Run Utility task:
+
+| Node | Does |
+| --- | --- |
+| Get Utility Option | The name of the option the actor runs now |
+| Get Utility Score | An option's score from the last evaluation |
+| Set Utility Input | Writes the float blackboard key a Blackboard consideration reads |
+| Force Utility Reevaluate | Scores the options next tick, ignoring the interval (not the budget) |
+| Set Utility Option Enabled | Turns one option on or off for this actor |
+| Evaluate Utility Curve | Evaluates a Linear, Quadratic or Logistic curve, for a Visual Script consideration that shapes its own number |
+
+Author a custom consideration as a Visual Scripting function returning a number, and a custom action as a **Run Visual Script Task** option.
+
+## Debugging
+
+Select an agent in the [Gameplay Debugger](/docs/gameplay/gameplay-debugger/) during Play: the **AI: Utility** section lists the set, the chosen option with its score and how long it has held, the agent's evaluations and budget deferrals, the world's budget use last frame, and every option best first with each consideration's input and score, updated live. Every switch of option is also recorded in the AI [decision history](/docs/gameplay/ai/#decision-history) as a note from the agent.
+
+<Screenshot id="gameplay-utility-ai-debugger" alt="Play In Editor with the Gameplay Debugger open on a guard: the AI: Utility section shows Set Assets/AI/Guard.utility, Chosen Attack (0.62), seconds in choice, evaluations and deferrals, then the options best first (Attack, Retreat, Patrol) with each consideration's input and score" caption="Every option's score, and why, while the game runs." />
+
+## Related
+
+- [AI](/docs/gameplay/ai/) for blackboards, behavior trees and state trees
+- [AI crowds and director](/docs/gameplay/ai-crowds-and-director/)
+- [Gameplay Debugger](/docs/gameplay/gameplay-debugger/)

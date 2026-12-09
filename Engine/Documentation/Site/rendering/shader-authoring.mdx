@@ -1,0 +1,149 @@
+---
+title: Shader authoring
+description: Write your own shader code, from a Custom HLSL node and material functions to post-process materials and a Feature or Kit's HLSL, and know each one's limits.
+order: 27
+sources:
+  - Engine/Source/Gameplay/AssetSystem/Api/AssetSystem/Assets/MaterialGraph.h
+  - Engine/Source/Gameplay/AssetSystem/Api/AssetSystem/Assets/MaterialFunction.h
+  - Engine/Source/Gameplay/SceneRenderer/Api/Renderer/RenderPassExtension.h
+  - Engine/Source/Render/Renderer/Api/Renderer/MaterialShaderCompileService.h
+verifiedAt: 37c95f4067
+---
+
+You write shader code at four levels, and most games never need the last two. Pick the lowest level that does the job: the higher you go, the more of the renderer's contract you take on yourself.
+
+| Level | What you write | Where | Best for |
+|---|---|---|---|
+| Material graph | Nodes, no code | [Material Editor](/docs/rendering/materials/) | Almost every surface |
+| Custom HLSL node | The body of one function | A node inside a graph | A formula the nodes do not have |
+| Material function | A reusable sub-graph, possibly with Custom HLSL inside | `.matfunc` asset | A look you reuse across materials |
+| Post-process, decal and light-function materials | A graph in another domain | [Material domains](/docs/rendering/materials/#the-material-output-node) | Screen effects, projected surfaces, light patterns |
+| Feature or Kit shaders | Whole `.hlsl` files with vertex, pixel or compute entry points | A Feature or Kit's `Shaders/` folder | Your own passes and compute work |
+
+## Write a Custom HLSL node
+
+<Steps>
+<Step title="Add the node">
+In the Material Editor, open the node palette, expand **Utility** and click **Custom HLSL**, or search the palette for "Custom". It has four inputs and one output, all four-channel values.
+</Step>
+<Step title="Write the body">
+Select the node. In the details rail the **Code** field takes the body of the function the node becomes:
+
+```hlsl
+float4 MatCustom_<id>(float4 In0, float4 In1, float4 In2, float4 In3, FMaterialInputs In)
+```
+
+Write only the body, and end it with a `return`. For example, a soft pulse of the first input over time:
+
+```hlsl title="Code"
+float pulse = 0.5 + 0.5 * sin(In.Time * 3.0);
+return In0 * pulse;
+```
+
+Wire a color or a texture sample into **In0**. Everything the node needs from the mesh comes from `In`: `UV`, `Time`, `WorldNormal`, `ViewDir`, `WorldPosition` and `VertexColor`. An input pin you leave unwired reads zero.
+</Step>
+<Step title="Save and look">
+Saving the material starts its shader compile in the background; the viewport shows the folded look until the compiled shader arrives and then switches without a hitch (see [Compiling in the editor](/docs/rendering/materials/#compiling-in-the-editor)). A compile error is reported in the **Message Log** and as a notification, and the material keeps its folded look. The node always returns four channels; a **Mask** node picks one of them for a single-value pin.
+</Step>
+</Steps>
+
+### What a custom body can rely on
+
+- The code is compiled into the graph's evaluator, so it runs in every pass that draws the material: the G-Buffer, shadow, velocity and forward passes, and the meshlet passes where mesh shaders exist. Keep it cheap; the Stats page of the Material Editor and the **Shader Complexity** view show what it costs.
+- A Custom HLSL node **never constant-folds**. The folded fallback look, shown until the compiled shader lands, reads it as zero, and so does anything that depends on the fold.
+- A node inside the **World Position Offset** chain runs in the vertex stage. There, texture sampling is not available, and only `Time` and `WorldPosition` of `In` are live (`UV`, `ViewDir` and `WorldNormal` read zero). `WorldPosition` there is the vertex before the offset.
+- In a **Post Process** material there is no geometry: `VertexColor` reads white and the Scene Depth, Custom Depth and Custom Stencil nodes are available. In **Decal** and **Light Function** materials some nodes read white; check [Materials](/docs/rendering/materials/#the-material-output-node).
+- Screen-space derivatives (the **Ddx** and **Ddy** nodes) work in the pixel stage only and are not allowed in a World Position Offset chain.
+
+### Limits a graph has
+
+| Limit | Value | When you hit it |
+|---|---|---|
+| Unique textures per material | 8 | The ninth sample is flagged on its node: "More than 8 unique textures". Reuse a texture, pack channels, or use a texture array. |
+| Named parameter lanes | 64 | Vectors take a lane each and scalars pack four to a lane. The node is flagged when the block overflows. |
+| Static-switch permutations | `r.Material.MaxStaticPermutations`, default 32 | A graph with more switches than that fails to compile; each named Static Bool doubles the permutations. |
+
+Compile errors that the emitter can attribute to a node are drawn on that node in the graph, so you can click the red badge instead of reading the log.
+
+## Reuse code with a material function
+
+When two materials need the same Custom HLSL, move it into a material function instead of pasting it: see [Material functions](/docs/rendering/materials/#material-functions). A function is inlined into every caller, so editing it re-compiles every material that calls it, and it costs exactly what its nodes cost. Give its **Function Input** pins good names and defaults, because callers see them.
+
+## Post-process, decal and light-function materials
+
+These are ordinary graphs with a different **Domain** on the Output node (Surface, Post Process, Decal, Light Function, UI). The code rules above apply, with the domain's own inputs. The step-by-step for the most common one is [How to author a post process](/docs/rendering/how-to-author-a-post-process/); decals are on [Decals](/docs/rendering/decals/) and light functions on [Lights](/docs/rendering/lights/#cookies-and-light-functions).
+
+## Shaders in a Feature or Kit
+
+A Feature or Kit can ship `.hlsl` files for passes of its own. Put them in the Feature's `Shaders/` folder and map them in its `.Build.cs` as [Features and Kits](/docs/programming/features-and-kits/#shaders) describes:
+
+```csharp
+AddShaderSourceDirectoryMapping("/Feature/MyFeature", "Shaders");
+ShaderDirectories.Add("Shaders/Private");
+ShaderArchive = "MyFeatureShaders.meaf";
+```
+
+Inside those files:
+
+- **Include by virtual path**, never by `../`: `#include "/Engine/Public/MowoBindings.hlsli"` for the engine's headers and `/Feature/MyFeature/...` (or `/Kit/MyKit/...`) for your own. A file in the same folder is included by name.
+- **Entry points are fixed by stage**: `VSMain` (vertex), `PSMain` (pixel), `CSMain` (compute, in a `.comp.hlsl` file), `MSMain` and `ASMain` (mesh and task, in a `.mesh.hlsl` file).
+- **Use the binding macros**, not Vulkan attributes. `MowoBindings.hlsli` gives `MOWO_BINDING(binding, set)`, `MOWO_PUSH_CONSTANTS(Type, name)`, `MOWO_LOCATION(n)` and `MOWO_IMAGE_FORMAT("rgba16f")`, so one source compiles for SPIR-V (Vulkan), DXIL (Direct3D 12), DXBC (Direct3D 11) and Metal. Register `b13` is reserved for push constants.
+- **Matrices are row-major.** Declare `row_major float4x4` in constant buffers and push constants, and in any struct a constant buffer is declared as.
+- **Do not put `float3` in a `StructuredBuffer`**: it gets a 16-byte stride and packed 12-byte data reads sheared. Use a struct of three floats.
+- **Stay within 16 samplers per stage** for Direct3D 11.
+- **Passes render into the top-left of full-size targets** when the render scale is below 1. Remap UVs with `MowoRenderUV` or `MowoRenderUVClamped`.
+- Feature shaders keep their own blob keys (`Feature/MyFeature/...`), so a Feature cannot replace an engine shader.
+
+A fullscreen pass is a vertex shader that emits one triangle from `SV_VertexID`, and a pixel shader that samples the input. The renderer's own fullscreen passes are written this way:
+
+```hlsl title="Private/Desaturate.hlsl"
+#include "/Engine/Public/MowoBindings.hlsli"
+
+MOWO_BINDING(0, 0) Texture2D InputTexture : register(t0);
+MOWO_BINDING(1, 0) SamplerState InputSampler : register(s0);
+
+struct PushConstants {
+    float Amount;
+    float UVScaleX;
+    float UVScaleY;
+    float Pad;
+};
+MOWO_PUSH_CONSTANTS(PushConstants, pc);
+
+struct VSOutput {
+    float4 Position : SV_POSITION;
+    float2 TexCoord : TEXCOORD0;
+};
+
+VSOutput VSMain(uint vertexID : SV_VertexID) {
+    VSOutput output;
+    output.TexCoord = float2((vertexID << 1) & 2, vertexID & 2);
+    output.Position = float4(output.TexCoord * 2.0 - 1.0, 0.0, 1.0);
+    output.Position.y = -output.Position.y;
+    return output;
+}
+
+float4 PSMain(VSOutput input) : SV_TARGET {
+    float2 uv = MowoRenderUV(input.TexCoord, float2(pc.UVScaleX, pc.UVScaleY));
+    float3 color = InputTexture.SampleLevel(InputSampler, uv, 0).rgb;
+    float luma = dot(color, float3(0.2126, 0.7152, 0.0722));
+    return float4(lerp(color, luma.xxx, saturate(pc.Amount)), 1.0);
+}
+```
+
+To run such a shader as a frame pass, register it with the renderer at a fixed insertion point: [Extend the renderer](/docs/rendering/extending-the-renderer/).
+
+### Compile your shaders
+
+`mbt shaders --project MyGame/MyGame.mproject` compiles the project's material and Feature or Kit shaders into the shader archive; `mbt cook` and `mbt package` do it for you when you ship. In the editor you rarely run it by hand: [Build tool commands](/docs/build-tool/commands/) lists the options, and `mbt shaders --watch` recompiles an edited `.hlsl` and hot-reloads it into the running editor. The watcher writes SPIR-V, so launch the editor with `-vulkan` while you iterate on hand-written shaders. Material graphs compile on demand on every backend.
+
+<Callout type="note">
+Shipped games never compile shaders. A material's compiled evaluator is written next to the asset when you save it (`<name>.mat.material.hlsl`); commit those files so the cook can compile them into the game's archive. See [Cooking](/docs/rendering/materials/#cooking).
+</Callout>
+
+## Related
+
+- [Materials](/docs/rendering/materials/)
+- [Extend the renderer](/docs/rendering/extending-the-renderer/)
+- [GPU debugging](/docs/rendering/gpu-debugging/) for capturing a pass that misbehaves
+- [Features and Kits](/docs/programming/features-and-kits/)

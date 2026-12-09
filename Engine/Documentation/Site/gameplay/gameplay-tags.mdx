@@ -1,0 +1,130 @@
+---
+title: Gameplay tags
+description: "Hierarchical names for states, damage types, abilities and AI facts: how to declare them, how matching and containers work, and where tags show up in data."
+order: 38
+sources:
+  - Engine/Source/Core/Core/Api/Core/FGameplayTag.h
+  - Engine/Source/Core/Core/Api/Core/GameplayTagContainer.h
+  - Engine/Source/Gameplay/AssetSystem/Api/Gameplay/GameplayEffect.h
+  - Engine/Source/Simulation/AINavigation/Api/AINavigation/AITagsComponent.h
+verifiedAt: 37c95f4067
+---
+
+A gameplay tag is a dot-separated name such as `Status.Debuff.Stun`. Tags replace booleans, enums and magic strings for anything that other systems must ask about: "is this actor stunned", "which damage type was this", "what is this ability called". Because the names are hierarchical, one check can cover a whole family (`Status.Debuff` matches every debuff), and because a tag is interned it compares and hashes as fast as an integer.
+
+The ability system, damage types, status effects, AI tags and Visual Scripting data all use the same tag type, so a tag you declare once works everywhere. See [Abilities, health and damage](/docs/gameplay/abilities-and-damage/) and [Damage types and effects](/docs/gameplay/damage-types-and-effects/) for the systems that consume them.
+
+## The three types
+
+| Type | What it is |
+| --- | --- |
+| `FGameplayTag` | One tag. `FGameplayTag::Get("A.B.C")` interns the path; an empty path gives an invalid tag (`IsValid()` is false) |
+| `FGameplayTagContainer` | A set of tags that also remembers every parent of each tag it holds |
+| `FGameplayTagQuery` | An any / all / none test over tags, with nested expressions |
+
+<Source symbol="FGameplayTag" />
+
+### How matching works
+
+Matching is by ancestry, and the direction matters:
+
+```text
+"A.B"   .MatchesTag("A.B.C")  -> true    (A.B is an ancestor of A.B.C)
+"A.B.C" .MatchesTag("A.B.C")  -> true    (equal)
+"A.B.C" .MatchesTag("A.B")    -> false   (a specific tag does not match its parent)
+```
+
+`MatchesExact` compares for equality only. A container turns the same idea around, so you rarely call `MatchesTag` yourself: a container holding `Status.Debuff.Stun` answers true to `HasTag("Status")`, `HasTag("Status.Debuff")` and `HasTag("Status.Debuff.Stun")`. <Source symbol="FGameplayTagContainer" />
+
+| Container call | True when |
+| --- | --- |
+| `HasTag(tag)` | The container holds the tag or any tag below it |
+| `HasTagExact(tag)` | The container holds exactly that tag |
+| `HasAny(other)` / `HasAll(other)` | At least one / every tag of `other` passes `HasTag` |
+| `HasAnyExact(other)` / `HasAllExact(other)` | The same, with exact comparison |
+
+`AddTag`, `RemoveTag`, `AppendTags` and `Reset` change the set; `Num()` and `GetExplicitTags()` report only the tags you added, not the implied parents.
+
+### Queries
+
+A `FGameplayTagQuery` is how an effect, a door or an AI condition says "has any of these", "has all of these" or "has none of these". Build one with `MakeAny`, `MakeAll` or `MakeNone` from a container, or combine queries with `MakeAnyExpr`, `MakeAllExpr` and `MakeNoExpr`. `Matches(container)` evaluates it, and an empty query matches everything.
+
+```cpp title="TagQuery.cpp" wrap
+#include "Core/GameplayTagContainer.h"
+
+using namespace Mowo;
+
+FGameplayTagContainer owned;
+owned.AddTag(FGameplayTag::Get("Status.Debuff.Stun"));
+
+// Can act: not stunned and not dead.
+FGameplayTagContainer blockers;
+blockers.AddTag(FGameplayTag::Get("Status.Debuff.Stun"));
+blockers.AddTag(FGameplayTag::Get("State.Dead"));
+const FGameplayTagQuery canAct = FGameplayTagQuery::MakeNone(blockers);
+
+const bool allowed = canAct.Matches(owned);
+const bool hasAnyDebuff = owned.HasTag(FGameplayTag::Get("Status.Debuff"));
+```
+
+## Declare your tags
+
+Declare every tag a project uses so the engine can tell a real tag from a typo. Tags live in `Config/DefaultGameplayTags.ini` in your project, and the engine ships a base file for its own tags that the project file layers on top of. They are read when the project opens. <Source symbol="FGameplayTagRegistry" />
+
+```ini title="Config/DefaultGameplayTags.ini"
+[/Script/GameplayTags.GameplayTagsSettings]
++GameplayTagList=(Tag="Combat.Damage.Fire",DevComment="Burning damage")
++GameplayTagList=(Tag="Status.Debuff.Stun")
++GameplayTagRedirects=(OldTagName="Status.Stunned",NewTagName="Status.Debuff.Stun")
+```
+
+Declaring `Combat.Damage.Fire` also declares `Combat` and `Combat.Damage`. `DevComment` is shown next to the tag in the editor.
+
+### In the editor
+
+<Steps>
+<Step title="Open the page">
+Choose **Edit ▸ Project Settings**, then **Gameplay Tags** in the Project section. The page reads and writes `Config/DefaultGameplayTags.ini`, and says so at the bottom.
+</Step>
+<Step title="Add a tag">
+Under **Add a tag**, type the path in **Tag** (for example `Combat.Damage.Fire`) and an optional **Comment**, then press **Add Tag**. A path may use letters, digits, `_` and `-` in dot-separated, non-empty parts; anything else is refused with a notice and nothing changes. A tag that already exists is refused too.
+</Step>
+<Step title="Apply">
+Nothing is written until you press Apply. Additions and redirects work at once in the open editor.
+</Step>
+</Steps>
+
+The **Declared tags** list shows every tag with an editable comment. Ticking the box on a row removes that tag and every tag under it. A removed tag stays declared until the next start, which only weakens the typo report meanwhile.
+
+### Rename without breaking content
+
+Under **Rename a tag**, enter the old tag (or the parent of a branch) in **Rename** and the new spelling in **To**, then press **Rename Tag**. The rename moves every tag below it, refuses if a target already exists, and records a redirect. Assets and saved data that still name the old spelling keep resolving to the new tag, and the page lists the redirects under **Redirects**.
+
+## Picking a tag in the Details panel
+
+A property of type tag or tag container shows a dropdown in the Details panel. Open it and type to filter; tags appear as a tree. A single tag has a **None** row, and a container has a **Clear All** row. Choose from the declared list so a typo cannot slip in.
+
+## A typo is reported, not fatal
+
+Asking for an undeclared tag still returns a valid tag, so old content keeps loading. The registry records it, and `GetUndeclaredRequests()` lists every one. Check that list before you ship. If you see a tag you never meant to use, find the misspelling in your data and fix it, or declare the tag if it was intentional.
+
+## Where tags are used
+
+| Place | What the tags do |
+| --- | --- |
+| Ability system | An ability's identity tag, its cooldown tag, tags it blocks or cancels, and the tags the owner carries while it runs |
+| Gameplay effects | `grantedTags`, application and ongoing required or blocking tags, immunity tags, tags to remove, cue tags and set-by-caller magnitudes keyed by tag |
+| Damage | A damage type is identified by a tag; its impact and death cues are tags too |
+| Status effects | The `tags` list on a `.statuseffect` asset |
+| Actors | Every actor carries a list of tags (the **Tags** category in Details). `AddTag`, `RemoveTag`, `HasTag` (hierarchical) and `HasTagExact` change and test it. A kill objective in a quest matches a dead actor by it; see [How-to: make a quest](/docs/gameplay/how-to-make-a-quest/) <Source symbol="AActor" /> |
+| AI | `AITagsComponent` holds a container of tags on an entity, so a behavior can ask whether it is, say, `Faction.Guard` |
+| Game Features | Tags a Game Feature adds while active; see [Game Features](/docs/gameplay/game-features/) |
+
+<Source symbol="AITagsComponent" />
+
+## Tips
+
+- Name by category first, specifics last: `Status.Debuff.Stun`, not `Stun.Debuff.Status`. Queries on the parent should read naturally.
+- Prefer one tag per fact. If you find yourself parsing a tag's text, make it two tags.
+- Do not use a tag where a number is the real answer; effects carry magnitudes for that.
+- Tags replicate efficiently. Both ends of a session build the declared list from the same config, so each declared tag has a 16-bit index on the wire. Keep the config the same on the server and the clients.

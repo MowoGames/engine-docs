@@ -1,0 +1,222 @@
+---
+title: Mowo Adaptive World (MAW)
+description: Level of detail and visibility for large scenes. Meshes, proxies and materials pick a level by screen-space error, and objects pass seven visibility stages.
+order: 5
+status: partial
+sources:
+  - Engine/Source/Gameplay/SceneRenderer/Api/Renderer/AdaptiveWorld.h
+  - Engine/Source/Gameplay/SceneRenderer/Api/Renderer/ScreenSpaceError.h
+  - Engine/Source/Gameplay/SceneRenderer/Api/Renderer/LodCrossfade.h
+  - Engine/Source/Gameplay/AssetSystem/Api/AssetSystem/LODGroup.h
+  - Engine/Source/Gameplay/AssetSystem/Api/AssetSystem/Materials/MaterialFeatureTiers.h
+  - Engine/Source/Gameplay/SceneRenderer/Api/Renderer/ScalabilityTiers.h
+  - Engine/Source/Gameplay/Game/Api/Streaming/SectorProxy.h
+  - Engine/Source/Gameplay/Game/Api/Streaming/HlodSourceTracker.h
+  - Engine/Source/Gameplay/SceneRenderer/Api/Streaming/SectorProxyRenderer.h
+verifiedAt: f2764f487c
+---
+
+Mowo Adaptive World (MAW) chooses how much detail each object gets and what is skipped entirely. Level of detail and culling are standard techniques. MAW applies one rule to all of them: a level is good enough when its error, measured in pixels in the view that draws it, stays under one target. You set the target once, per quality tier. Meshes, distant proxies, terrain, foliage and material features all follow it, and [Mowo Render Budget Governor (MRBG)](/docs/technology/render-budget-governor/) can move it when the GPU is overloaded.
+
+<Callout type="warning">
+**Status.** Available now: screen-space error level picks with hysteresis for static and skinned meshes, distant proxies (several levels per cell), the foliage impostor handoff and Virtualized Geometry. Also available: terrain node selection on the same target, the seven visibility stages with per-view counts (the GPU-driven cull's included), material feature levels, a pixel-error target MRBG can move, the Adaptive World panel and the `maw` trace channel. In development: material graphs keep their own parallax and detail (their displacement and world-context response do step down like the standard material's), and proxies cooked before multi-level HLOD have one level until their cell is rebuilt. The `maw.` variables are on **Project Settings ▸ Engine ▸ More Geometry** (under Geometry), in its Adaptive World section; the proxy level ratios and the automatic rebuild are on **HLOD Tuning**.
+</Callout>
+
+## What you'll see in your game
+
+- **Walking down a street.** A building's mesh steps from its full level to a coarser one only when the coarser level would look the same to within the pixel target. A short dithered crossfade hides the switch, and a building on the boundary does not flicker.
+- **Looking across a valley.** Streamed-out cells draw one merged proxy mesh instead of their contents. Far cells step to a coarser proxy level by the same rule, so the horizon costs a few draws.
+- **Zooming in with a narrow field of view.** The same mesh keeps a finer level, because the error in pixels is larger. A high render resolution does the same. Foliage keeps its meshes out to a further distance before it swaps to impostors.
+- **A rain-soaked brick wall in the distance.** Parallax relief and surface displacement fall away once they are smaller than a pixel, so you stop paying for them where nobody can see them.
+
+## How it works
+
+### Screen-space error
+
+A level's error in pixels is its geometric error times the view's projection scale, divided by distance. The projection scale is half the rendered height times the projection's vertical focal term. Field of view, zoom, render scale and resolution therefore all count. An orthographic view drops the distance term: its error is the geometric error divided by the view's height in the world, times the rendered height in pixels. Meshes and terrain both use it, so zooming an orthographic view moves their levels and moving its camera does not.
+
+The importer and the HLOD cook measure each level's error while they simplify it. A mesh with measured errors picks the coarsest level whose error is under the target. One with no measured errors falls back to the coverage boundaries, which follow the same target.
+
+Hysteresis keeps a level from flickering at its boundary. A coarser level is entered only below target × (1 − band) and left only above target × (1 + band). One frame moves at most one level, and the dithered crossfade hides the switch.
+
+### Visibility stages
+
+Every object passes the same stages in the same order:
+
+1. **Residency:** its mesh is loaded.
+2. **Frustum:** its bounds are in view.
+3. **Bounds and distance:** inside its draw distance and above the small-object cull.
+4. **Occlusion:** not hidden behind last frame's depth.
+5. **LOD:** the level is picked.
+6. **Material features:** the material's feature level is picked.
+7. **Draw generation:** the draw is emitted.
+
+Each stage counts what entered it and what it rejected, per view. Occlusion is conservative: on a view's first frame and after a camera cut, last frame's depth describes another place, so every object passes.
+
+Under GPU-driven culling the CPU walk has no depth pyramid, so its occlusion stage passes everything and the cull compute repeats the tests on the GPU. Each view culled there counts its own stages, read back as many frames late as there are frames in flight:
+
+1. **CPU pre-decision:** draws the CPU walk already refused.
+2. **Frustum:** bounds outside the view.
+3. **Screen size:** bounds under two pixels across.
+4. **Occlusion, last frame's depth:** objects visible last frame, tested against last frame's depth pyramid. The ones that pass draw first.
+5. **Occlusion, this frame's depth:** what the first test rejected, plus what was not visible last frame, tested again once this frame's pyramid is built. What passes is drawn in the same frame.
+
+The stats also count the instanced members the main view's instance cull occluded.
+
+### Terrain
+
+Terrain picks its quadtree nodes by the same rule: a node is refined while its grid cell would span more pixels than the tolerance. In an orthographic view the cell's size in pixels does not depend on distance, so the pick is the same everywhere in the view and no node morphs. The tolerance follows the shared target, times `maw.Terrain.ErrorScale` (3 by default). A grid cell reads as facets only past a few pixels, so at the High target terrain keeps the 3 pixels it used before, and a governor step or a lower tier coarsens terrain with every mesh. Set `r.Terrain.ErrorPixels` to pin an absolute tolerance instead.
+
+### Material feature levels
+
+A material's optional features cost the same at any distance, but past some distance their effect is smaller than a pixel. MAW steps them off one at a time:
+
+| Level | What draws |
+|---|---|
+| Full | Everything |
+| Deformation | No parallax occlusion |
+| Weather | No parallax occlusion and no surface displacement |
+| Detail | As Weather, and the weather response draws dry |
+| Base | No parallax occlusion and no detail maps |
+
+Parallax goes when the relief it adds is shallower than `maw.MaterialFeatures.ParallaxPixels` on screen. The detail maps go when one detail tile is narrower than `maw.MaterialFeatures.DetailPixels`. Displacement and the weather response follow `mmi.DeformationPixels` and `mmi.WeatherPixels`; the levels are [Mowo Material Intelligence (MMI)](/docs/technology/material-intelligence/)'s feature sets. The same hysteresis applies, so a material does not flicker between levels. The finest level per quality tier comes from `mmi.QualityProfile`; by default, draws on the Low tier start at Deformation.
+
+### Distant proxies (HLOD)
+
+A streamed cell far from the camera draws one merged proxy mesh instead of its contents. The cook measures the proxy's error and adds up to two coarser levels, each simplified from the one before. A distant cell then steps down by the same screen-space rule as any mesh. The cell hands over to its proxy no nearer than `wp.HLOD.ResidentDistance`. If the proxy is coarse, the handover moves further out, to where the proxy's error falls under the target.
+
+Each proxy carries an id saved beside it in the manifest, kept when its cell is rebuilt. The renderer tracks the proxy's LOD and crossfade under that id. Proxies cooked before multi-level HLOD still load, with one level.
+
+### Foliage
+
+The foliage mesh-to-impostor handoff distance scales with the main view's screen-space error. A narrow field of view or a high resolution moves it out. The scale changes in quarter-octave steps, so a small zoom does not move every impostor.
+
+Collision level of detail is chosen by gameplay distance, never by what is drawn.
+
+## Set it up in the editor
+
+<Steps>
+<Step title="Choose the pixel-error target">
+The target follows the view distance quality tier: 2, 1.5, 1, 0.75 and 0.5 pixels from Low to Cinematic (`r.LOD.PixelError` -1). Set the tier on **Project Settings ▸ Engine ▸ Scalability**, or pin a fixed value with `r.LOD.PixelError`. A lower number keeps finer levels longer and costs more.
+</Step>
+<Step title="Import meshes with levels">
+Let the importer simplify meshes: it measures each level's error as it builds it. To pick how many levels and how far each is simplified, name an LOD group in the mesh's import settings (`lod_group`: SmallProp, LargeProp, Architecture, Foliage, HighDetail, Vehicle or Character), or set the ratios by hand. **Project Settings ▸ Engine ▸ Geometry**, section **Level of Detail**, holds the defaults: the LOD1 and LOD2 coverages and triangle ratios, and the crossfade time.
+
+<Screenshot id="technology-adaptive-world-geometry-settings" alt="Project Settings open on Engine > Geometry, scrolled to the LEVEL OF DETAIL section: Mesh LOD, LOD Crossfade Time, LOD1 and LOD2 Coverage, LOD1 and LOD2 Triangle Ratio" caption="The Level of Detail section of Project Settings ▸ Engine ▸ Geometry." />
+</Step>
+<Step title="Check the levels in the mesh editor">
+Open a static or skeletal mesh. Under **Levels of detail** each level lists its triangle count and where it switches ("from mesh error" when every level has a measured error, "tier default" otherwise).
+
+<Screenshot id="technology-adaptive-world-mesh-lods" alt="The Static Mesh editor with the Levels of detail list: LOD 0 source, LOD 1 and LOD 2 rows with triangle counts and subtitles reading switches below a coverage value, from mesh error" caption="Mesh levels and where they switch." />
+</Step>
+<Step title="Build distant proxies for a streamed level">
+Open the **World Partition** panel and run **Build HLOD**. The cook measures the proxy's error and adds up to two coarser levels. The handover distances are on **Project Settings ▸ Engine ▸ World Partition**, section **HLOD**: HLOD Resident Distance, HLOD Far Radius, HLOD Texture Atlas and Atlas Size.
+
+<Screenshot id="technology-adaptive-world-hlod-settings" alt="Project Settings open on Engine > World Partition, scrolled to the HLOD section: HLOD Proxies, HLOD Far Radius, HLOD Resident Distance, HLOD Texture Atlas, HLOD Atlas Size" caption="The HLOD section of Project Settings ▸ Engine ▸ World Partition." />
+</Step>
+<Step title="Tune terrain">
+On **Project Settings ▸ Engine ▸ Terrain**, **Screen Error Tolerance** pins an absolute tolerance in pixels (-1 follows the target) and **Error Scale** sets the tolerance as a multiple of the target (3 by default).
+</Step>
+<Step title="Open the Adaptive World panel and play">
+Open **Window ▸ Debug & Profiling ▸ Adaptive World**, press Play and look at the stage table.
+
+<Screenshot id="technology-adaptive-world-panel" alt="The Adaptive World panel during Play in a large level: pixel-error target and view rows, the visibility stages table with in, out and passed counts, the GPU-driven cull stages and the chosen levels" caption="The Adaptive World panel." />
+</Step>
+</Steps>
+
+## Inspect it while it runs
+
+Open **Window ▸ Debug & Profiling ▸ Adaptive World**. The panel shows:
+
+- the pixel-error target and the view it is measured in;
+- the GPU-driven cull's totals, when that path is on;
+- each visibility stage's in, out and passed counts for the main view;
+- below them, the GPU-driven cull's own stages for the main view, with the draws both of its phases drew;
+- how many draws chose each LOD and each material feature level;
+- for [Virtualized Geometry](/docs/rendering/virtual-geometry/#inspecting-it), the main view's clusters each test removed (scene captures and probes are counted apart, with every view's total on a row of its own), the clusters drawn per hierarchy level and, with streaming on, page residency, loads, evictions and the pages fetched ahead of the camera.
+
+With **Object Capture: On** (`maw.Debug.CaptureObjects`), the panel also lists per-object decisions: the chosen LOD, its error in pixels, the object's size on screen, its distance and its feature level. The largest objects on screen come first. `maw.Debug.MaxObjects` (256) is how many a view records.
+
+The **LOD View**, **Feature Level View** and **Cluster Level View** buttons switch the viewport to the LOD Coloration, Material Feature Level and Cluster LOD Levels [debug views](/docs/rendering/debug-views/). Material Feature Level colours each draw by its feature level with the LOD Coloration palette: Full as LOD 0, Detail as LOD 1 and Base as LOD 2.
+
+<Screenshot id="technology-adaptive-world-lod-view" alt="Game viewport with the LOD View button on: a street of buildings and props coloured by the LOD each draw chose, next to the Adaptive World panel's Chosen levels histogram" caption="The LOD Coloration debug view." />
+
+**Stale HLOD** lists the cells whose proxy was built from content that has since changed: a reimported mesh, or a level edit in that cell (the same cells the World Partition panel marks dirty). **Rebuild Stale HLOD** builds those cells' proxies only and leaves every other cell as it is. **Mark All Current** clears the list without rebuilding. The World Partition panel's dirty-cell rebuild takes them too.
+
+**Console:** `maw.Stats` logs the same numbers, and `maw.Reset` clears them.
+
+**Mowo Trace:** the `maw` channel records one event per visibility stage per published view, with the frame, the view, how many objects entered the stage and how many left it. A capture shows where each view shed its objects beside the frame it drew. Open the Channels view of the [Mowo Trace](/docs/technology/mowo-trace/) views and pick `maw`.
+
+<Screenshot id="technology-adaptive-world-trace" alt="The Mowo Trace Channels view with the maw channel picked: events per frame and the table of Frame, View, In, Out and Stage columns" caption="The maw channel in the Mowo Trace views." />
+
+## Visual Scripting
+
+No dedicated nodes. Adaptive World works on content and settings, and decides per view; there is nothing for a graph to call.
+
+## C++
+
+`ScreenSpaceError.h` converts a world-space error to pixels and back:
+
+```cpp title="ErrorInPixels.cpp" wrap
+#include <Renderer/ScreenSpaceError.h>
+
+Mowo::FSseView view = Mowo::FScreenSpaceError::Perspective(1.0472f, 1080.0f);
+float pixelsAt40m = Mowo::FScreenSpaceError::ErrorPixels(view, 0.05f, 40.0f);
+float distanceForOnePixel = Mowo::FScreenSpaceError::DistanceForError(view, 0.05f, 1.0f);
+```
+
+`FLodErrorPick::Pick` and `Step` in `LODGroup.h` choose a level from a mesh's measured errors and a target, with the hysteresis band. `FAdaptiveWorld::ResolveCurrentPixelErrorTarget()` returns the target in effect. `MaterialFeatureTiers.h` holds the feature levels and `AdaptiveWorld.h` the stage counts (`FAdaptiveWorld::Snapshot()` returns the last published view stats).
+
+Public headers: <Source path="Engine/Source/Gameplay/SceneRenderer/Api/Renderer/ScreenSpaceError.h" />, <Source path="Engine/Source/Gameplay/SceneRenderer/Api/Renderer/AdaptiveWorld.h" />, <Source path="Engine/Source/Gameplay/AssetSystem/Api/AssetSystem/LODGroup.h" /> and <Source path="Engine/Source/Gameplay/AssetSystem/Api/AssetSystem/Materials/MaterialFeatureTiers.h" />.
+
+## Settings reference
+
+| Setting (console variable) | Default | What it does |
+|---|---|---|
+| **Pixel Error** (`r.LOD.PixelError`) | −1 | The pixel-error target. −1 follows the view distance quality tier: 2, 1.5, 1, 0.75 and 0.5 pixels from Low to Cinematic. MRBG raises it under GPU overload. |
+| **Screen-Space Error LOD** (`maw.ScreenSpaceError`) | 1 | Picks levels by screen-space error. 0 uses the coverage boundaries alone. |
+| **Hysteresis Band** (`maw.LOD.HysteresisBand`) | 0.15 | Width of the enter and exit band, as a fraction of the target. |
+| **Material Feature Levels** (`maw.MaterialFeatures`) | 1 | Steps material features off. 0 keeps every feature on every draw. |
+| **Detail Threshold** (`maw.MaterialFeatures.DetailPixels`) | 4 | Detail tile width in pixels below which detail maps go. |
+| **Parallax Threshold** (`maw.MaterialFeatures.ParallaxPixels`) | 1 | Relief depth in pixels below which parallax goes. |
+| **Finest Feature Level** (`maw.MaterialFeatures.MinLevel`) | −1 | The finest feature level any draw may use: 0 Full, 1 Deformation, 2 Weather, 3 Detail, 4 Base. −1 follows `mmi.QualityProfile` at the quality tier. |
+| **Conservative Occlusion After Cut** (`maw.Occlusion.SkipAfterCut`) | 1 | Conservative occlusion on a first frame and after a camera cut. |
+| **Foliage Handoff by Screen Error** (`maw.Foliage.ScreenSpaceError`) | 1 | Scales the impostor handoff by screen-space error. |
+| **HLOD by Screen Error** (`maw.HLOD.ScreenSpaceError`) | 1 | Picks proxy levels and moves the proxy handover by screen-space error. |
+| **HLOD1 Triangle Ratio**, **Far Proxy Triangle Ratio** (`maw.HLOD.Level1Ratio`, `maw.HLOD.Level2Ratio`) | 0.25 | On HLOD Tuning. Triangles each coarser proxy level keeps from the one before. 0 cooks no coarser level. |
+| **Rebuild Stale HLOD Automatically** (`maw.HLOD.AutoRebuild`) | 0 | On HLOD Tuning. Editor: rebuilds stale proxies by itself, once edits pause for two seconds. |
+| **Error Scale** on the Terrain page (`maw.Terrain.ErrorScale`) | 3 | Terrain node tolerance as a multiple of the pixel-error target. |
+| **Screen Error Tolerance** on the Terrain page (`r.Terrain.ErrorPixels`) | −1 | A fixed terrain tolerance in pixels. −1 follows the target. |
+| **GPU Cull Counts** (`maw.Debug.GpuCullCounts`) | 0 | Reads the GPU-driven cull's stage counts back every frame. The panel turns it on while it is open. |
+
+Two more variables belong to the panel. **Capture Object Decisions** (`maw.Debug.CaptureObjects`, 0) records per-object decisions, and **Captured Objects** (`maw.Debug.MaxObjects`, 256) sets how many per view. The commands are `maw.Stats` and `maw.Reset`.
+
+The mesh switches also depend on the settings of **Project Settings ▸ Engine ▸ Geometry** (`r.MeshLOD`, `r.LODCrossfadeTime` 0.2 s, `r.LOD1Coverage`, `r.LOD2Coverage`). `r.MeshLODBias`, `r.MinScreenCoverage`, `r.OcclusionCull` and the `wp.HLOD.*` distances still apply. See [Large scenes](/docs/rendering/large-scenes/).
+
+## Performance and budgets
+
+- A coarser level draws fewer triangles, and a material without parallax or detail maps does less work per pixel. The pixel target is the one number that trades them against quality.
+- Every stage counts what it rejected, so the panel tells you whether time goes to drawing, or to objects that should have been culled earlier.
+- MRBG raises `r.LOD.PixelError` (0.5 to 4 px) under GPU overload, memory pressure and render-thread overload. It gives the value back when the frame has room, never past what you or the player set. A raised target coarsens meshes, proxies, terrain and material features together.
+- MMI's quality profile (`mmi.QualityProfile`) sets the finest material feature level per tier, and the governor's `mmi.MaterialQuality` moves that tier.
+- Occlusion is conservative on a view's first frame and after a camera cut, so a cut costs one frame of extra draws.
+
+## Limits and known issues
+
+- The parallax and detail-map levels apply to the standard material; a material graph keeps its own parallax and detail. A graph does step its displacement and its world-context response down.
+- Proxies cooked before multi-level HLOD have one level until the cell is rebuilt.
+- Collision level of detail is chosen by gameplay distance, never by what is drawn.
+- A mesh with no measured errors falls back to the coverage boundaries.
+- GPU-driven cull counts are read back as many frames late as there are frames in flight.
+
+## Related
+
+- [Mowo Material Intelligence](/docs/technology/material-intelligence/)
+- [Mowo Render Budget Governor](/docs/technology/render-budget-governor/)
+- [Mowo World Cells](/docs/technology/world-cells/)
+- [Mowo Predictive Streaming](/docs/technology/predictive-streaming/)
+- [Mowo Trace](/docs/technology/mowo-trace/)
+- [Large scenes](/docs/rendering/large-scenes/)
+- [Virtualized Geometry](/docs/rendering/virtual-geometry/)
+- [Quality tiers](/docs/rendering/quality-tiers/)
+- [Debug views](/docs/rendering/debug-views/)

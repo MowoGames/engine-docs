@@ -3,22 +3,49 @@ title: macOS signing and notarization
 sidebarTitle: macOS notarization
 description: Sign a macOS game with a Developer ID and the hardened runtime, notarize and staple it, and fix the usual rejections.
 order: 4
-verifiedAt: 6967790a0
+verifiedAt: 019b0167da
 ---
 
 A Mac only opens a downloaded game without a warning when the game is signed with an Apple **Developer ID** and **notarized** by Apple. `mbt package` does both when you give it a signing identity and a notarization profile. Without them it still signs the package ad hoc, so it runs on the Mac that built it, but Gatekeeper blocks it everywhere else, and the package log says so in one line.
 
+## What a macOS package looks like
+
+A macOS game package is one application bundle, `MyGame.app`, laid out the way macOS expects:
+
+```text
+MyGame/
+  MyGame.app/
+    Contents/
+      Info.plist
+      MacOS/MyGame                  the game
+      Frameworks/                   every library: the engine's, Steam's, the upscalers
+      Helpers/MyGameCrashReporter
+      Resources/
+        MyGame.Data/                Packs/, Config.meaf, Manifest.json
+        Legal/ThirdPartyNotices.txt
+        the .icns icon
+  Manifest.txt
+```
+
+The player opens `MyGame.app` directly; there is no launcher beside it. The game finds its libraries in `Contents/Frameworks` and its data in `Contents/Resources`, so the bundle can be moved anywhere, `/Applications` included. With `--installer`, the disk image carries this same `.app` with a link to Applications. A dedicated server package is not a bundle: it keeps the launcher at the root and its files in `MyGameServer.Data/`.
+
 ## What mbt package does on a Mac
 
-<Flow steps={["Stage binaries", "Embed content keys", "Sign inside out", "Verify", "Notarize and staple", "Module sign", "File manifest", "Disk image"]} highlight={2} caption="Signing runs after the last step that rewrites a binary and before anything that hashes one." />
+<Flow steps={["Stage binaries", "Sign libraries and helpers", "Data manifest", "Seal the app", "Verify", "Notarize and staple", "File manifest", "Disk image"]} highlight={3} caption="Libraries are signed before the data manifest hashes them; the app is sealed after it, so the seal covers the manifest." />
 
-1. **Every binary is signed, inside out.** The packager finds each Mach-O file in the package by its header, not its name, so extensionless helpers and vendor libraries count. It signs every loose library and executable first, then each `.app` bundle, deepest first. A bundle's own executable is signed with the bundle. Third-party libraries such as the Steam API are signed again with your identity, which is what lets the game load them under the hardened runtime.
-2. **A Developer ID signature gets the hardened runtime** (`codesign --options runtime`), a secure timestamp (`--timestamp`) and the entitlements below, all of which notarization requires. An ad hoc signature is bare: no hardened runtime, no timestamp, no entitlements.
-3. **Each item is verified** with `codesign --verify --strict`, and each bundle with `--deep --strict`. A failure stops the package: a binary whose signature does not match its pages is killed at launch on Apple silicon.
-4. **The code is notarized.** With a notarization profile, the packager zips the signed binaries (never your content archives, which can be gigabytes), submits them with `xcrun notarytool submit --wait`, staples the ticket to the game's `.app` with `xcrun stapler staple`, and checks it with `spctl --assess --type execute`. Loose binaries cannot hold a ticket; Gatekeeper fetches theirs from Apple the first time they run.
-5. With `--installer`, the `.dmg`'s app is sealed with the same identity, the `.dmg` is signed, notarized and stapled too, and checked with `spctl --assess --type open`.
+1. **Every library and helper is signed first.** The packager finds each Mach-O file in the package by its header, not its name, so extensionless helpers and vendor libraries count. Third-party libraries such as the Steam API are signed again with your identity, which is what lets the game load them under the hardened runtime.
+2. **The game's data manifest is written next** (`Manifest.json`): it lists every pack and every library in `Frameworks` and `Helpers` with its hash, so it must see their signed bytes.
+3. **The `.app` is sealed last.** `codesign` signs the game executable with the app and records a hash of every file in the bundle, the data manifest and the notices included. Change any file afterwards and Gatekeeper refuses the app.
+4. **A Developer ID signature gets the hardened runtime** (`codesign --options runtime`), a secure timestamp (`--timestamp`) and the entitlements below, all of which notarization requires. The game and the crash reporter get the same entitlements. An ad hoc signature is bare: no hardened runtime, no timestamp, no entitlements.
+5. **Each item is verified** with `codesign --verify --strict`, and the app with `--deep --strict`. A failure stops the package: a binary whose signature does not match its pages is killed at launch on Apple silicon.
+6. **The app is notarized.** With a notarization profile, the packager zips the sealed app, submits it with `xcrun notarytool submit --wait`, staples the ticket to the `.app` with `xcrun stapler staple`, and checks it with `spctl --assess --type execute`.
+7. With `--installer`, the sealed app is copied into the disk image and checked again, and the `.dmg` is signed, notarized and stapled too, then checked with `spctl --assess --type open`.
 
-Signing runs before the game's module signatures (`Manifest.json`) and the file manifest, because both hash the signed bytes. Those steps only add files beside the libraries, never inside the `.app`, and the packager checks every bundle's seal again after them. A package whose bundle no longer verifies fails there instead of reaching a player's Mac.
+Packaging for macOS from Windows or Linux stages the same `.app` but cannot sign it. The log says so, and Apple silicon runs no unsigned code, so package release builds on a Mac.
+
+<Callout type="warning">
+The bundle layout above has not been checked on a Mac yet. Before you ship, confirm on a Mac that `codesign --verify --deep --strict` accepts the app, that notarization succeeds and the ticket staples, that the game launches from `/Applications`, and that a crash opens the crash reporter. The commands are under [Check a package yourself](#check-a-package-yourself).
+</Callout>
 
 ## Entitlements
 
@@ -90,11 +117,13 @@ A notarized package logs `Notarized: MyGame.app stapled, Gatekeeper accepts it`.
 ## Check a package yourself
 
 ```bash
-codesign --verify --deep --strict --verbose=2 MyGame/Binaries/osx-arm64/MyGame.app
-codesign --display --entitlements - MyGame/Binaries/osx-arm64/MyGame
-spctl --assess --type execute -vv MyGame/Binaries/osx-arm64/MyGame.app
-xcrun stapler validate MyGame/Binaries/osx-arm64/MyGame.app
+codesign --verify --deep --strict --verbose=2 MyGame/MyGame.app
+codesign --display --entitlements - MyGame/MyGame.app
+spctl --assess --type execute -vv MyGame/MyGame.app
+xcrun stapler validate MyGame/MyGame.app
 ```
+
+Then copy `MyGame.app` into `/Applications`, open it from there, and check that the game starts.
 
 `spctl` answers `accepted, source=Notarized Developer ID` for a notarized app, and `rejected` for an ad hoc one.
 

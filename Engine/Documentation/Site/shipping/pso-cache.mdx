@@ -6,7 +6,7 @@ order: 8
 sources:
   - Engine/Source/RHI/RHI/Api/RHI/PsoCache.h
   - Engine/Source/Core/Core/Api/Core/ProjectLayout.h
-verifiedAt: 6967790a0
+verifiedAt: f3bc504f6
 ---
 
 The first time a GPU driver sees a pipeline, it compiles the shader bytecode into the GPU's own instruction set. If that happens during play, the player sees a hitch. A **bundled PSO cache** moves that work to startup: development runs record which pipelines the game creates, the result ships with the package, and the packaged game creates every recorded pipeline before its first frame.
@@ -17,7 +17,7 @@ The cache stores backend-independent descriptions of each pipeline (shader ident
 
 <Flow steps={["Record or gather", "Promote to Config/", "Commit", "mbt package ships it", "Prewarm at startup"]} highlight={1} caption="A recording is per developer; the copy in Config/ is what every build ships." />
 
-1. **Record.** Every pipeline a development build creates is added to `.Mowo/Saved/PsoCache/PsoCache.mdfb` in your project, deduplicated by content. The file grows across sessions, so playing more of the game records more coverage. Recording is on by default whenever a project is open in a build that is not `release` or `profile`.
+1. **Record.** Every pipeline a development build creates is added to `.Mowo/Saved/PsoCache/PsoCache.mdfb` in your project, deduplicated by content. The file grows across sessions, so playing more of the game records more coverage. It is written while the editor or game runs, not only at a clean exit: a background save starts once 64 new pipelines have been recorded or 60 seconds have passed since the last one, and again when you save the project or ask the editor to close. Each write goes through a temporary file and a rename, so a crash or a killed process never leaves a half-written recording. Recording is on by default whenever a project is open in a build that is not `release` or `profile`.
 2. **Promote.** A deliberate step copies the recording to `Config/PsoCache.mdfb` <Source path="Engine/Source/Core/Core/Api/Core/ProjectLayout.h" />. `.Mowo/Saved/` is per developer and ignored by git; `Config/` is committed. So what a build ships is a choice someone made, not whichever machine last played the game.
 3. **Ship.** `mbt package` copies `Config/PsoCache.mdfb` into the package as `<Game>.Data/PsoCache.mdfb`. Server packages skip it, because they create no pipelines.
 4. **Prewarm.** After the level loads and before the scene renderer builds its pipelines, the packaged game creates every recorded pipeline in parallel on the job workers. The window keeps presenting its startup frame meanwhile, and the log records `[Runtime] PSO prewarm: N pipelines in M ms`.
@@ -64,22 +64,79 @@ A recording covers only what somebody played. A material used only by a skinned 
 
 Before packaging, it runs a `dev` or `debug` `MowoGame` over your project. The game loads every material the asset registry knows and starts every pipeline variant each one can need: static, skinned, instanced, meshlet, shadow, velocity and forward, plus the decal variant of each material a decal in your levels uses. The records merge into the committed `Config/PsoCache.mdfb`. It needs a GPU and a `dev` or `debug` `MowoGame` build. Commit the result.
 
+## Ship a warm cache with the editor and the templates
+
+The installed editor starts warm the same way a package does. `mbt pso-bundle` merges recordings into two kinds of committed bundle:
+
+- the editor's own pipelines, `Engine/Config/PsoBundle/Editor.mdfb`, built from the recording of a session in the test project and any file passed with `--from`;
+- one per template, `Templates/TP_*/Config/PsoCache.mdfb`, built from the recording made while that template was open, files passed as `--template-from TP_Name=<recording>`, and with `--gather` the pipeline variants of every material in the template.
+
+```powershell
+./mbt.cmd pso-bundle --from D:/rec/EditorSession.mdfb --template-from TP_ThirdPerson=D:/rec/ThirdPerson.mdfb
+```
+
+Running it again only grows the bundles: records merge into what is already committed and are deduplicated by their text. A recording from an older record format is skipped and reported. `mbt package-editor` stages `Engine/Config` and `Templates` as they are, so recording, `mbt pso-bundle` and committing is the whole build step. A project created from a template inherits that template's `Config/PsoCache.mdfb`, so its first start already compiles the pipelines that template needs.
+
+A development run and the editor prewarm from their own recording, the editor bundle and the project's `Config/PsoCache.mdfb` together, each pipeline once. With no recording yet, the bundles alone are enough to start from. The splash shows "Compiling pipelines done / total" while the editor waits for them.
+
 ## Console variables
 
 | Variable | Default | Meaning |
 |---|---|---|
 | `r.PSOCache.Record` | `-1` | `-1` records automatically when a project is open in a build that is not `release` or `profile`; `0` off; `1` on |
+| `r.PSOCache.AutoSaveTime` | `60` | Seconds after which new records are saved in the background while the program runs; `0` saves only at project save and exit |
+| `r.PSOCache.AutoSaveRecords` | `64` | New records that start a background save before the time is up; `0` uses the time only |
 | `r.PSOCache.Prewarm` | `1` | Prewarm from the bundled cache at game startup |
-| `r.PSOCache.PrewarmParallel` | `1` | Load the recorded shaders and create the pipelines across the job system's workers; `0` does one record at a time |
+| `r.PSOCache.PrewarmParallel` | `1` | Load the recorded shaders and create the pipelines across half of the job system's workers; `0` does one record at a time |
+| `r.PSOCache.EditorInitWaitMs` | `1500` | Milliseconds the editor's startup waits for its prewarm before showing the window; the rest compiles in the background. `0` does not wait, `-1` waits for all |
 | `r.PSOCache.NonBlockingBind` | `1` | A draw that can do without a pipeline for a frame skips it while the pipeline compiles, instead of stalling the frame |
 | `r.PSOCache.LogMisses` | `1` | Log each pipeline's first miss by name, so a pipeline missing from the cache shows in the log of a tested build; `0` counts only |
 | `r.PSOPrecache.OnRegister` | `1` | Start compiling the pipelines a mesh component will draw with the first time it is submitted, before it reaches the screen |
+| `r.PSOPrecache.BudgetMs` | `1.5` | Milliseconds per frame the material precache queue may spend starting compiles; `0` drains it at once |
+| `r.PSOPrecache.LoadAllVariants` | `1` | A graph material that finishes loading also queues its skinned, shadow-caster and velocity variants and both translucent paths, not only the static and instanced ones |
+| `r.PSOPrecache.SkipDrawIfNotReady` | `-1` | A draw whose material pipeline is still compiling: `1` skips it, `0` draws it with the default pipeline, `-1` skips in a packaged game and uses the default pipeline in the editor |
+| `r.PSOCache.SodbCapture` | `0` | D3D12 only: capture a State Object Database next to the recording (see below) |
+| `r.Vulkan.PipelineFastLink` | `1` | Vulkan: link a graphics pipeline from pipeline-library parts first so it draws at once, then swap in the optimized link |
 
 See the [console variables reference](/docs/reference/console-variables/).
 
+## Precompiling materials as they load
+
+Every graph material that finishes loading is queued once per distinct pipeline state (its graph, blend, cull and variant kind), and the renderer starts those compiles before the first mesh wearing the material is drawn: static and instanced variants at load, skinned ones when a skinned mesh with the material is submitted, and a translucent's forward pipeline for the OIT mode in force. The queue never drops a request; it is drained under `r.PSOPrecache.BudgetMs` per frame (default 1.5 ms, 0 = all at once), and a loading screen can drain it with a larger budget on its own frames so a level's pipelines are building while it loads. Terrain-splat and foliage-wind materials draw through fixed pipelines and have no graph variants to precompile.
+
+### What a load queues
+
+When a graph material finishes loading, the renderer queues every pipeline it can need, once per distinct state: the GBuffer pipeline for static, skinned and instanced meshes (and the mesh-shading variants), the shadow casters of an alpha-masked or displaced material, the velocity pass, and for a translucent material the forward pipeline for the blend-mode path and for the OIT path. Compiles start in the order the queue holds them, under `r.PSOPrecache.BudgetMs`, and the log counts them as they finish.
+
+### A draw whose pipeline is not ready
+
+A draw that reaches a material pipeline still being compiled does not stall the frame. In a packaged game it is skipped until the pipeline is ready, so nothing flashes in with the wrong look; in the editor it draws with the default pipeline instead, so an author sees the object while it compiles (`r.PSOPrecache.SkipDrawIfNotReady`). Each skipped draw is counted (`SceneRenderer::GetSkippedNotReadyDrawCount()`), and the log names each material once the first time one of its draws is skipped. Skipping applies to the classic raster path; mesh-shading draws are not skipped. A material whose shader was never built is not skipped either: it keeps drawing with the default pipeline.
+
+## Driver caches
+
+The driver's own pipeline cache is kept per GPU **and driver version**, so an update never feeds the driver a blob from its predecessor.
+
+- **Vulkan** saves the `VkPipelineCache` in the user cache folder with a header naming the vendor, device, driver version and the device's `pipelineCacheUUID`, and a hash of the contents. At startup the file is checked against the running device before the driver sees it; a file from another driver or GPU, a torn write or an older engine format is deleted and the cache starts empty. The log says why.
+- **D3D12** names the pipeline library file by the adapter's vendor, device, board and revision, the driver version and the engine's pipeline format, and wraps it in the same checked header. A driver update starts a new file and deletes the old ones for that adapter. The adapter LUID is not part of the key: Windows assigns a new one at every boot, so keying on it would throw the library away at each start.
+
+### Fast link on Vulkan
+
+On a device that supports `VK_EXT_graphics_pipeline_library` with fast linking, a graphics pipeline is built from four parts (vertex input, pre-rasterization, fragment shader and fragment output) and linked without optimization, which takes microseconds once the parts exist, so the first draw does not wait for a full compile. The optimized link is built on a worker and replaces the fast-linked pipeline when it finishes; draws already recorded keep using the old one until the GPU is done with it. Pipelines that use mesh or task shaders, tile-local reads, or are created synchronously keep the whole compile, and so does any device without the extension; `r.Vulkan.PipelineFastLink 0` turns it off.
+
+## Advanced Shader Delivery
+
+Windows can precompile a game's pipelines for the player's GPU at install time when the game ships a State Object Database (SODB) with its Microsoft Store package. The engine produces the database; the remaining steps belong to whoever publishes the game:
+
+1. Run the game on D3D12 with `r.PSOCache.SodbCapture 1` (for example `--cvar r.PSOCache.SodbCapture=1` in a development build) and play through the content. The runtime captures every pipeline the device creates into `.Mowo/Saved/PsoCache/PsoCache.sodb`, and the file is finished when the game exits.
+2. Feed that file to Microsoft's Advanced Shader Delivery tooling to produce the per-GPU shader packages, and submit them with the game. The engine does not run that step and does not bundle the tool.
+
+The capture needs a D3D12 runtime that offers the capture object (the bundled Agility SDK does; the log says when a machine does not) and is read when the device is created. The engine's own bundle (`PsoCache.mdfb`) is unaffected and remains what the game prewarms from.
+
 ## Where the game looks for the cache
 
-The packaged game looks for `PsoCache.mdfb` in its `<Game>.Data` folder first, then `Cache/PsoCache.mdfb` relative to the working directory, then the older `PsoCache/PsoCache.mdfb`. A development run of the player without a bundled cache prewarms from the project's own `.Mowo/Saved/` recording instead.
+The packaged game looks for `PsoCache.mdfb` in its `<Game>.Data` folder first, then `Cache/PsoCache.mdfb` relative to the working directory, then the older `PsoCache/PsoCache.mdfb`. A development run of the player without a bundled cache prewarms from the project's own `.Mowo/Saved/` recording instead. When both exist, the bundled cache and the project's recording are merged and each pipeline is created once.
+
+The editor prewarms from the same sources while it starts: the engine's own pipelines build on a worker as soon as the graphics device exists, the pipelines of your materials as soon as the project is open and its material shader cache is mounted, and the splash waits for both before the window is revealed.
 
 ## Test a first launch
 
@@ -90,7 +147,7 @@ On D3D12 the engine also keeps a pipeline library per GPU model in your user cac
 ## Notes
 
 - The record format is versioned. A file with an unknown version is skipped as a whole rather than misread, and a change to the engine's pipeline layouts raises the version, so an old cache is ignored rather than prewarming pipelines nothing uses. Record or gather again after such an engine update. Each graphics pipeline record also keeps the depth format, sample count and swap-chain flag of its render target, so prewarm builds the pipelines the renderer uses for its targets, including the ones that draw with depth.
-- A recorded pipeline whose shader no longer exists, or whose vertex layout no longer matches, is skipped at prewarm, and the log counts the stale records.
+- A recorded pipeline whose shader no longer exists, or whose vertex layout no longer matches, is skipped at prewarm, and the log counts the stale records. The mark is kept per graphics API in the recording: a pipeline Vulkan refused stays in the file and is still prewarmed on D3D12, and the next run on Vulkan skips it. A pipeline the renderer later builds successfully from the same description clears the mark.
 
 ## Misses
 

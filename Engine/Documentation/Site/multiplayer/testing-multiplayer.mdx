@@ -1,0 +1,103 @@
+---
+title: Testing multiplayer
+description: "Test a networked game on one machine: multiplayer Play in Editor, standalone host and client processes, a degraded network and what to check before shipping."
+order: 20
+sources:
+  - Engine/Source/Network/Networking/Api/Networking/Session/FNetSession.h
+  - Engine/Source/Network/Networking/Api/Networking/NetSimulation.h
+  - Engine/Documentation/Generated/console.json
+verifiedAt: 38383f8f57
+---
+
+Most multiplayer bugs come from machines that disagree, and you can reproduce that on one computer. Mowo can start a real server and several real clients on your machine and connect them over loopback, with no fake network layer in between. This page is the workflow: run a session, break the network on purpose, find the bug, then check the cases a loopback test cannot reach.
+
+## Run a session in the editor
+
+<Steps>
+<Step title="Save the level">
+The server and extra clients load the level from disk, not from the editor's memory. If the level has unsaved changes, **Play As Client** asks "Save Before Playing As Client?" with **Cancel** and **Save and Play**. An unsaved new level with no file refuses to start and tells you to save it first.
+</Step>
+<Step title="Choose the number of clients">
+Open the **Play** dropdown in the toolbar and pick **Multiplayer Clients**: 1 to 4. `1 (viewport only)` runs the editor's viewport as the only client.
+</Step>
+<Step title="Choose the net mode">
+Under **Net Mode**, pick **Dedicated Server** (a headless `MowoServer` process owns the world) or **Listen Server (viewport hosts)** (the editor's own play world is the host, like a shipped co-op game). Test both if your game ships as co-op and also offers dedicated hosting.
+</Step>
+<Step title="Choose where clients draw">
+Under **Client Windows**, **Inside the Editor** puts extra clients in floating windows within the editor, **Separate Windows** gives each its own OS window.
+</Step>
+<Step title="Start">
+Choose **Play As Client**. The editor picks a free loopback UDP port, starts the processes and connects. A **PIE Session** tab opens and lists each child process with its log.
+</Step>
+</Steps>
+
+<Screenshot id="multiplayer-pie-session-tab" alt="The editor during Play As Client with two clients: the viewport playing, one floating client window with its tab strip, and the PIE Session tab listing the server and client processes." caption="A two-client session." />
+
+The details of each choice are on [Play in Editor](/docs/editor/play-in-editor/#multiplayer-sessions). Things worth knowing when you test:
+
+- **Extra clients are `MowoGame` processes** and a dedicated server is a `MowoServer` process. Both must be built and sit next to the editor executable. If one is missing the session does not start and a notification and the Message Log name it.
+- **The server runs at 60 Hz** in a Play As Client session (the editor starts it with `--tickrate 60`) and with the game mode of your project settings.
+- **The editor retries the connection** to a dedicated server while it starts up, up to 20 attempts, because a headless server can take a moment to bind its port. If the server process exits mid-session, a notification says so; open the PIE Session tab for its log.
+- **Content edits follow the session.** While a session runs the editor watches `Assets/`; a changed Visual Scripting class or material is reloaded in every client.
+- **Stopping Play** disconnects the viewport and ends every child process.
+
+## A pass worth doing on every change
+
+Do these in order. Each one finds a class of bug the previous cannot.
+
+1. **Two clients, clean network.** Walk both around, interact with every replicated object, and watch each client's view of the other. A bug here is a replication bug: a field not marked `MREPLICATED`, an RPC called on the wrong side, a missing owner.
+2. **A late joiner.** Start with one client, change the world (open a door, kill an enemy), then let a second client join. Late joiners get a full spawn and every field in full, so a state that lives only in an event you sent earlier is gone. This catches state kept in RPCs instead of in replicated fields.
+3. **A bad network.** Set the simulation sliders on the **Bandwidth** tab of [Network Debug](/docs/multiplayer/network-debugging/#make-a-bad-network-on-purpose) to 100 ms latency, 25 ms jitter and 3 % loss. Prediction, interpolation and acknowledgements only matter here. A pawn that rubber-bands under these settings will rubber-band on a real connection.
+4. **A leaver and a rejoiner.** Close a client window, then connect again. The host holds a dropped player's slot for `net.rejoin_grace_seconds` (60). See [Sessions and hosting](/docs/multiplayer/sessions-and-hosting/#rejoin-after-a-drop).
+5. **The budget.** Fill the level with the objects of a real match and read the **Budget** row on the Actors tab. See [Bandwidth and relevancy](/docs/multiplayer/bandwidth-and-relevancy/).
+
+<Callout type="note">
+The network simulation sliders set the editor process only. The server and extra clients are separate processes that keep their own settings. To shape their link, run the processes by hand as described next.
+</Callout>
+
+## Run processes by hand
+
+Run a session from the command line when you need a process the editor does not start for you: one with its own `--cvar` values, a different machine, or a packaged build.
+
+```powershell
+MowoServer.exe --project=MyGame.mproject --map=Assets/Maps/Level01.mmap --port=7777 --maxclients=4 --cvar=net.sim.latency=60
+MowoGame.exe --project=MyGame.mproject --connect=127.0.0.1:7777 --player-name=Alice
+MowoGame.exe --project=MyGame.mproject --connect=127.0.0.1:7777 --player-name=Bob --cvar=net.sim.loss=2
+```
+
+For a listen-server session, host from one `MowoGame` process and connect from the others:
+
+```powershell
+MowoGame.exe --project=MyGame.mproject --host-session --player-name=Alice
+MowoGame.exe --project=MyGame.mproject --connect=127.0.0.1:7777#KEY --player-name=Bob
+```
+
+The host prints its join key; pass it after `#`. On loopback the key is empty and the plain address works. All flags are in [Sessions and hosting](/docs/multiplayer/sessions-and-hosting/#run-a-co-op-session-from-the-command-line) and [Dedicated server](/docs/multiplayer/dedicated-server/#build-and-run).
+
+## What loopback cannot tell you
+
+Your own machine does not exercise these. Test them with a second computer before you ship.
+
+- **A real NAT or a firewall.** Direct joins from another machine need the host's UDP port to be reachable. A Steam relay session does not.
+- **The encrypted handshake across a real address.** Loopback joins need no key. A join from another machine does; see [Transport and encryption](/docs/multiplayer/transport-and-encryption/).
+- **A different build.** A client whose content build or DLC set differs from the host's is refused with `ContentMismatch`. Editor and Play in Editor sessions report the build id `dev` and always match, so this only shows up in packaged builds. See the note in [Sessions and hosting](/docs/multiplayer/sessions-and-hosting/#session-state).
+- **A different protocol or component schema.** A host that runs a different replication protocol or replicated component set refuses the client with `ProtocolMismatch`. It only appears when the two builds differ.
+- **Platform services.** Steam lobbies, invites and Discord need the real client and a real account; see [Online platforms](/docs/multiplayer/online-platforms/).
+
+## When something is wrong
+
+| Symptom | First check |
+|---|---|
+| The session does not start | The Message Log: a missing `MowoServer` or `MowoGame` next to the editor, or an unsaved level |
+| A client never connects | The PIE Session tab for the server's log; a server that loaded a different set of gameplay features has a different replicated component set, and the packets of the two sides are dropped |
+| A client connects and then sees nothing | **Network Debug ▸ Actors**: Relevancy and Budget |
+| A server RPC does nothing | **Network Debug ▸ RPCs** |
+| It works inside the editor and fails in a package | The build id, the content set, and whether the packaged project's `platform.*` settings differ from the editor's |
+
+See [Network debugging](/docs/multiplayer/network-debugging/) for each tab and for recording a session to scrub afterwards.
+
+## Related
+
+- [Listen server](/docs/multiplayer/listen-server/) and [Dedicated server](/docs/multiplayer/dedicated-server/), the two ways to host.
+- [How-to: a replicated actor](/docs/multiplayer/how-to-replicated-actor/) for something to test.
+- [Prediction and lag compensation](/docs/multiplayer/prediction-and-lag-compensation/) for what a bad network should feel like once tuned.

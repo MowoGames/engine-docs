@@ -7,14 +7,24 @@ sources:
   - Engine/Source/Gameplay/Game/Api/Rollback/RewindSystem.h
   - Engine/Source/Gameplay/Game/Api/Game/MRewindStatics.h
   - Engine/Source/Simulation/ECS/Api/ECS/World.h
-verifiedAt: 6967790a0
+verifiedAt: 37c95f4067
 ---
 
 Time rewind turns "undo the last few seconds" into a mechanic, like Braid or Prince of Persia. It captures the whole ECS world and the physics scene at a fixed rate and can restore any captured moment. It shares its save and restore with rollback netcode; see [Multiplayer](/docs/multiplayer/).
 
+## How it works
+
+<Flow steps={["Capture the world 10 times a second", "Keep the last 10 seconds in a ring", "A rewind is requested", "At the top of the next frame the world is restored", "That moment is the present"]} highlight={3} caption="The defaults. Window, rate and memory are settings." />
+
+The play session owns a ring of saved states. Every `1 / captureHz` seconds the system saves the ECS world and the physics scene into it, and it drops the oldest state when the ring is older than the window or larger than the memory budget. <Source symbol="FRewindBuffer" />
+
+A rewind lands on a captured moment, not between two: the newest capture at least as old as you asked for, or the oldest one when the buffer holds less. That moment becomes the present and the captures after it are dropped, so a second rewind goes further back from there. Playing on with the same inputs retraces the same history exactly.
+
+A rewind is requested during a frame and applied at the start of the next update, never in the middle of a system that is still iterating the world. <Source symbol="FRewindSystem" />
+
 ## Turn it on
 
-Set it up in **Project Settings › Engine › Gameplay › Time Rewind**. The page shows a live estimate of the memory the open level needs. <Source symbol="FRewindSystem" />
+Set it up in **Project Settings › Engine › Gameplay › Time Rewind**. The page shows a live estimate of the memory the open level needs.
 
 | Console variable | Default | Effect |
 | --- | --- | --- |
@@ -22,6 +32,12 @@ Set it up in **Project Settings › Engine › Gameplay › Time Rewind**. The p
 | `game.Rewind.Seconds` | 10 | How far back a rewind can go |
 | `game.Rewind.CaptureHz` | 10 | Moments captured per second; a rewind lands on one of them |
 | `game.Rewind.BudgetMB` | 64 | Memory the buffer may hold; past it the oldest moments go first, so a heavy level gets a shorter window |
+
+### Choosing the numbers
+
+- **Window.** Set `game.Rewind.Seconds` to the longest rewind your design lets the player do, and no more. The buffer holds that many seconds only if it fits the budget.
+- **Capture rate.** A higher `game.Rewind.CaptureHz` makes the landing point closer to what you asked for, and a smooth scrub possible, at the cost of memory in proportion. At 10 Hz a rewind can overshoot by up to a tenth of a second.
+- **Budget.** Memory is the real limit in a busy level, because every capture is a full copy of the world. Check `GetRewindAvailableSeconds()` and `GetRewindMemoryMB()` while you play a heavy scene: if the available seconds fall short of `game.Rewind.Seconds`, the budget is what is cutting the window. Raise `game.Rewind.BudgetMB` or lower the capture rate.
 
 ## Rewind
 
@@ -34,14 +50,63 @@ From Visual Scripting or C++, call `MRewindStatics::RewindSeconds(seconds)`. It 
 | `GetRewindMemoryMB()` | Memory the buffer holds |
 | `GetLastRewindSeconds()` | How far the last rewind actually went |
 
-A rewind is applied at the top of the next frame, never in the middle of a system iterating the world. The moment it lands on becomes the present, and the moments after it are dropped, so rewinding again goes further back. Playing on with the same inputs retraces the same history exactly. <Source symbol="FRewindBuffer" />
+### A rewind button
+
+<Steps>
+<Step title="Enable it">
+Turn it on on the **Time Rewind** page of project settings, or set `game.Rewind` to 1. Leave the window at 10 seconds to start.
+</Step>
+<Step title="Request the rewind from input">
+In a Visual Scripting class, add an `InputAction.Rewind` graph (the action name is yours) that calls `RewindSeconds` with the number of seconds to go back, for example 3.
+</Step>
+<Step title="Show it">
+Use `GetRewindAvailableSeconds()` to draw a meter on the HUD, or to grey the prompt when it is 0.
+</Step>
+<Step title="Play it">
+Move around, press the key. The character and everything else in the world jump back to where they were about three seconds ago, and the three seconds you rewound are gone.
+</Step>
+</Steps>
+
+```cpp title="RewindButton.cpp" wrap
+#include "ECS/World.h"
+#include "Rollback/RewindSystem.h"
+
+using namespace Mowo;
+
+World* ecs = nullptr;
+
+if (FRewindSystem* rewind = FRewindSystem::Find(*ecs)) {
+	if (rewind->IsEnabled()) {
+		rewind->RequestRewind(3.0f);
+	}
+}
+```
+
+To scrub while a button is held, request a small step on each frame. Because every rewind lands on a capture and stays in the buffer, each repeated request steps back through the captures one by one; a higher `game.Rewind.CaptureHz` makes that scrub smoother.
+
+## What is and is not rewound
+
+The buffer saves the ECS world (every entity and component, transforms included) and the physics scene. Anything your code keeps outside those does not rewind: plain C++ members of your own classes, data held by a subsystem, a file you wrote. Keep rewindable state in reflected components, and have code that runs after a rewind (a HUD, a score) read it from there instead of caching it.
 
 <Callout type="warning">
-Physics comes back only while the set of bodies matches the captured moment. If a body was spawned or destroyed since, the physics restore fails for that moment; the ECS world, transforms included, still comes back.
+Physics comes back only while the set of bodies matches the captured moment. If a body was spawned or destroyed since, the physics restore fails for that moment; the ECS world, transforms included, still comes back. The system counts these failures (`GetPhysicsRestoreFailures()`), so a game can notice and, for example, avoid spawning rigid bodies while the player may rewind.
 </Callout>
+
+### Design tips
+
+- Prefer short rewinds. The longer the jump, the more spawned and destroyed bodies since then and the likelier a physics restore fails.
+- Do not let the player rewind into a state they cannot leave, such as just before a scripted fall.
+
+## Common problems
+
+- **`RewindSeconds` returns false.** `game.Rewind` is 0, or the session has not captured anything yet; wait a fraction of a second after the level starts.
+- **A rewind goes less far than asked.** The buffer holds less than you asked for: the window is shorter than the request, or the memory budget evicted old captures.
+- **Objects float or snap after a rewind.** A body appeared or disappeared since the captured moment, so physics did not restore. See the warning above.
+- **A value is wrong after a rewind.** It lives outside the ECS world and the physics scene.
 
 ## Related
 
 - [Save games](/docs/gameplay/save-games/)
+- [Determinism](/docs/gameplay/determinism/) for why the same inputs retrace the same history
 - [Physics](/docs/gameplay/physics/) for deterministic stepping
 - API: [Game module](/docs/api/game/)

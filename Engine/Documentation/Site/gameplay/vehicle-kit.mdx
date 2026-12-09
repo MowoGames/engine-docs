@@ -1,0 +1,110 @@
+---
+title: Vehicle Kit
+description: "Arcade driving on the Vehicle component: drive input, camera modes, tyre feedback, respawn, networking and a time trial with a saved best lap."
+order: 52
+sources:
+  - Engine/Kits/VehicleKit/VehicleKit.mkit
+  - Engine/Kits/VehicleKit/Api/VehicleKit/AVehiclePawn.h
+  - Engine/Kits/VehicleKit/Api/VehicleKit/AVehicleGameMode.h
+  - Engine/Kits/VehicleKit/Api/VehicleKit/ATimeTrialGameMode.h
+  - Engine/Kits/VehicleKit/Api/VehicleKit/ARaceCheckpointActor.h
+  - Engine/Kits/VehicleKit/Api/VehicleKit/FTimeTrialState.h
+  - Templates/TP_Vehicle/Config/Features.ini
+verifiedAt: b769d2ad7a
+---
+
+The Vehicle Kit turns the [Vehicle physics component](/docs/gameplay/vehicles-cloth-and-ragdolls/) into something you can drive. `AVehiclePawn` builds the rigid body, collider, wheels and chase camera, reads drive input, and handles reverse, steering, tyre feedback, respawn and networking. `ATimeTrialGameMode` and `ARaceCheckpointActor` add laps, a timer and a saved best lap. The [Vehicle template](/docs/getting-started/template-vehicle/) enables the Kit; in another project enable **Vehicle Kit** in the Features & Kits window or in the `[Kits]` section of `Config/Features.ini`. <Source path="Engine/Kits/VehicleKit/VehicleKit.mkit" />
+
+For a walk-through of putting a car in a level, see [Drive a vehicle](/docs/gameplay/how-to-drive-a-vehicle/).
+
+## What you place
+
+The Kit adds two entries to the Place Actors panel: **Drivable Vehicle** (`AVehiclePawn`) and **Race Checkpoint** (`ARaceCheckpointActor`).
+
+| Class | Role |
+|---|---|
+| `AVehiclePawn` | The car. Place one, or derive a Visual Scripting class from it and set the defaults |
+| `AVehicleGameMode` | Hands the player the vehicle already placed in the level (the first one nobody drives yet) instead of spawning a default pawn |
+| `ATimeTrialGameMode` | An `AVehicleGameMode` that also runs the lap timer |
+| `ARaceCheckpointActor` | A gate in the lap |
+
+## Driving
+
+The pawn reads four input actions by name: `Drive` (a 2D axis: X steers, Y is throttle and brake), `Handbrake`, `Reset` and `CameraMode`. If the project has the default mapping context (`IMC_Default` under `Assets/Input`) the pawn uses it. Otherwise a built-in context is used:
+
+| Input | Action |
+|---|---|
+| **W** / **S**, right / left trigger | Throttle and brake. Pushing back while stopped reverses |
+| **A** / **D**, left stick | Steer |
+| **Space**, **A** button (south) | Handbrake |
+| **R**, **Y** button (north) | Respawn at the last checkpoint |
+| **C**, **X** button (west) | Switch the camera (see [Cameras](#cameras)) |
+
+Drive input is reverse-aware: pushing back while rolling forward brakes, and pushing back from a stop reverses. Steering shrinks with speed down to `highSpeedSteer` of full lock at `topSpeed`, and the throttle, brake and steering ease toward the input rather than jumping.
+
+### Driving settings
+
+| Property | Default | Meaning |
+|---|---|---|
+| `steerRate` | 4 | How fast the steering turns toward the key, in full-lock units per second |
+| `topSpeed` | 40 | Speed in m/s at which steering is fully reduced |
+| `highSpeedSteer` | 0.35 | Fraction of steering lock still available at `topSpeed` |
+| `inputDeadzone` | 0.12 | Stick and trigger values below this are ignored |
+| `pedalRiseRate` / `pedalFallRate` | 4 / 6 | How fast throttle and brake rise and fall |
+| `driverAssists` | on | ABS and traction control |
+
+### Body and wheels
+
+`bodyMesh` and `wheelMesh` name the chassis and one wheel (axle along X). Left empty, the pawn builds a box and spheres so a bare vehicle still drives. The dimensions are `bodyHalfWidth` (0.9), `bodyHalfHeight` (0.4), `bodyHalfLength` (1.9), `bodyOffsetY` and `bodyOffsetZ`, and for the wheels `wheelRadius` (0.35), `wheelWidth` (0.25), `trackHalfWidth` (0.8), `axleOffset` (1.3) and `suspensionAttachY` (-0.2). All in metres.
+
+## Cameras
+
+The chase camera is `cameraDistance` (9 m) behind and `cameraHeight` (2.2 m) above, pitched `cameraPitch` (-14 degrees), and swings in behind the car at `cameraFollowSpeed` (3).
+
+Give the vehicle a **Camera** component of its own and `CameraMode` switches between **Chase** and **Hood**: Hood looks through that camera. Set its **Offset** to where the lens sits on the car (up and forward of the vehicle's origin, in metres) and its **Offset Rotation** to face the way the car drives: a camera looks along -Z and a vehicle drives along +Z, so turn it 180 degrees about Y, plus a few degrees down. Leave **Main Camera** off. The pawn switches the Camera on only while Hood is the view, because every enabled camera is a view of its own. Turn off `hoodCamera` to ignore it. A vehicle with no Camera cycles **Chase**, **Far** and **Bumper** instead.
+
+`GetCameraMode()` (0 Chase, 1 Far, 2 Bumper, 3 Hood), `HasHoodCamera()` and `CycleCamera()` are callable from Visual Scripting.
+
+## Respawn
+
+The car returns to its respawn point when it has been upside down at under 3 m/s for `flipRespawnSeconds` (3 s), when it falls below `respawnBelowY` (-15 m), or when the player presses `Reset`. The respawn point is the car's starting place until a checkpoint moves it; call `SetRespawnPoint(position, yawDegrees)` to set it yourself.
+
+## Tyre feedback
+
+The pawn turns the vehicle's wheel telemetry into three effects. Each can be dropped by leaving its field empty or zero.
+
+| Effect | Properties |
+|---|---|
+| Squeal: a loop that gets louder and higher with slip, silent at a crawl | `squealClip`, `squealVolume` (0.8), `slipOnset` (0.35) |
+| Skid marks: decals laid where a tyre slides on a surface that takes a mark | `skidMaterial`, `skidLifetime` (20 s), `skidMaxMarks` (160) |
+| Gamepad rumble: road roughness and speed drive the large motor, slip the small one, with a pulse while ABS or traction control work | `hapticsStrength` (1.0; 0 turns it off) |
+
+## Networking
+
+`networked` (on by default) gives the car a network identity. In a hosted or joined game the host simulates the car from the driver's moves and the driving client predicts it. Offline play is unaffected. `SetDriverPeer(peerId)` chooses whose moves drive the car before a controller possesses it; 0 is a local driver. See [Multiplayer](/docs/multiplayer/).
+
+## Time trial
+
+`ATimeTrialGameMode` finds every `ARaceCheckpointActor` in the level, orders them and runs the lap logic for the player's vehicle.
+
+- **Checkpoint order.** `order` is the gate's position in the lap. Leave it at -1 and the gate reads the number its name ends with, so `Gate_0` is 0. Gate 0 is the start and finish line. `radius` (8 m) is how close the vehicle must get to pass it.
+- **Start.** The timer starts when the vehicle enters gate 0. Gates must then be passed in order; a gate out of order is ignored.
+- **Laps.** `lapCount` (3) laps finish the run. Completing a lap records its time and keeps the best.
+- **Respawn point.** Passing a gate moves the car's respawn point to that gate, facing the next one.
+- **Best lap.** A lap that beats the saved one is written to the `VehicleTimeTrial` save slot as `BestLap`, in seconds, so the next run starts with it. `RestartRace()` resets the timer and laps and keeps the saved best.
+
+### HUD sources
+
+The Kit registers the `timetrial.` named sources for MiriGraphics bindings:
+
+| Source | Value |
+|---|---|
+| `timetrial.lap` | `Lap 1 / 3` |
+| `timetrial.time` | Total race time, `m:ss.mmm` |
+| `timetrial.laptime` | Current lap time |
+| `timetrial.best` | `Best 1:02.345`, or `Best --:--.---` before one exists |
+| `timetrial.checkpoint` | The next gate, `Gate 2 / 4` |
+| `timetrial.message` | `Drive through the first gate to start`, then empty, then `Finished in ...` |
+| `timetrial.running`, `timetrial.finished` | 1 or 0 as a number |
+
+From C++, `ATimeTrialGameMode::GetActive()` returns the live `FTimeTrialState` (`CompletedLaps`, `LapTime`, `TotalTime`, `BestLap`, `bRunning`, `bFinished`).

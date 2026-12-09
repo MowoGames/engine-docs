@@ -1,0 +1,161 @@
+---
+title: Spawning and pooling
+description: Create actors from C++ and Visual Scripting, run waves with the Spawner, instantiate prefabs, spawn crowds, and recycle short-lived actors with a pool.
+order: 41
+sources:
+  - Engine/Source/Gameplay/Game/Api/Game/MWorld.h
+  - Engine/Source/Gameplay/Game/Api/Game/MGameplayStatics.h
+  - Engine/Source/Gameplay/Game/Api/Game/MLevelStatics.h
+  - Engine/Source/Gameplay/Game/Api/Gameplay/Spawner.h
+  - Engine/Source/Gameplay/Game/Api/Gameplay/ActorPool.h
+  - Engine/Source/Gameplay/Game/Api/Scene/PrefabInstantiator.h
+  - Engine/Source/Simulation/AINavigation/Api/AINavigation/CrowdSpawnerComponent.h
+verifiedAt: d964d3416e
+---
+
+Games create things while they run: projectiles, enemies, pickups, impact markers, a crowd. This page lists the ways to do it, shows how to cap and pace a spawn, and explains when to recycle actors instead of creating and destroying them. The basics of `SpawnActor` and `Destroy` are on [Actors and the world](/docs/gameplay/actors-and-world/); this page builds on them.
+
+## Choose a spawn route
+
+| You have | Use | Where |
+| --- | --- | --- |
+| A C++ type | `MWorld::SpawnActor<T>()` | C++ |
+| A class name or `MClass` at runtime | `MWorld::SpawnActorByClass(cls, preRegister, transform)` | C++ |
+| A named actor template | `MWorld::SpawnActorFromTemplate(name, ...)` | C++ |
+| A class name and a position, in a graph | `SpawnActorByClass` on `MGameplayStatics` | Visual Scripting |
+| A class name with position, rotation in degrees and scale | `SpawnActorAtTransform` on `MLevelStatics` | Visual Scripting |
+| A saved prefab file | `PrefabInstantiator::Instantiate` or `InstantiateByPath` | C++ |
+| Many background characters | A `CrowdSpawnerComponent` | Placed in the editor |
+| An actor that must exist only when the player is near | An actor facade entity | Placed in the editor |
+
+<Source symbol="MWorld" />
+
+The graph nodes return the new actor, or nothing when the class name is not registered. A Visual Script class's variables marked **Expose on Spawn** appear as extra pins on the spawn node, as they do on `SpawnActorByClass`.
+
+### Destroying
+
+`MWorld::Destroy(actor)` calls `EndPlay`, removes the actor and deletes it. From a graph, `DestroyActor` marks the actor for destruction: it stops ticking at once and is removed at the end of the frame. Keep the `TWeakObjectPtr` that `SpawnActor` returns instead of a raw pointer; it turns invalid as soon as the target is destroyed.
+
+## Spawn waves with Spawner
+
+`Spawner` is a small logic class for "make one every N seconds, never more than M alive". It does not create actors itself. It fires `onSpawn` and you create the actor there. <Source path="Engine/Source/Gameplay/Game/Api/Gameplay/Spawner.h" />
+
+| Member | Meaning |
+| --- | --- |
+| `SetInterval(seconds)` | Time between spawns; the default is 1 second |
+| `SetMaxAlive(n)` | The live cap; `0` is unlimited |
+| `Start()` / `Stop()` / `IsActive()` | Spawning only happens while it is active, and a new spawner starts stopped |
+| `Tick(dt)` | Advances time and fires `onSpawn` for each due spawn, respecting the cap |
+| `NotifyDespawned()` | Call when one of its spawns dies, to free a slot |
+| `AliveCount()`, `TotalSpawned()` | Counters |
+
+Host it in an actor component or system and call `Tick` from your tick.
+
+```cpp title="WaveSpawner.cpp" wrap
+#include "Core/FName.h"
+#include "Core/ReflectionLookup.h"
+#include "Game/MWorld.h"
+#include "Gameplay/Spawner.h"
+#include "Math/Vec3.h"
+
+using namespace Mowo;
+
+Spawner spawner;
+MWorld* world = nullptr;
+MClass* enemyClass = FReflectionLookup::Class(FReflectionKey::FromText("AMyEnemy"));
+
+spawner.SetInterval(2.0f);
+spawner.SetMaxAlive(8);
+spawner.onSpawn = [world, enemyClass]() {
+	FActorSpawnTransform where;
+	where.Location = Vec3(0.0f, 0.0f, 10.0f);
+	world->SpawnActorByClass(enemyClass, {}, &where);
+};
+spawner.Start();
+
+// Each frame:
+spawner.Tick(0.016f);
+```
+
+Pass a real `MClass` (found through the class registry) to `SpawnActorByClass`. When a spawned enemy dies, call `spawner.NotifyDespawned()` (bind it to `FDamageSystem::OnAnyDeath`, see [Damage types and effects](/docs/gameplay/damage-types-and-effects/)) so the next one can appear.
+
+For a spawn that is one timed event rather than a stream, use a timer: see [Timers and timelines](/docs/gameplay/timers-and-timelines/).
+
+## Prefabs
+
+A prefab is a saved tree of entities. `PrefabInstantiator::Instantiate(prefab, scene, position, rotation, &failure)` builds it into a scene and returns the root entity, or an invalid entity on failure. `InstantiateByPath` takes the prefab's path and loads it first if it is registered but not resident. Position and rotation are applied as a delta to the root's transform. <Source path="Engine/Source/Gameplay/Game/Api/Scene/PrefabInstantiator.h" />
+
+It works in the player and on the dedicated server, with no editor. `DescribeFailure(failure)` gives a message for the reasons a spawn can fail: no scene, no asset manager, the prefab not loadable, a cycle of nested prefabs, or an empty prefab. A nested prefab that cannot load is skipped and logged while the rest of the spawn goes on. A prefab's mesh and material references resolve only for assets present in the runtime's packed content, so test a prefab spawn in a packaged build, not only in the editor.
+
+## Crowds
+
+For hundreds of background characters, do not spawn an actor each. Place a `CrowdSpawnerComponent` and let the crowd system manage them. <Source symbol="CrowdSpawnerComponent" />
+
+| Field | Default | Range |
+| --- | --- | --- |
+| Count | 100 | 0 to 5000 |
+| Radius | 20 | 1 to 500 |
+| Archetype Count | 4 | 1 to 8 |
+| Walk Speed | 1.4 | 0.1 to 10 |
+| Member Significance Distance | 150 | 1 to 2000 |
+| Full-Tier Behavior Tree | none | an asset |
+| Seed | 1234 | 0 to 100000 |
+
+The seed keeps the crowd the same on every run. How members change tier by distance and how they move is in [AI crowds and director](/docs/gameplay/ai-crowds-and-director/).
+
+## Pooling
+
+Creating and destroying hundreds of projectiles or impact markers costs entity creation and garbage-collection work every time. A pool creates them once and recycles them. <Source symbol="FActorPool" />
+
+<Steps>
+<Step title="Create the pool">
+`pool.Initialize(world, actorClass, prewarm)` builds `prewarm` instances and parks them out of the world. Pick a prewarm that covers your normal peak.
+</Step>
+<Step title="Take one">
+`pool.Acquire()` returns an instance reset to its class defaults and registered again, so `OnConstruct` and `BeginPlay` run as for a fresh spawn. An empty pool grows on demand.
+</Step>
+<Step title="Give it back">
+`pool.Release(actor)` runs `EndPlay` and removes the backing entity. Weak pointers to a released actor stay valid because the object is still alive, so a stale pointer will not tell you the actor is gone.
+</Step>
+<Step title="Shut it down">
+`pool.Shutdown()` when the level ends or the owner goes away.
+</Step>
+</Steps>
+
+`FreeCount()`, `LiveCount()` and `TotalCreated()` report the pool's state; a `TotalCreated` that keeps rising means the prewarm is too small. The pool is per world and per class: use one pool for each kind of projectile.
+
+```cpp title="ImpactMarkers.cpp" wrap
+#include "Core/FName.h"
+#include "Core/ReflectionLookup.h"
+#include "Game/MWorld.h"
+#include "Gameplay/ActorPool.h"
+#include "Math/Vec3.h"
+
+using namespace Mowo;
+
+MWorld* world = nullptr;
+FActorPool pool;
+pool.Initialize(world, FReflectionLookup::Class(FReflectionKey::FromText("ADecalActor")), 32);
+
+AActor* marker = pool.Acquire();
+marker->SetLocation(Vec3(1.0f, 0.0f, 2.0f));
+pool.Release(marker);
+pool.Shutdown();
+```
+
+### When not to pool
+
+- Rare, long-lived actors (a boss, a door) gain nothing.
+- An actor that carries state you cannot reset by class defaults needs a reset you do yourself after `Acquire`.
+- Do not release an actor and keep using it. After `Release` it is out of the world.
+
+## Keep far things as entities
+
+A crowd member or a prop does not need an actor while nobody is near it. Give an entity a transform and an `FActorFacadeComponent` that names an actor class, spawn radius and despawn radius, and the world's `MActorFacadeSubsystem` puts a pooled actor on it inside the spawn radius and takes it back past the despawn radius. The entity and its components never change, so references stay valid. `FActorPool::AcquireOnEntity` and `ReleaseKeepEntity` are the pair behind it. <Source symbol="MActorFacadeSubsystem" />
+
+## Common problems
+
+- **A spawn returns nothing.** The class name is not registered. Check the spelling against the class name in the class registry.
+- **A spawned actor has a stale default.** `SpawnActorByClass` copies the class defaults after the constructor, and `BeginPlay` runs after the copy, so a value set in `BeginPlay` wins over both.
+- **A pooled actor keeps the last user's state.** `Acquire` resets reflected fields to class defaults; anything outside reflection (a plain member) is yours to reset.
+- **Too many alive.** Set a cap with `SetMaxAlive` and call `NotifyDespawned`. Without the notify the cap never frees.

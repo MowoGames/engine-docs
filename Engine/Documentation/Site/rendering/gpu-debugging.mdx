@@ -1,0 +1,108 @@
+---
+title: GPU debugging
+description: Find out why a frame looks wrong or a GPU device is lost, with view modes, render-graph validation, validation layers, texture dumps, captures and crash dumps.
+order: 26
+sources:
+  - Engine/Source/RHI/RHI/Api/RHI/GpuCapture.h
+  - Engine/Source/RHI/RHI/Api/RHI/GpuTextureDump.h
+  - Engine/Source/RHI/RHI/Api/RHI/DebugDrawRenderer.h
+  - Engine/Source/Render/DebugDraw/Api/Tools/DebugDraw.h
+  - Engine/Documentation/Generated/console.json
+verifiedAt: 37c95f4067
+---
+
+A rendering bug is a chain: content, then a pass, then the GPU. This page is the order to work down it. Start with the cheap tools that need nothing installed (view modes, console variables, texture dumps), move to validation when the picture is wrong in a way that smells like a mistake, and only then open a capture tool. [Debug views](/docs/rendering/debug-views/) is the reference for the view modes and each tool's commands; this page is the workflow that ties them together.
+
+## 1. Say what is wrong
+
+Write one sentence: which pixels, under which camera, at which tier, on which backend. "The floor flickers near the window when the camera moves, at High on Vulkan" is a bug you can bisect. "Lighting looks off" is not. Reproduce it twice before changing anything, and note whether it also happens with the window at a different size.
+
+## 2. Isolate the term
+
+<Steps>
+<Step title="Look at one buffer">
+Open the viewport's view-mode menu and switch to the buffer that should be right. **Base Color**, **World Normals**, **Roughness**, **Metallic**, **Ambient Occlusion**, **Depth** and **Velocity** show the G-Buffer inputs. If the buffer is already wrong, the bug is in the material or the geometry. If it is right, the bug is in lighting or post. Outside the editor, `r.ViewMode` takes the same modes by number; the list is in [Debug views](/docs/rendering/debug-views/#view-modes).
+</Step>
+<Step title="Separate light from surface">
+**Lighting Only** (<Kbd>Alt+6</Kbd>) removes the albedo; **Unlit** (<Kbd>Alt+3</Kbd>) removes the light. **Global Illumination** and **Reflections** show those terms alone, and **Shadow Cascades**, **Virtual Shadow Map** and **Local Shadow Tiles** show the shadow structure.
+</Step>
+<Step title="Check the temporal side">
+A flicker or a smear that appears only when something moves is usually temporal. Look at **Velocity** first: a mover with the wrong velocity smears under anti-aliasing and upscaling. `r.TSR.Debug` replaces the image with TSR's history weight (1), rejection (2), velocity (3) or disocclusion (4). Then take the temporal pass out of the loop: `r.Upscaler 0` turns the upscaler off (1 is TAA, 2 spatial, 3 FSR; -1 picks from the device), and the choices are described on [Upscaling and anti-aliasing](/docs/rendering/upscaling-and-anti-aliasing/).
+</Step>
+<Step title="Check the tier and the scale">
+Set `r.Quality` to another tier and `r.RenderScale` to 1. A bug that disappears at one tier names the feature that tier turns on; see [Quality tiers](/docs/rendering/quality-tiers/). A bug that appears only at a render scale below 1 is a resolution-handling bug, and worth reporting with that scale.
+</Step>
+</Steps>
+
+## 3. Switch the fast paths off
+
+The renderer has A/B switches for its optimized paths (see the [console variable guide](/docs/rendering/cvar-guide/)). They are `1` by default; setting one to `0` goes back to the plain path. If a switch makes the bug go away, you have found the area, and the bug report names the variable. Useful ones to try, one at a time:
+
+- `r.GpuDrivenCull 0` and `r.AutoInstancing 0` for a mesh that is missing, popping or drawn with the wrong material.
+- `r.Meshlets 0` (set before the mesh imports) or `r.MeshletOcclusionCull 0` for dense meshes that flicker or vanish.
+- `r.Velocity.MoversOnly 0` and `r.GpuScene.PrevBySlot 0` for ghosting around moving objects.
+- `r.Shadow.CsmStaticCache.Scroll 0` or `r.VSM.StableFit 0` for shadow shimmer while the camera moves.
+- `r.GI.ScreenProbes.TemporalAccum 0` or `r.GI.DDGI.Relocate 0` for indirect-light flicker or a dark probe in a wall.
+- `r.PSOPrecache.AsyncGraph 0` for a material that shows its fallback look for a moment.
+
+Change one variable, look, change it back.
+
+## 4. Ask the render graph
+
+Every pass of the frame is a node in the render graph, and the graph can check its own mistakes. With `r.RDG.Validate` on, which is the default in builds that carry asserts, each distinct problem is logged once and names the pass: a read before any write, a transient written and never read, a state change with no barrier, a pass holding one resource in two states, or aliased transients whose lifetimes overlap. Open the Output Log (see [Logs](/docs/editor/logs/)) and read the lines that name your pass.
+
+With `r.RDG.PassScopes` on (also the default in those builds), every pass is a named span in a capture and in the breadcrumbs of a lost device, so the tool you open next names the pass instead of an anonymous draw.
+
+## 5. Turn on the validation layer
+
+When a wrong image comes with API errors in the log, or only one backend is wrong, run with the graphics API's validation layer:
+
+```powershell
+MowoEditor.exe --project MyGame.mproject --gpu-validation -vulkan
+```
+
+`--gpu-validation` (and `--sync-validation` for synchronization hazards) turn the layer on; a backend flag such as `-vulkan`, `-d3d12` or `-d3d11` picks the backend (see [Backends](/docs/rendering/backends/)). Validation makes frames much slower (a measured scene took about twice as long), so judge correctness, not speed. The Vulkan layer logs each distinct message once; `r.Vulkan.ValidationRepeat 1` logs every occurrence. On Metal, `r.Metal.ShaderValidation 1` together with `--gpu-validation` also sets `MTL_SHADER_VALIDATION=1`, which is slow and catches out-of-bounds buffer and texture access in shaders.
+
+Running the same scene on a second backend is itself a test: a bug present on one backend and not on another is a backend bug or a driver bug, and a bug on all of them is in the engine or the content.
+
+## 6. Dump a target without any tool
+
+`gpu.ListTargets` logs the names of the render-graph textures the next frame touches, and `gpu.DumpTexture <name> [png|exr|both]` writes one of them to `.Mowo/Saved/GpuDumps`. A name matches as a case-insensitive substring: `HDR`, `Depth`, `Normals`, `Albedo`, `Material`, `GTAO_Raw`, `Gi_Color`. Float targets are written as EXR, which keeps the true values; 8-bit targets are PNG. Dump the same target before and after a change and compare the files; that is how you see a value of 0.0004 that a tonemapped view hides.
+
+For a repeatable capture without the editor, a development build of the game renders a scene, writes a screenshot and exits:
+
+```powershell
+MowoGame.exe --project=MyGame.mproject --scene=Assets/Maps/MyMap.mmap --screenshot=out.png --screenshot-frame=90 --cvar=r.ViewMode=14
+```
+
+## 7. Capture the frame
+
+`gpu.Capture` captures the next GPU frame with the first tool that is available: Xcode on Metal, RenderDoc on Direct3D 11, Direct3D 12 and Vulkan, PIX on Direct3D 12. `gpu.Capture renderdoc`, `pix` or `native` picks one, and `gpu.Capture.Status` reports the request and the saved path under `.Mowo/Saved/GpuCaptures`. RenderDoc and PIX only hook a device created after they load, so launch the editor or game from the tool, or set `gpu.Capture.Preload` to 1 (RenderDoc; the folder in the `MOWO_RENDERDOC_PATH` environment variable is searched) or 2 (PIX) before the device is created.
+
+In the capture, `r.GpuMarkers` (default 1) names every GPU scope and `r.RDG.PassScopes` names every graph pass, so the event list reads like the frame pipeline described in [Frame pipeline](/docs/rendering/frame-pipeline/). Find the pass that writes the wrong target, then inspect its inputs.
+
+On Metal, `r.Metal.CaptureFrame 1` writes the next frame to a `.gputrace` under a `Captures` folder in the working directory; launch with `MTL_CAPTURE_ENABLED=1` and open the file in Xcode.
+
+## 8. A lost device
+
+A device-lost error means the GPU stopped answering, usually because a shader ran too long or touched memory it should not have. Gather evidence in this order:
+
+- **Breadcrumbs.** `--gpu-crash-debugging` records GPU breadcrumbs on Direct3D 12 for the device-lost report. Pass names appear there because of `r.RDG.PassScopes`.
+- **NVIDIA crash dumps.** **Project Settings > Performance > GPU Crash Dumps > NVIDIA Aftermath** (`r.GpuCrashDump.Aftermath`) writes a `.nv-gpudmp` file to `GpuCrashDumps` under the project's crash folder; open it in Nsight Graphics. Value 2 also records call stacks and shader debug info at a GPU cost, so turn it on only while chasing one crash, and restart after changing it. The row is greyed out when the build has no Aftermath SDK.
+- **Narrow it.** Repeat with the switches from step 3 and with `r.GpuDrivenCull 0`; a hang that goes away names the path.
+- **Report it.** Run `diag.Report` after the crash (or start with `--diagnostic-report`) for a report with the log tail, frame stats and hardware tags; see [Crash reporting](/docs/shipping/crash-reporting/).
+
+## 9. Measure it
+
+When the bug is a slowdown, not a wrong image, the tools are `stat gpu`, `r.LogGpuTimings N` (logs the pass timings every N frames, useful headless) and `r.LogGpuScopes N` (the per-scope averages at every nesting depth). `r.GpuTimings` records the timestamps and is on in every build but `release`. [How to optimize a scene](/docs/rendering/how-to-optimize-a-scene/) is the workflow for cost.
+
+## 10. Write the report
+
+A report someone can act on has: the build and backend, the tier (`r.Quality`), the GPU and driver, the camera position and scene, the screenshot of the failing buffer and of the **Lit** view, the variable that made it go away, and the log with the validation lines. Attach the capture or the dumped EXR when you have one.
+
+## Related
+
+- [Debug views](/docs/rendering/debug-views/)
+- [Backends](/docs/rendering/backends/)
+- [Known limitations](/docs/rendering/known-limitations/)
+- [Console variable guide](/docs/rendering/cvar-guide/)

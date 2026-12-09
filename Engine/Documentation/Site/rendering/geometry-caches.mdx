@@ -1,21 +1,74 @@
 ---
-title: Playing geometry caches
+title: Geometry caches
 sidebarTitle: Geometry caches
-description: Play a .gcache with the GeometryCache component, control it from Visual Scripting or C++, drive it from a cutscene, and tune streaming.
+description: Baked vertex animation as a streamed .gcache asset, how animated Alembic and USD caches become one, how to place and play it, and how it streams.
 order: 18
 status: in-development
 sources:
+  - Engine/Source/Assets/AssetFormats/Api/AssetFormats/GeometryCacheFormat.h
+  - Engine/Source/Assets/AssetFormats/Api/AssetFormats/GeometryCacheBuilder.h
+  - Engine/Source/Gameplay/AssetSystem/Api/AssetSystem/Assets/GeometryCacheAsset.h
+  - Engine/Features/AlembicImporter/Api/AlembicImporter/AbcImportOptions.h
   - Engine/Source/Gameplay/SceneTypes/Api/SceneTypes/Components/GeometryCacheComponent.h
   - Engine/Source/Gameplay/SceneTypes/Api/SceneTypes/GeometryCachePlayback.h
   - Engine/Source/Gameplay/Game/Api/Game/MGeometryCacheComponent.h
   - Engine/Source/Gameplay/Game/Api/Game/MGeometryCacheStatics.h
   - Engine/Source/Gameplay/Game/Api/Game/AGeometryCacheActor.h
-verifiedAt: 791d08149
+verifiedAt: 37c95f4067
 ---
 
-The **GeometryCache** component plays a [geometry cache](/docs/content-pipeline/geometry-caches/) asset. Place a `.gcache` in the level and the editor creates an actor with the component.
+A geometry cache is a baked animation of a mesh's vertices: a cloth bake, a fluid, an Alembic point cache. It is a `.gcache` asset that streams from disk and plays in a built game without any importer. This page covers what the asset holds, how to get one, how to place and play it, and how its playback streams and renders.
 
-## Properties
+Use a geometry cache when the shape changes in ways bones cannot express (cloth, fluids, destruction bakes) and you can afford to store every frame. For a character, use [skinned meshes](/docs/rendering/skinned-mesh-rendering/); for a few facial shapes, morph targets; for a crowd of repeating agents, baked vertex animation (see [Animation](/docs/gameplay/animation/#baked-vertex-animation-for-crowds)).
+
+## What is stored
+
+- Frame rate, frame count, and the bounds of every frame.
+- Material sections, UVs and indices once, when the topology never changes (constant topology).
+- Per frame: positions, and optionally normals, tangents and vertex colours.
+- A cache whose vertex count changes from frame to frame (a fluid) is stored as variable topology: every frame carries its own vertices, indices and UVs.
+
+Positions are stored as 16-bit fixed point relative to the bounds of their chunk, so the largest error is the chunk size divided by 131070 on each axis (about 0.08 mm for a 10 m object). Choose float32 precision when you need them exact. Frames are grouped in chunks of 16 by default; each chunk is compressed on its own so the game decodes only what the playhead needs.
+
+## Get a cache
+
+### From Alembic
+
+Alembic caches with more than 32 frames import as a geometry cache; shorter ones keep baking to morph targets. The imported mesh is frame 0, and the `.gcache` is written next to the `.abc`. Importing again rewrites it; the geometry cache panel's reload button picks the new file up. The Alembic importer options are:
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `abc.PointCacheAs` | 0 | What an animated point cache imports as: 0 automatic (a geometry cache above 32 frames, morph targets otherwise), 1 always a geometry cache, 2 always morph targets with crossfading weight tracks |
+| `abc.BakeVertexAnimation` | true | Bake an animated point cache into per-frame vertex animation; off imports the first frame only |
+| `abc.MaxBakedFrames` | 120 | Most frames a baked point cache keeps as morph targets; longer ones are decimated evenly because every frame is a full set of vertex offsets |
+| `abc.ImportScale` | 1.0 | Metres per Alembic unit (Maya exports centimetres, so 0.01) |
+| `abc.ZUp` | false | Treat the file as Z-up (Blender and 3ds Max export Z-up unless told otherwise) |
+
+### From USD
+
+USD meshes with time-sampled `points` take the same route through `usd.PointCacheAs` (0 automatic, 1 geometry cache, 2 morph targets). A cache with a fixed point count becomes a `.gcache` beside the USD file; a point count that changes falls back to morph targets, which import only the first sample. See [Importing USD scenes](/docs/content-pipeline/importing-usd/) and [Importing Alembic](/docs/content-pipeline/importing-alembic/).
+
+## Look at it in the editor
+
+The Asset Browser tile of a `.gcache` shows frame 0 as a wireframe. Double-click it to open the geometry cache panel: a rotating wireframe preview of the current frame, a play button and scrubber, a reload button, the frame, duration, vertex count, topology, precision and file size, how many chunks are resident and how long decoding took, and the material sections. The Asset Browser tags are `frames`, `duration`, `fps`, `vertices`, `topology`, `sections` and `size`, so `tag:frames>100` finds long caches.
+
+<Screenshot id="content-pipeline-geometry-cache-panel" alt="Geometry cache panel open on a cloth bake, scrubber at frame 40 of 120, stats and chunk residency visible" caption="The geometry cache panel" />
+
+## Place and play it
+
+<Steps>
+<Step title="Drag it into the level">
+Drag a `.gcache` from the Asset Browser into the viewport. The editor creates an actor with the GeometryCache component. Dragging a source model whose import wrote a cache beside it (an Alembic file over 32 frames) places the cache instead of the static first frame.
+</Step>
+<Step title="Set the materials">
+In the Details panel, give each entry of **Material Slots** a material. There is one slot per material section of the cache. An unassigned slot draws a plain grey material.
+</Step>
+<Step title="Choose when it plays">
+Turn on **Play On Start** to start when the level starts, and **Loop** to blend the last frame into the first. Turn on **Play In Editor** to see it play in the edit world without pressing Play.
+</Step>
+</Steps>
+
+### Properties
 
 | Property | Meaning |
 |---|---|
@@ -29,11 +82,11 @@ The **GeometryCache** component plays a [geometry cache](/docs/content-pipeline/
 | Motion Blur | Writes per-vertex velocity for temporal anti-aliasing and motion blur; off draws the object transform only |
 | Material Slots | One material per material section of the cache |
 
-## Control from Visual Scripting and C++
+### Control from Visual Scripting and C++
 
 The geometry cache library exposes `PlayGeometryCache`, `PauseGeometryCache`, `StopGeometryCache`, `SetGeometryCacheTime`, `GetGeometryCacheTime`, `GetGeometryCacheDuration`, `GetGeometryCacheFrameCount`, `SetGeometryCachePlayRate`, `SetGeometryCacheLooping`, `IsGeometryCachePlaying` and `SetGeometryCacheAsset`. Each takes the actor. The actor's component class has `Play`, `Pause`, `Stop` and `SetPlaybackTime`, and the events `OnFinished` and `OnLooped`.
 
-## Cutscenes
+### Cutscenes
 
 The geometry cache actor has an `Interp` property, `PlaybackTime`. Key it on a Sequencer actor property track and turn on `DrivePlaybackTime`: the cache then pauses and shows the frame at that time, so scrubbing the sequence scrubs the cache.
 
@@ -49,5 +102,16 @@ Chunks decode on the background thread pool. A playing cache decodes ahead of th
 | `gcache.SyncDecodeOnSeek` | 1 | Decode a paused or first frame immediately |
 
 <Callout type="note">
-A cache with variable topology always uses the shared dynamic mesh pool, because the vertex count changes.
+A cache with variable topology always uses the shared dynamic mesh pool, because the vertex count changes. The pool is described in [Meshes built at runtime](/docs/rendering/runtime-meshes/).
 </Callout>
+
+If playback stutters, the playhead is passing chunks the pool has not decoded. Raise `gcache.PrefetchChunks` so more chunks decode ahead, and make sure `gcache.CacheBudgetMB` can hold the chunks around the playhead; a long, dense cache that is looped benefits from a larger budget. A cache you scrub in a cutscene decodes the visible chunk at once (`gcache.SyncDecodeOnSeek`).
+
+## Limits
+
+- Interpolation between frames is linear for constant topology. Variable topology shows the nearer frame.
+- Culling, shadows and the ray tracing instance use the bounds of the current frame.
+- Motion vectors carry per-vertex velocity: the velocity pass reads the previous frame's positions, so a deforming cache does not smear under temporal anti-aliasing or motion blur. Turn **Motion Blur** off on the component to fall back to the object transform only.
+- With ray tracing on, the acceleration structure of a cache is refitted every frame. A cache whose vertex count changes is rebuilt.
+- Interpolation runs on the CPU. The GPU draws the blended frame.
+- Materials come from the component's material slots.

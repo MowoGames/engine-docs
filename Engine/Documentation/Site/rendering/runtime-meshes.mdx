@@ -5,7 +5,7 @@ order: 6
 sources:
   - Engine/Source/Render/Renderer/Api/Renderer/GPUMesh.h
   - Engine/Source/Render/Renderer/Api/Renderer/DynamicMeshPool.h
-verifiedAt: 6967790a0
+verifiedAt: 37c95f4067
 ---
 
 A game that builds geometry while it runs, such as a voxel world remeshing chunks as the player digs or a terrain tile streaming in, creates meshes far more often than a level that loads once. `GPUMesh::CreateLit` suits a mesh made once: it gives the mesh buffers of its own and keeps a CPU copy of the positions, and the renderer then copies the mesh a second time into the shared geometry buffers it draws from. `GPUMesh::CreateLitPooled` is the call for meshes that come and go.
@@ -55,6 +55,55 @@ Four thousand loaded chunks hold 2.4 GB of video memory with `CreateLit` and 1.2
 - Opaque meshes are drawn from the pool directly. A translucent mesh, a reflection or probe capture, or ray tracing needs a separate vertex and index buffer; the mesh builds them from its slice the first time one of those asks, and from then on holds both copies.
 - On the Direct3D 11 backend the renderer has no GPU-driven draws, so a pooled mesh draws through separate buffers and saves only the CPU copy and the upload cost.
 - If the pool is full the call falls back to `CreateLit` and the mesh is ready at once; the log says so once.
+
+## Pick the right call
+
+| You want | Call | Notes |
+|---|---|---|
+| A mesh made once, drawn for the whole session | `GPUMesh::CreateLit` | Own buffers and a CPU copy of the positions; the renderer also copies it into the shared geometry buffers |
+| Meshes that come and go: chunks, terrain tiles, generated props | `GPUMesh::CreateLitPooled` | One slice of the shared dynamic pool, no CPU copy unless you ask, callable from any thread |
+| The same mesh with a few vertices changing every frame (a flag, a deforming surface) | `UpdateLitVertices` on a `CreateLit` mesh | Rewrites only the ranges you name, in place |
+| Voxel quads | [`FVoxelMesh`](/docs/rendering/voxel-chunks/) | An 8-byte vertex and one shared quad index buffer |
+
+`UpdateLitVertices(vertices, vertexCount, ranges, rangeCount)` takes the whole new vertex array and a list of `{First, Count}` ranges, and writes only those ranges. The vertex count must match the mesh. The CPU positions, UVs and bounds update at once; the GPU copy is written at the next frame the renderer records, ordered after the frames still in flight. It returns false and changes nothing for a pooled, skinned, morphing or meshlet mesh, a count mismatch, or an empty or out-of-range range. A mesh whose vertex count changes needs a new mesh.
+
+## A chunk's life cycle
+
+<Steps>
+<Step title="Build on a worker">
+Generate the vertices and indices on any thread. Call `CreateLitPooled` there too; it reserves a slice of the pool under a short lock, builds the staging bytes on your thread and queues the upload. Keep the returned `Ref`: the mesh is the only holder of its slice.
+</Step>
+<Step title="Wait for the upload">
+The queue drains once per frame, within the budget `r.Mesh.UploadBudgetKB`, into one upload batch. A slice becomes ready the frame after its copy completes on the GPU, and `IsGpuReady()` turns true. Check it on the game thread; do not assign the mesh to a renderer before then if it replaces a visible one.
+</Step>
+<Step title="Swap">
+Assign the new mesh to the Mesh Renderer's `gpuMesh` (or a voxel component's `pendingMesh`). The old mesh stops drawing from that frame on.
+</Step>
+<Step title="Let go">
+Drop your last `Ref` to the old mesh. The slice returns to the pool only after the frames that might still read it have retired, so a quick remesh loop does not grow memory and never frees geometry the GPU is still drawing.
+</Step>
+</Steps>
+
+## Picking, collision and navigation
+
+A pooled mesh has no CPU copy of its geometry. Anything that reads triangles on the CPU (picking by triangle, a navigation mesh bake, a soft body) needs one of these:
+
+- Pass `GPUMesh::FPooledFlags::KeepCpuGeometry` to `CreateLitPooled`. It keeps positions, indices and the first UV set on the CPU, at 24 bytes a vertex and 4 per index.
+- Or build your collider and navigation data from the voxel or height data you already have, and skip the flag. This is what a voxel world normally does.
+
+The bounds are always kept, so culling and bounding-box picking work either way.
+
+## Check what the pool is doing
+
+If chunks appear late or not at all, the cause is usually the upload budget or the pool size:
+
+- **Chunks pop in a few frames after the edit.** That is the design: 2 to 3 frames from the call to the screen. If it is much longer, the upload queue is behind. Raise `r.Mesh.UploadBudgetKB` (default 4096) so a frame's batch carries more geometry; what does not fit goes out first next frame. 0 means unlimited.
+- **A chunk is skipped for a long time.** Its mesh is not ready. The renderer skips an unready pooled mesh instead of drawing a half-written one, so check `IsGpuReady()` and that you kept the `Ref`.
+- **The log says the pool is full.** The call fell back to `CreateLit`, so the mesh is ready at once but holds buffers of its own. Raise `r.Mesh.DynamicPoolBudgetMB` (0 means a quarter of the GPU's memory, 256 to 3072 MB), or unload chunks that are far away.
+- **Memory grew when you turned on a reflection or ray tracing.** A pooled mesh builds a private vertex and index buffer the first time a translucent draw, a reflection or probe capture, or ray tracing asks for one, and from then on holds both. `GPUMesh::GetPooledMaterializationCount()` counts how often that happened.
+- **Direct3D 11.** The renderer has no GPU-driven draws on this backend, so a pooled mesh draws through separate buffers and saves only the CPU copy and the upload cost.
+
+For measured numbers of thousands of small meshes, see [Many small meshes](/docs/rendering/large-scenes/#many-small-meshes).
 
 ## Settings
 

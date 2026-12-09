@@ -16,6 +16,8 @@ sources:
   - Engine/Source/Gameplay/Game/Api/Gameplay/GameplayAbility.h
   - Engine/Source/Gameplay/Game/Api/Gameplay/MGameplayAbility.h
   - Engine/Source/Gameplay/Game/Api/Gameplay/AbilityTask.h
+  - Engine/Source/Gameplay/Game/Api/Gameplay/AbilityTasks.h
+  - Engine/Source/Gameplay/Game/Api/Gameplay/AbilityPolicies.h
   - Engine/Source/Gameplay/Game/Api/Gameplay/BuiltInAbilities.h
   - Engine/Source/Gameplay/Game/Api/Gameplay/GameplayCue.h
   - Engine/Source/Gameplay/Game/Api/Gameplay/GameplayEffectExecution.h
@@ -23,7 +25,7 @@ sources:
   - Engine/Source/Gameplay/AssetSystem/Api/AssetSystem/Assets/StatusEffectAsset.h
   - Engine/Source/Gameplay/Game/Api/Game/MStatusEffectStatics.h
   - Engine/Source/Gameplay/Game/Api/Game/Components/AbilitySystemStateComponent.h
-verifiedAt: 23111c146
+verifiedAt: 37c95f4067
 ---
 
 Mowo has two layers for health and combat stats. Use the simple one unless you need the other:
@@ -64,7 +66,7 @@ health->ApplyDamage(35.0f, nullptr);
 
 ## The damage pipeline
 
-`FDamageSystem` routes damage so every system sees it the same way. <Source symbol="FDamageSystem" />
+`FDamageSystem` routes damage so every system sees it the same way. <Source symbol="FDamageSystem" /> The damage type table, attacker scale, critical hits, radial falloff, immunity and cues have their own page: [Damage types and effects](/docs/gameplay/damage-types-and-effects/).
 
 - **Damage types** are data (`FDamageTypeInfo`): a tag, a multiplier, a radial flag, and impact and death cue tags.
 - **The causer chain** (`FDamageContext`) records the causer (the projectile, trap or weapon), the instigator (the responsible pawn) and the controller to credit.
@@ -106,9 +108,58 @@ Clamp rules keep attributes in range after every change: `AddAttributeClamp("Hea
 
 An ability has an identity tag, activation requirements, a cost (an instant effect), a cooldown (a duration effect granting a cooldown tag) and its logic. `TryActivateAbility(tag)` checks requirements, affordability and cooldown, pays the cost, starts the cooldown and runs it. <Source symbol="GameplayAbilitySpec" />
 
-For abilities with state or steps over time, subclass `MGameplayAbility` and override `ActivateAbility`. Ability tasks such as `FAbilityTask_WaitDelay` and `FAbilityTask_WaitGameplayEvent` let an ability wait without blocking; the ability ends from a task's callback. Abilities can cancel or block others by tag, own tags while running, and be triggered by gameplay events. <Source symbol="MGameplayAbility" />
+For abilities with state or steps over time, subclass `MGameplayAbility` and override `ActivateAbility`. Ability tasks let an ability wait without blocking; the ability ends from a task's callback. Abilities can cancel or block others by tag, own tags while running, and be triggered by gameplay events. <Source symbol="MGameplayAbility" />
 
-From Visual Scripting, `MAbilitySystemComponent` offers `ActivateAbilityByTag`, `GetAttributeValue`, `SetAttributeBase`, `HasGameplayTag` and effect queries. <Source symbol="MAbilitySystemComponent" />
+```cpp title="ChargedShot.cpp" wrap
+#include "Gameplay/AbilityTasks.h"
+#include "Gameplay/MGameplayAbility.h"
+
+class FChargedShot : public Mowo::MGameplayAbility {
+public:
+	FChargedShot() {
+		abilityTag = Mowo::FGameplayTag::Get("Ability.ChargedShot");
+	}
+
+	void ActivateAbility(Mowo::AbilitySystemComponent&) override {
+		NewTask<Mowo::FAbilityTask_PlayMontageAndWait>("ChargeLoop");
+		auto* release = NewTask<Mowo::FAbilityTask_WaitInputRelease>();
+		release->onFinished = [this, release]() {
+			m_charge = release->GetTimeHeld();
+			RequestEndAbility();
+		};
+	}
+
+private:
+	float m_charge = 0.0f;
+};
+```
+
+A task starts right after `ActivateAbility` returns, so wire `onFinished` there even for a task that can finish at once. When the ability ends early (cancelled, or rolled back after the server refused it) each live task undoes what it started: the montage blends out and the root-motion push stops. <Source symbol="FAbilityTask" />
+
+| Task | Finishes when |
+| --- | --- |
+| `FAbilityTask_WaitDelay` | The time has passed |
+| `FAbilityTask_WaitGameplayEvent` | A matching gameplay event is sent to the owner |
+| `FAbilityTask_WaitInputPress` / `WaitInputRelease` | The ability's input goes down / up (`PressAbilityInput`, `ReleaseAbilityInput`); release reports how long it was held |
+| `FAbilityTask_WaitTagAdded` / `WaitTagRemoved` | The owner gains / loses a tag |
+| `FAbilityTask_WaitAttributeChange` | An attribute moves by more than a threshold |
+| `FAbilityTask_PlayMontageAndWait` | The montage it played on the owner's skeletal mesh ends |
+| `FAbilityTask_WaitTargetData` | Target data for the ability arrives |
+| `FAbilityTask_ApplyRootMotionConstantForce` | The constant push on the owner's character movement has run its time |
+| `FAbilityTask_SpawnActor` | At once, after spawning an actor by class name (on the server only) |
+| `FAbilityTask_WaitOverlap` | An actor enters the owner's trigger component |
+
+An ability's input is its `inputTag`, or its own tag when that is empty. <Source path="Engine/Source/Gameplay/Game/Api/Gameplay/AbilityTasks.h" />
+
+### Instancing
+
+`instancingPolicy` decides how many objects stand behind one grant. `InstancedPerActor` (the default) reuses one object and runs one activation at a time. `NonInstanced` ends the ability as soon as `ActivateAbility` returns, for instant abilities that keep no state. `InstancedPerExecution` makes a new object for every activation, so activations overlap; grant it with `GrantAbilityClass<T>()` (or `GrantAbilityFactory`), since a fresh object needs a way to be built. <Source path="Engine/Source/Gameplay/Game/Api/Gameplay/AbilityPolicies.h" />
+
+### Target data
+
+Target data is what the player aimed at: a hit (origin, location, normal, the actor hit), a set of actors, or a location. `SubmitTargetData` on `MAbilitySystemComponent` hands it to the ability at once and, on a client, sends it to the server. Data that arrives before the ability activates is held for it. The server refuses data with non-finite numbers or more than 16 actors, an origin farther than `targetDataOriginTolerance` (3 m by default) from where it has the owner, or a location beyond the ability's `targetDataMaxRange`. Actors travel by network id, so only networked actors reach the server. <Source symbol="MAbilitySystemComponent" />
+
+From Visual Scripting, `MAbilitySystemComponent` offers `ActivateAbilityByTag`, `RequestAbilityByTag`, `IsAbilityActive`, `PressAbilityInputByTag`, `ReleaseAbilityInputByTag`, `SubmitTargetLocation`, `SubmitTargetActor`, `SubmitTargetHit`, `GetAttributeValue`, `SetAttributeBase`, `HasGameplayTag`, the two policy getters and effect queries. <Source symbol="MAbilitySystemComponent" />
 
 ### Gameplay cues
 
@@ -116,7 +167,21 @@ Cues are the cosmetic layer. An effect lists cue tags, and the ability system fi
 
 ### Multiplayer
 
-On the server, attributes and active effects replicate to clients, and ability activation is a client request that the server confirms or rejects, so the client can predict it. See [Multiplayer](/docs/multiplayer/).
+On the server, attributes, owned tags and active effects replicate to clients, and ability activation is a client request that the server confirms or rejects, so the client can predict it. See [Multiplayer](/docs/multiplayer/).
+
+`netExecutionPolicy` (on the ability or the spec) says who runs it. `RequestAbilityActivation` follows it:
+
+| Policy | What happens |
+| --- | --- |
+| `LocalPredicted` (default) | The client runs it at once under a prediction key; the server confirms or rejects, and a reject rolls the client back and ends the activation if it is still running |
+| `LocalOnly` | Runs on the owning client only; the server refuses a request for it |
+| `ServerInitiated` | The server runs it, then tells the owning client to run its own copy |
+| `ServerOnly` | The server runs it; the client predicts nothing and cannot start it itself |
+
+- **Who sees the effects.** `SetReplicationMode` on the ability component picks `Full` (every client gets the active effects, the default), `Mixed` (only the owning client does; everyone else sees the owner's tags and cues) or `Minimal` (no effects replicate; for AI). Attributes and owned tags replicate in every mode. Set the mode before the first tick on the server.
+- **Tags.** The owned tags replicate as a list of tag paths and counts, and only the tags that changed travel. A client's ghost reads the server's tags, except while it has a prediction of its own in flight.
+- **Predicted effects.** Each predicted activation has a prediction key, and the effects it applies carry it. The server stamps the same key on the effects it applies for that request, so a client shows its own prediction at once and drops it when the server's copy arrives, instead of listing the effect twice.
+- **Refused for cooldown.** When the server refuses a request because the ability is on cooldown, it also tells the owning client how many seconds are left, and the client puts the ability back on cooldown at once instead of predicting and being refused again on the next press.
 
 ## Status effects
 
@@ -138,6 +203,11 @@ StatusEffect "poison" {
 For XP, levels and item stats, see [Interaction and inventory](/docs/gameplay/interaction-and-inventory/).
 
 ## Related
+
+- [Gameplay tags](/docs/gameplay/gameplay-tags/) for declaring, querying and using tags on actors
+- [Damage types and effects](/docs/gameplay/damage-types-and-effects/)
+- [How-to: make a weapon](/docs/gameplay/how-to-make-a-weapon/) and [How-to: make an enemy](/docs/gameplay/how-to-make-an-enemy/), which deal and take this damage
+- [Timers and timelines](/docs/gameplay/timers-and-timelines/) for cooldowns and delayed effects
 
 - [Weapons and melee](/docs/gameplay/weapons-and-melee/)
 - [Components](/docs/gameplay/components/)

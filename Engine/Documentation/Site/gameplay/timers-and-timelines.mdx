@@ -1,0 +1,128 @@
+---
+title: Timers and timelines
+description: Run code later or on repeat with the world timer manager, schedule graph pins from Visual Scripting, and animate values over time with the Timeline node.
+order: 40
+sources:
+  - Engine/Source/Core/Core/Api/Core/FTimerManager.h
+  - Engine/Source/Gameplay/Game/Api/Game/MWorld.h
+  - Engine/Source/Gameplay/Game/Api/Game/MTimerStatics.h
+  - Engine/Source/Gameplay/VisualScripting/Api/VisualScripting/VisualScriptGraph.h
+  - Engine/Source/Gameplay/VisualScripting/Api/VisualScripting/VisualScriptVM.h
+verifiedAt: 37c95f4067
+---
+
+Most gameplay is "do this in two seconds" or "do this every half second": a grenade fuse, a respawn delay, a poison tick, a door that slides open over a second. The engine gives you two tools. A **timer** calls a function after a delay, once or repeatedly. A **timeline** drives values along curves over a length of time. Use a timer to schedule an event and a timeline to animate a value.
+
+## Timers in C++
+
+Each world owns an `FTimerManager`, reached with `MWorld::GetTimerManager()`. The engine ticks it once per frame, before the gameplay tick. <Source symbol="FTimerManager" />
+
+| Call | What it does |
+| --- | --- |
+| `SetTimer(handle, callback, delaySeconds, loop)` | Arms a timer and writes its `FTimerHandle`. A looping timer re-arms after each fire; a non-looping one clears itself |
+| `SetTimerForObject(handle, object, callback, delaySeconds, loop)` | The same, but drops the timer without firing if `object` has been destroyed by the time it is due |
+| `ClearTimer(handle)` | Cancels it. Safe on an invalid or stale handle |
+| `IsTimerActive(handle)` | True while it is armed, including while paused |
+| `GetTimerRemaining(handle)` | Seconds until the next fire, or `-1.0` for an invalid handle |
+| `PauseTimer(handle)` / `UnPauseTimer(handle)` / `IsTimerPaused(handle)` | Freeze a timer with its remaining time and resume from it |
+| `GetActiveTimerCount()` | How many timers are live |
+
+```cpp title="Fuse.cpp" wrap
+#include "Core/FTimerManager.h"
+#include "Game/AActor.h"
+#include "Game/MWorld.h"
+
+using namespace Mowo;
+
+static FTimerHandle s_fuse;
+
+void LightFuse(MWorld* world, AActor* bomb) {
+	world->GetTimerManager().SetTimerForObject(s_fuse, bomb, []() {
+		s_fuse.Invalidate();
+		// Explode.
+	}, 3.0f);
+}
+```
+
+### Rules that prevent crashes
+
+- **Use the world's manager, not `FTimerManager::Get()`.** The static one is the engine-wide manager and outlives every world. A timer an actor sets there fires after the level has gone, into captured pointers that dangle. World timers die with the world.
+- **Use `SetTimerForObject` when the callback captures an actor.** If the actor is destroyed before the deadline the timer is dropped silently instead of running against a dead object.
+- **Keep the handle if you may cancel.** A handle carries a generation counter, so clearing a handle whose slot was reused cannot cancel the new occupant.
+- **A game module that can unload** gets its timers cleared when it unloads, so a callback never runs into freed code.
+- **Timers use the frame delta.** When the engine pauses, the delta is zero and every timer stops with it.
+
+## Timers from Visual Scripting
+
+A graph's **Delay** node suspends the whole graph. It cannot repeat, and it cannot be cancelled. For anything else use the Timer Library (`MTimerStatics`), which schedules an actor's input pin, the same entry point level wiring uses, so the graph keeps running and the pin's own event graph runs later. <Source symbol="MTimerStatics" />
+
+| Node | Result |
+| --- | --- |
+| `SetTimerByPin(target, pinName, seconds, looping)` | Fires the named custom event on the target actor after `seconds`, once or repeating. Returns an integer handle, or `0` when it could not be armed (no target, no world, no pin name, or a non-positive delay) |
+| `ClearTimer(handle)` | Cancels it; false if it already fired or was cleared |
+| `IsTimerActive`, `GetTimerRemaining` | Query a handle; remaining is `-1` for an unknown handle |
+| `PauseTimer`, `UnPauseTimer`, `IsTimerPaused` | Freeze and resume |
+| `ClearAllTimersForActor(target)` | Cancels every timer this library armed for the actor, for use when you destroy it mid-countdown |
+
+Handles are 32-bit integers, not the packed C++ handle, because a Visual Scripting `int` variable is 32 bits and would truncate it. The table also remembers which world armed each timer, so clearing a handle after a level travel cannot reach into the new world's manager. Keep the returned handle in a variable, or the timer cannot be cancelled.
+
+To build a repeating spawner this way, see [Spawning and pooling](/docs/gameplay/spawning-and-pooling/).
+
+## Timelines
+
+A **Timeline** is a Visual Scripting node that plays for a length of time and pulses an Update output every frame, then a Finished output. <Source symbol="VisualScriptTimeline" /> With no tracks it is the simplest form: a 0 to 1 alpha over the duration. With tracks it can drive several values at once:
+
+| Track type | Output |
+| --- | --- |
+| Float | A scalar curve, to a float pin |
+| Vector | A three-component curve, to a vector pin |
+| Color | A three-component curve authored as a color, to a vector pin |
+| Event | Key times only; an exec pulse fires when the playhead crosses one |
+
+Each key interpolates to the next as `Constant` (holds), `Linear` or `Cubic` (a Catmull-Rom spline through the neighbours). A timeline has a `length` (1 second by default) and a `loop` flag. <Source symbol="VisualScriptCurve" />
+
+The editor side of building one is in [Flow control](/docs/visual-scripting/flow-control/#timeline) and the [Visual Scripting editor](/docs/visual-scripting/editor/) page: add the node, add tracks from its context menu, and edit each curve. A vector or color track gets one curve per component.
+
+<Callout type="warning">
+Latent nodes (`Delay`, `Timeline`, async actions) only suspend in event graphs. Inside a function they run instantly, because a function call cannot yield. Put the timeline in an event graph and fire that graph as a pin, from a timer, from a trigger, or from C++.
+</Callout>
+
+### A slide-open door
+
+<Steps>
+<Step title="Add the timeline">
+In the door's event graph, create a custom event named `Open` and wire it into a **Timeline** node with a length of 1 second.
+</Step>
+<Step title="Add a float track">
+Add a Float track named `Slide` with keys at 0 s (value 0) and 1 s (value 1). `Linear` keys give a constant-speed slide; `Cubic` smooths it through the neighbouring keys.
+</Step>
+<Step title="Apply the value">
+Wire the track's output into a set-location node, multiplying by how far the door travels. Wire **Finished** to whatever should happen when it is fully open.
+</Step>
+<Step title="Trigger it">
+Fire the `Open` pin from a trigger volume, or schedule it with `SetTimerByPin`.
+</Step>
+</Steps>
+
+### Timelines and saved games
+
+A waiting `Delay` or `Timeline` carries on after a hot reload when the saved class compiles to the very program it was waiting in. If you changed anything the program reads, the waiting actions stop and the log names the class. Latches such as `Do Once` reset in that case. See [Visual Scripting](/docs/visual-scripting/).
+
+## Timer or timeline
+
+| You want | Use |
+| --- | --- |
+| A function to run once later | `SetTimer` (C++) or `SetTimerByPin` (graph) |
+| A function to run every N seconds | A looping timer |
+| To cancel or pause the wait | A timer; a `Delay` cannot be cancelled |
+| A value to ease from A to B | A Timeline with a Float track |
+| A value to follow a designed curve while events fire at key moments | A Timeline with value and Event tracks |
+| A long authored cutscene with cameras, animation and audio | The [Sequencer](/docs/gameplay/sequencer/) |
+| An effect that ticks on a stat (damage or heal over time) | A periodic [gameplay effect](/docs/gameplay/damage-types-and-effects/) |
+
+## Common problems
+
+- **A timer never fires.** The handle was a stale or invalid one, the world it was set on was torn down, or the engine was paused. Check `IsTimerActive` and `GetTimerRemaining`.
+- **A graph timer is armed but nothing happens.** `SetTimerByPin` returned `0`. Check that the target is valid, the pin name matches a custom event exactly, and the delay is above zero.
+- **A repeating timer keeps running after you destroy the actor.** Clear it with `ClearAllTimersForActor`, or in C++ use `SetTimerForObject`.
+- **A timeline does nothing inside a function.** It runs instantly there. Move it to an event graph.

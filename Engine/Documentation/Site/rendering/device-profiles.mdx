@@ -10,7 +10,7 @@ sources:
   - Engine/Config/ios-arm64/ios-arm64Engine.ini
   - Engine/Source/Gameplay/Game/Api/Streaming/VramPressureGovernor.h
   - Engine/Source/Gameplay/Game/Api/Streaming/TextureStreamingManager.h
-verifiedAt: c31a0f10d
+verifiedAt: e02e3f511
 ---
 
 A device profile is a rule that recognises a GPU and adjusts the engine for it: it caps the [quality tier](/docs/rendering/quality-tiers/) the auto-detection may pick and sets console variables. It is Mowo's form of Unreal Engine's `DeviceProfiles.ini`. The same files carry a **driver blocklist** that names driver versions known to break the engine and tells the player what to do.
@@ -39,6 +39,27 @@ Vendor=NVIDIA
 TierCap=High
 +CVars=telemetry.Alert.GpuTempC=84
 ```
+
+A profile can build on another with `BaseProfileName=`. It inherits the base's `TierCap`, the `CVarsUpToTier` / `CVarsFromTier` window, its `+CVars` and its `+TextureGroups`; the profile's own entries win per cvar name and per group, and a chain of bases is followed (a cycle or an unknown name is logged and ignored). The matching rules (`Vendor`, `+NameContains`, ...) are never inherited, so the child matches only its own hardware.
+
+```ini title="Config/DefaultDeviceProfiles.ini"
+[DeviceProfile MyGame_Handheld]
+Priority=20
+SteamDeck=True
+BaseProfileName=MyGame_LowVram
++TextureGroups=UI,MaxSize=2048
+```
+
+## Texture groups
+
+Every texture has a usage: World, Character, UI, Effects or Lightmap. Import picks it from the folder the source sits in (`Lightmaps/`, `UI/`, `HUD/`, `Icons/`, `FX/`, `Particles/`, `Characters/`; anything else is World) and the texture's Import Settings can change it. A profile limits a usage per hardware class:
+
+```ini
++TextureGroups=World,MaxSize=2048,LodBias=1
++TextureGroups=Character,MaxSize=4096
+```
+
+`MaxSize` caps the longest side a texture of that usage uploads at, and `LodBias` drops that many more top mips, on top of the texture's own bias, `r.Texture.LODBias` and the tier's bias. The limit is a runtime mip window applied when the texture uploads: nothing is removed from the cook, so one archive serves every hardware class.
 
 ## How a rule matches
 
@@ -93,7 +114,7 @@ What a rule does:
 | `iOS_Apple_A15_Plus`, `iOS_Apple_A13_A14`, `iOS_Apple_Legacy` | Apple A15 and newer; A13 and A14; A12 and older (platform `ios-arm64`, Metal) | High; Medium; Low |
 | `iOS_Generic` | any iPhone or iPad GPU the rows above do not name | Medium |
 
-On Blackwell, Ada and RDNA 4 (`NVIDIA_RTX50`, `NVIDIA_RTX40`, `AMD_RX9000`) the profile also holds a High-plus-hardware-ray-tracing row, a window of exactly the High tier: `r.GI.HWRTGather=1` and `r.RTReflections=1` trace the scene instead of the SDF gather and SSR, and `r.RTShadows=0` leaves sun shadows on the shadow maps. Epic and Cinematic set the same features from their own tier, and a project that has not enabled ray tracing (`r.RayTracing.EnableForProject`) strips them whatever the profile says. Ampere is left out until the rows are measured cheaper than SSR on the RTX 3050.
+On Blackwell, Ada and RDNA 4 (`NVIDIA_RTX50`, `NVIDIA_RTX40`, `AMD_RX9000`) the profile also holds an Epic-plus-hardware-ray-tracing row, a window of exactly the Epic tier: `r.GI.HWRTGather=1` and `r.RTReflections=1` trace the scene instead of the SDF gather and SSR, and `r.RTShadows=0` leaves sun shadows on the shadow maps. Cinematic sets the same features from its own tier. High is left on the SDF gather and SSR because the traced passes were not measured there (an RTX 5070 at High ran a large scene at 10 to 20 fps with them on). A project that has not enabled ray tracing (`r.RayTracing.EnableForProject`) strips them whatever the profile says. Ampere is left out until the rows are measured cheaper than SSR on the RTX 3050.
 
 The iOS profiles follow the same pattern: Metal reports the GPU as `Apple A15 GPU`, and the iPad M-series chips match `Apple_M` and its High cap. A profile's platform token is `ios-arm64` there and `android-arm64` on Android. The Android and iOS platform config (`Engine/Config/android-arm64/android-arm64Engine.ini`, `Engine/Config/ios-arm64/ios-arm64Engine.ini`) sets `r.ShadingPath 1`, so those platforms draw with the [mobile forward path](/docs/rendering/frame-pipeline/#mobile-forward-path) and use the mobile rows of the [quality tiers](/docs/rendering/quality-tiers/).
 
@@ -102,6 +123,8 @@ The Android profiles set a render scale (0.7 at Low, 0.8 at Medium, 0.9 at High)
 The integrated and Apple profiles also set `r.TextureStreaming.PoolSizeMB` (1 to 3 GB): their dedicated VRAM is a firmware carve-out, not the memory the GPU reaches.
 
 The Steam Deck profile keeps Low's shadow budget, effects and view-distance cuts and adds Global Illumination from the Medium row (`sg.GlobalIlluminationQuality=1`), FSR at Quality on the 1280x800 panel (`r.Upscaler=3`, `r.Upscaler.AutoQuality=0`, `r.UpscalerQuality=1`), a 40 fps cap for the panel's 40 Hz mode (`t.MaxFPS=40`; set 60 for the 60 Hz mode), a dynamic-resolution target of 22 ms, and a GPU-hot alert at 97 °C, because the APU runs near 90 °C under load by design. Its cost has not been measured on a Deck.
+
+A profile's resolution settings (`r.UpscalerQuality`, `r.Upscaler.AutoQuality`, `r.RenderScale`, dynamic resolution) shape the game. The editor viewport renders at native resolution whatever they say, until `r.Upscaler.Editor 1` opts it in ([In the editor](/docs/rendering/upscaling-and-anti-aliasing/#in-the-editor)).
 
 ## What you see
 
@@ -113,6 +136,8 @@ At startup the engine logs the device and the verdict:
 ```
 
 Each cvar the profile sets, or leaves because a higher source holds it, gets its own `[DeviceProfile]` line. **Project Settings > Engine > Scalability** shows the matched profile under the tier table.
+
+**Project Settings > Engine > Scalability > Device Profiles** edits the project's profiles without touching the file by hand. Pick an engine profile and choose **Derive A Project Profile** to override only what differs (the new profile inherits the engine's through `BaseProfileName`), or add an empty one. The page edits the match rules, the tier cap and window, the console variables and the texture groups, and **Test A GPU** names the profile a typed GPU, driver, VRAM and platform would match. The file's other sections and comments stay as written. The overrides below are rows on the same page.
 
 Test a rule on any machine:
 
@@ -146,6 +171,8 @@ No dialog appears in an unattended run (`--unattended`, `MOWO_NO_CRASH_REPORTER=
 
 ## Streaming to the VRAM you have
 
+Within the pool, each texture asks for the finest mip the sampler reads at its nearest on-screen size: the level whose texels are at least as dense as the viewport's pixels, measured against the real height of the game window or the editor viewport. The budget pass below coarsens from there.
+
 The texture streaming pool (`r.TextureStreaming.PoolSizeMB`, 0 = auto) is sized at startup from the VRAM class of the GPU, leaving room for the render targets (about 1 GB at 1440p with Global Illumination and shadow pages), the meshlet pool, the OS and other processes:
 
 | VRAM class | Pool |
@@ -160,13 +187,15 @@ A device that reports no dedicated VRAM (a phone, a handheld, a console: one mem
 
 Each class starts a little under its nominal size, since a 4 GB card reports less once the driver takes its share. The automatic pool is then scaled by `sg.TextureQuality` (Low 0.5, Medium 0.75, High and Epic 1, Cinematic 1.25, never above 60 % of the card's memory). A device profile, an INI or the player's **Texture Pool Size** setting overrides it.
 
-While the game runs, the VRAM-pressure governor (`r.TextureStreaming.VramPressure`, on by default) reads the budget the OS grants the process: DXGI `QueryVideoMemoryInfo` on D3D12 and D3D11, `VK_EXT_memory_budget` on Vulkan, the recommended working set on Metal. Over 95 % of it, the pool cap drops below what is resident by the overshoot (split between the texture and mesh pools by what each holds), so the farthest textures lose mips first; under 85 % it relaxes and lifts. The log says when it starts and stops capping, and whenever the budget pass changes what it takes away:
+While the game runs, the VRAM-pressure governor (`r.TextureStreaming.VramPressure`, on by default) reads the budget the OS grants the process: DXGI `QueryVideoMemoryInfo` on D3D12 and D3D11, `VK_EXT_memory_budget` on Vulkan, the recommended working set on Metal. Over 95 % of it, the pool cap drops below what is resident by the overshoot (split between the texture and mesh pools by what each holds), so the farthest textures lose mips first; under 85 % it relaxes and lifts. On D3D12 and Vulkan the budget and usage are re-read from the driver at least every quarter second, so a budget the OS shrinks while the scene is idle (another program took video memory) reaches the governor at its next sample. The log says when it starts and stops capping, and whenever the budget pass changes what it takes away:
 
 ```text
 [Runtime] Texture streaming: 41 texture(s) 63 mip level(s) below the detail their screen size wants, to fit a 1043 MB pool (VRAM 3010 / 2048 MB used, capped by VRAM pressure)
 ```
 
 The editor and Play-in-Editor stream too (`texture.Streaming.Editor`: -1 = on while a pool is set, which the automatic pool above does on a known card; 0 = off; 1 = on). Residency lives on the shared texture the materials already point at, so nothing in the open level is edited or saved differently: far textures drop to a coarse mip window with a permanently resident tail under the pool, and detail returns as the viewport camera approaches. The pool is the same class pool scaled by `sg.TextureQuality`, and the VRAM-pressure governor applies. Turning the cvar off streams every texture back to full resolution. Previews that draw a texture the level also uses see its current window; Play in the editor judges distance from the editor viewport camera.
+
+Mesh levels of detail stream the same way: a mesh's finer levels leave the GPU when no view needs them and return when one does, for static and skinned meshes (the bone indices and weights live in each vertex, so they restore with it). A level the cooked archive holds is read through the streaming IO queue before it uploads, so a camera cut never reads the file on the render thread; each update uploads a bounded number of megabytes and the rest arrive over the next few frames, coarser levels drawing meanwhile.
 
 `r.TextureStreaming.ForceBudgetMB` treats the OS budget as that many megabytes, so the pressure path can be watched on a card with room to spare.
 

@@ -1,0 +1,268 @@
+---
+title: Mowo Virtual Interiors (MVI)
+description: Interiors that stream in before a door opens, keep the door shut until they are ready, and show behind windows as baked impostors while they are away.
+order: 13
+status: partial
+sources:
+  - Engine/Source/Gameplay/MVI/Api/MVI/InteriorComponent.h
+  - Engine/Source/Gameplay/MVI/Api/MVI/InteriorPortalComponent.h
+  - Engine/Source/Gameplay/MVI/Api/MVI/MVirtualInteriorStatics.h
+  - Engine/Source/Gameplay/MVI/Api/MVI/VirtualInteriorSystem.h
+  - Engine/Source/Gameplay/MVI/Api/MVI/PortalGraph.h
+  - Engine/Source/Gameplay/MVI/Api/MVI/InteriorTypes.h
+  - Engine/Source/Gameplay/MVI/Api/MVI/DoorGate.h
+  - Engine/Source/Gameplay/MVI/Api/MVI/InteriorStreaming.h
+  - Engine/Source/Gameplay/MVI/Api/MVI/InteriorImpostor.h
+  - Engine/Source/Gameplay/MVI/Api/MVI/VirtualInteriorsConfig.h
+  - Engine/Source/World/WorldEvents/Api/MUWI/WorldEvent.h
+  - Engine/Source/Gameplay/Game/Api/Scene/Scene.h
+  - Engine/Source/Audio/Audio/Api/Audio/Components/PortalComponent.h
+  - Engine/Source/Audio/Audio/Api/Audio/SoundPropagation.h
+verifiedAt: f2764f487c
+---
+
+Entering a building should not hitch and should not show a hole. Mowo Virtual Interiors (MVI) treats an interior as its own streamed unit. It streams in while the player walks up to the door. The door waits shut until the room is there. Windows show a baked image of the room while it is away. The view draws no interior that no open door, window or opening shows. You mark up buildings with two components, a box and its portals, and MVI does the rest.
+
+<Callout type="warning">
+**Status.** New in this build and off by default for games: tick **Mowo Virtual Interiors (MVI)** on the **Features** tab of **Window ▸ Features & Kits** (category Engine Features) so your game loads and packages it, then restart. The editor always has it. Available: the Interior and Interior Portal components, the portal graph, streaming demand and holds, gated doors, portal culling of the main view, baked window impostors, audio rooms, the Portal State event, Visual Scripting nodes, the Virtual Interiors panel and the `mvi.*` settings. MVI does not move your door meshes: you animate them from the door's state. Door wait times have not been measured on a large city yet. Level instances are not a unit an interior can stream as; use cells and data layers.
+</Callout>
+
+## What you'll see in your game
+
+- **A door that never opens onto a hole.** The player runs up to a shop. The shop's cells start streaming while they are still in the street. If they press the door before the room is in, the door waits shut. It opens the moment the room is resident. A hint such as "locked" or a short pause covers the wait, and the wait time is measured.
+- **A lit window with a room behind it.** From across the street, a window shows a room with depth and parallax, as the player moves. It is one quad with a baked image. When the real room streams in, the quad gives way to it without a smear.
+- **A city of buildings that cost nothing when closed.** Inside a flat you see the flat and what its open doors and windows reveal. On the street you see a building's inside only through a window or an open door. Every other interior's content is left out of the view.
+
+## How it works
+
+MVI runs in Play and in the game, once a frame at the end of the post-physics phase, after gameplay has moved the camera and asked its doors. The level you edit is never changed by it: every interior draws and every door stays where you left it.
+
+<Flow steps={["Portal graph", "Demand", "Hints and holds", "Residency", "Doors", "View"]} highlight={3} caption="One frame of the interior system" />
+
+### Interiors and portals
+
+| Component | What it is |
+|---|---|
+| **Interior** | An oriented box around its entity (it follows the entity's rotation and scale) with an **Interior Name**, a **Priority**, the **Streaming Grid** its content lives in, an optional **Data Layer**, CPU and GPU memory estimates, the **Audio Room** it is for sound, and the **Impostor Tile Size** of its window impostor. The entity's children are its content |
+| **Interior Portal** | A door, window or opening (**Kind**). It lies in the entity's local XY plane (**Width** along X, **Height** along Y) with local +Z pointing out of the interior, the same convention as the audio **Portal** component, so one entity can carry both |
+
+An Interior Portal names its interior in **Interior**, or takes the nearest Interior above it among its ancestors, or the interior whose box it sits in. **Leads To** names the interior on the other side (a door between two flats). Empty is the street.
+
+Nested interiors (a closet in a hall) resolve to the higher **Priority**, then the smaller box. The graph rebuilds by itself when any Interior or Interior Portal changes or moves, and keeps every door's state across the rebuild.
+
+### Streaming
+
+The interior's unit is every cell of its **Streaming Grid** its box overlaps, plus its **Data Layer** when it names one. Give interiors a grid of their own with a cell height, so a tower streams by floor and culling an interior never hides the street that shares its cells. Empty uses the default grid. **None** means the content is authored inline and always there. See [Mowo World Cells (MWC)](/docs/technology/world-cells/) for cells and grids.
+
+Each frame every door, window and opening within `mvi.DoorRadius` of the main camera or a **Streaming Source** raises its interior's importance:
+
+| Contribution | Setting | Default |
+|---|---|---|
+| Standing at a portal, fading to 0 at the radius | `mvi.ProximityImportance` | 0.45 |
+| Looking straight at it, scaled by closeness | `mvi.FacingBonus` | 0.4 |
+| Reaching it within a lookahead at current speed | `mvi.ApproachBonus`, `mvi.ApproachSeconds` | 0.3, 4 s |
+| A window counts this share of a door | `mvi.WindowWeight` | 0.5 |
+
+A source inside an interior wants it outright. The importance reaches [Mowo Predictive Streaming (MPS)](/docs/technology/predictive-streaming/) as gameplay hints on the interior's cells. A hint outlives its last refresh by `mvi.HintLingerSeconds`, so a glance away does not cancel cells about to be needed. An interior wanted less than `mvi.MinImportance` gets no hint. An interior a source stands in, or a door waits on, is also held the way a source in range would hold it.
+
+The data layer is switched on while the interior is wanted (activating a layer spawns from cells already resident and never reads a file) and off again when nothing wants it. A layer your gameplay switched on is left alone.
+
+An interior is **resident** when every one of its cells is resident with its entities spawned and its data layer is on. A level that does not stream has every interior resident.
+
+### Doors
+
+A door has a state:
+
+| Value | State | Meaning |
+|---|---|---|
+| 0 | Closed | Shut |
+| 1 | Waiting | Asked to open, shut until the interior is resident |
+| 2 | Opening | Swinging open over its **Open Seconds** (`mvi.DoorOpenSeconds` when 0) |
+| 3 | Open | Fully open |
+| 4 | Closing | Swinging shut |
+| 5 | Refused | Waited `mvi.DoorMaxWaitSeconds` and gave up. Stays shut until asked again |
+
+A door between two interiors waits for both. Turn **Wait For Interior** off for a door that only leads to a corridor already loaded. With `mvi.DoorMaxWaitSeconds` at 0 a door waits for as long as streaming takes. Windows and openings are always open. The system publishes the state and the **open fraction** (0 shut, 1 open) on the portal; your door animation reads them. It does not move the door mesh itself.
+
+For sound each interior is a room under its **Audio Room** name, with no Room Volume to place, so a reverb zone bound to that name fills it ([Acoustics](/docs/gameplay/acoustics/)). The door drives the audio **Portal** on its entity, so the swing is heard as it is seen. A door, window or opening with no Portal joins the rooms on its two sides by itself: a door by how far it stands open, and a window as shut glass.
+
+Each change of state goes out as a **Portal State** event on the [Mowo Unified World Interaction (MUWI)](/docs/technology/unified-world-interaction/) channel of that name, which never drops. The source is the portal's entity, the target the interior's, the tag the new state, the impulse 1 when the door is heading open and 0 otherwise, and the speed field the seconds it waited. The event is marked Saved, but a save does not restore door states yet: after a load every door starts as its **Start Open** says.
+
+### What the view draws
+
+Inside an interior you see it and whatever its open portals reveal, chained up to `mvi.MaxPortalDepth` portals deep, each portal narrowing the view to its opening. Outside, an interior draws only when an open door, a window (unless `mvi.WindowsTransmit` is 0) or an opening shows it. Interiors that no portal shows have their content (the Interior entity's children, and the entities its own grid's cells spawned) left out of every view of the game. Doors, windows and what hangs under them always draw: they are part of the street. Keep a building's outer shell on an entity that is not a child of its Interior.
+
+### Window impostors
+
+While an interior is away, its windows draw a baked interior-mapping impostor. The window's pixel follows the view ray into a box the size of the room and reads the wall, floor or ceiling it hits from an atlas of the five faces (back, left, right, floor, ceiling in a 3 by 2 grid). The room has depth and parallax from every angle for the cost of one quad. The window's own mesh is the impostor. It is left out of the view once the real room has streamed in, so keep the real glass on another entity. With `mvi.Impostors` at 0 the impostor never draws.
+
+The impostor material's parameters are **Room Half Extents**, **Window Rect**, **UV Flip** and **Interior Light**: how bright the room reads from outside, by day and by night. When a window's impostor gives way to the real room, the pixels behind it change depth, and the renderer's history-validity signal drops their temporal history, so the swap does not smear.
+
+## Set it up in the editor
+
+<Steps>
+<Step title="Turn MVI on for your game">
+Open **Window ▸ Features & Kits**, go to the **Features** tab and tick **Mowo Virtual Interiors (MVI)**. Restart the editor. The editor itself always has MVI, so you can try it in Play before you tick it. The box is for the game you package.
+
+<Screenshot id="technology-virtual-interiors-features-tab" alt="The Features & Kits window on the Features tab with Mowo Virtual Interiors (MVI) ticked in the Engine Features category, next to the Mowo Traffic Intelligence (MTI) row" caption="Enabling MVI for a game." />
+</Step>
+<Step title="Put the building's content in cells">
+Author the building's content so that it lives in cells of a streaming grid of its own, or in a data layer. Keep the outer shell, the street side of the walls and the real window glass on entities that are not children of the Interior. If the content is authored inline and always loaded, set **Streaming Grid** to **None**. Doors still work, with nothing to wait for.
+</Step>
+<Step title="Add an Interior">
+Create an empty entity at the room's centre. In **Details**, choose **Add Component** and add **Interior** (category World). Set **Interior Name**, size the box with **Half Extents** (metres, default 4 by 2.5 by 4), and set **Streaming Grid**, **Data Layer** and **Priority**. Parent the room's props under this entity. Fill in **CPU Memory Estimate** and **GPU Memory Estimate** when the cook has not stamped a size on the cells.
+
+<Screenshot id="technology-virtual-interiors-interior-component" alt="The Details panel for a shop entity in a test level with the Interior component expanded: Interior Name Shop_01, Half Extents 4 / 2.5 / 4 m, Priority 0, and the Streaming, Audio and Impostor groups open showing Streaming Grid, Data Layer, memory estimates, Audio Room and Impostor Tile Size 256" caption="The Interior component." />
+</Step>
+<Step title="Add the doors, windows and openings">
+Create an entity at each door, window or opening. Add **Interior Portal** (category World). Set **Kind**, **Width** and **Height**, and rotate the entity so its local +Z points out of the room. Put the **Interior** name in, or parent the portal under the Interior. Set **Leads To** for a door between two interiors. For a door, set **Open Seconds** and leave **Wait For Interior** on. If the entity also has an audio **Portal** component, MVI drives its open fraction.
+
+<Screenshot id="technology-virtual-interiors-portal-component" alt="The Details panel for a door entity with the Interior Portal component expanded: Kind Door, Interior Shop_01, Width 1, Height 2.1, the Door group with Start Open, Open Seconds and Wait For Interior, and the Impostor group with the flip toggles and Impostor Material" caption="The Interior Portal component on a door." />
+</Step>
+<Step title="Bake the window impostors">
+Stop Play. Open **Window ▸ Debug & Profiling ▸ Virtual Interiors** and press **Bake Impostors**. It captures the five faces of every interior that has a window with a mesh, from the centre of the room, composes them into an atlas of the interior's **Impostor Tile Size** per face, and writes the atlas and an impostor material under the project's `VirtualInteriors` content folder. It sets the material on the window's mesh and in the portal's **Impostor Material**. The bake only runs while you edit the level: during Play the panel says "Stop Play to bake impostors". If a window shows the room mirrored, tick **Impostor Flip U** or **Impostor Flip V** on its portal and bake again.
+
+<Screenshot id="technology-virtual-interiors-bake-impostors" alt="The Virtual Interiors panel in edit mode (not Play) with the Impostor bake row showing a finished bake status and the Bake Impostors button highlighted, beside the viewport showing a window quad with the baked room" caption="Baking window impostors." />
+</Step>
+<Step title="Tune the settings">
+Open **Project Settings ▸ Engine ▸ Virtual Interiors** (its breadcrumb reads World Partition › Virtual Interiors). The page has three groups: the system, **Doors** and **Priority**. Every `mvi.*` variable in the settings reference below is there.
+
+<Screenshot id="technology-virtual-interiors-project-settings" alt="Project Settings open on Engine ▸ Virtual Interiors, showing the Virtual Interiors and Portal Culling switches, Max Portal Depth, and the Doors and Priority groups with Door Open Seconds and Door Radius visible" caption="The Virtual Interiors settings." />
+</Step>
+<Step title="Play and check">
+Press Play, walk to the door and open it. Watch the panel (next section) for the door's wait and the interior's residency.
+</Step>
+</Steps>
+
+## Inspect it while it runs
+
+Open **Window ▸ Debug & Profiling ▸ Virtual Interiors**. Under **VIRTUAL INTERIORS** it shows live values in Play and in the game. In the edited level it shows "Not running — it runs in Play and in the game".
+
+| Row | What it shows |
+|---|---|
+| State | Interiors, how many are resident, visible and held, portals, and the system's update time in ms |
+| View | Which interior the camera stands in (or the exterior), whether the street is visible, entities culled and portal tests |
+| Doors | Doors waiting and for how long, the session's waits (last and longest in ms) and refusals |
+| Streaming | Hints, impostor windows shown and graph rebuilds |
+| Impostor bake | The status of the last bake |
+| **INTERIORS** table | Each interior with its state, then cells, importance and memory |
+
+Buttons: **Virtual Interiors**, **Portal Culling** and **Gate Doors** toggle `mvi.Enable`, `mvi.PortalCulling` and `mvi.GateDoors` (each shows On or Off). **Log Stats**, **Dump Graph** and **Rebuild Graph** run `mvi.Stats`, `mvi.Dump` and `mvi.Rebuild`. **Bake Impostors** bakes.
+
+<Screenshot id="technology-virtual-interiors-panel" alt="The Virtual Interiors panel docked beside the viewport during Play in a test street, with State, View, Doors and Streaming rows filled in, a door in the Doors row showing one waiting, and the Interiors table listing three interiors with one resident and two away" caption="The Virtual Interiors panel in Play." />
+
+On an Interior in **Details** you see its cells live, residency, visibility and importance. On an Interior Portal you see its door state, open fraction and wait. These are runtime-only fields that MVI fills in.
+
+Console commands: `mvi.Stats` prints the interiors, the view, the doors waiting and the session's waits. `mvi.Dump` prints the portal graph, every door with its state and the graph's problems. `mvi.Rebuild` rebuilds the graph on the next frame.
+
+In [Mowo Trace (MTR)](/docs/technology/mowo-trace/) MVI publishes these counters every frame: `mvi.DoorWaitMs` (the longest wait running now), `mvi.DoorsWaiting`, `mvi.Interiors`, `mvi.Resident`, `mvi.Visible`, `mvi.Held`, `mvi.Hints`, `mvi.ImpostorsShown`, `mvi.CulledEntities` and `mvi.UpdateMs`. A wait the player notices means the streaming budget is too tight, and `mvi.DoorWaitMs` is how you see it. Door state changes are also on the Portal State event channel, which the Interaction Events panel and the trace's world-event channel record with the other [world events](/docs/technology/unified-world-interaction/).
+
+## Visual Scripting
+
+Every node is on **Virtual Interior Statics**. A door is the actor that carries its Interior Portal; an interior is its **Interior Name**.
+
+| Node | What it does |
+|---|---|
+| Open Interior Door, Close Interior Door | Ask the door to open or close. The door waits for its interior and opens once it is there. False when the actor carries no door |
+| Get Interior Door State | 0 Closed, 1 Waiting, 2 Opening, 3 Open, 4 Closing, 5 Refused, -1 when the actor carries no door |
+| Get Interior Door Open Fraction | 0 shut to 1 open |
+| Get Interior Door Wait Seconds | Seconds the door has been waiting so far, 0 when it is not waiting |
+| Is Interior Resident | Every cell resident and spawned, and its data layer on |
+| Is Interior Visible | The main view sees into it this frame |
+| Get Interior Streaming Progress | Resident cells over all cells, 0 to 1 |
+| Get Viewer Interior | The interior the main camera stands in; empty outside |
+| Prefetch Interior | Streams an interior ahead of need with an importance (0 to 1) for a number of seconds (0 until cleared). False for an unknown interior or a level that does not stream |
+| Clear Interior Prefetch | Ends a prefetch |
+
+In C++, `RequestOpen()` and `RequestClose()` on the `InteriorPortalComponent` do what Open and Close do.
+
+Worked example: a shop door that shows "locked" if the room is slow.
+
+1. On the player's interact event for the door actor, call **Open Interior Door** with the door actor.
+2. Every 0.1 seconds while the player holds the prompt, call **Get Interior Door State** with the door.
+3. When it is 1 (Waiting), show a short "opening" prompt. When it is 2 or 3, hide it.
+4. When it is 5 (Refused), play the locked rattle and show "locked". Set `mvi.DoorMaxWaitSeconds` above 0 so a door can reach Refused.
+5. Each frame while the state is 2, 3 or 4, read **Get Interior Door Open Fraction** and set the door mesh's rotation from it.
+
+Before a cutscene that cuts inside a building, call **Prefetch Interior** with importance 1 and a few seconds, then **Clear Interior Prefetch** when the cut is done.
+
+## C++
+
+Every Visual Scripting node is a function on `MVirtualInteriorStatics`. The running system is `FVirtualInteriorSystem`; reach it with `GetActive()`. It gives you the graph, each interior's runtime state and the statistics, and `RequestDoor(entity, open)` asks a door. To react to doors, consume the Portal State channel on the world event router.
+
+<Source path="Engine/Source/Gameplay/MVI/Api/MVI/MVirtualInteriorStatics.h" /> <Source path="Engine/Source/Gameplay/MVI/Api/MVI/VirtualInteriorSystem.h" /> <Source path="Engine/Source/Gameplay/MVI/Api/MVI/InteriorComponent.h" /> <Source path="Engine/Source/Gameplay/MVI/Api/MVI/InteriorPortalComponent.h" />
+
+```cpp title="InteriorReport.cpp"
+#include <Logging/Logger.h>
+#include <MVI/VirtualInteriorSystem.h>
+
+#include <string>
+
+void ReportInterior(const std::string& name) {
+	const Mowo::FVirtualInteriorSystem* system = Mowo::FVirtualInteriorSystem::GetActive();
+	if (!system) {
+		return;
+	}
+
+	const Mowo::FInteriorRuntimeState* interior = system->FindInterior(name);
+	if (!interior) {
+		return;
+	}
+
+	MOWO_LOG_INFO("Interior %s: %u of %u cells, resident %d, visible %d, importance %.2f, %u doors waiting", name.c_str(), interior->cellsLive, interior->cellCount, interior->resident ? 1 : 0, interior->visible ? 1 : 0, interior->importance, interior->doorsWaiting);
+}
+```
+
+## Settings reference
+
+All of these are on **Project Settings ▸ Engine ▸ Virtual Interiors** and are console variables.
+
+| Variable | Default | Effect |
+|---|---|---|
+| `mvi.Enable` | 1 | 0 turns it all off: every interior draws and doors open at once |
+| `mvi.PortalCulling` | 1 | Cull from the main view the interiors no open door, window or opening shows |
+| `mvi.MaxPortalDepth` | 4 | Portals deep the view may chain; interiors past it are culled |
+| `mvi.WindowsTransmit` | 1 | 0 treats windows as walls for visibility (frosted or curtained glass) |
+| `mvi.Impostors` | 1 | 0 never draws window impostors |
+| `mvi.GateDoors` | 1 | 0 opens doors at once, onto whatever has loaded |
+| `mvi.DoorOpenSeconds` | 0.6 | Seconds a door takes from shut to open, for doors that do not set their own |
+| `mvi.DoorMaxWaitSeconds` | 0 | A door that waited this long is Refused. 0 waits as long as streaming takes |
+| `mvi.DoorRadius` | 30 | Metres within which a portal raises its interior's priority |
+| `mvi.ProximityImportance` | 0.45 | Importance of standing at a portal, fading to 0 at the radius |
+| `mvi.FacingBonus` | 0.4 | Added when the source looks straight at a portal |
+| `mvi.ApproachBonus` | 0.3 | Added when the source will reach a portal within `mvi.ApproachSeconds` |
+| `mvi.ApproachSeconds` | 4 | How far ahead the approach bonus looks |
+| `mvi.WindowWeight` | 0.5 | How much a window counts against a door |
+| `mvi.MinImportance` | 0.05 | An interior wanted less than this gets no streaming hint |
+| `mvi.HintLingerSeconds` | 3 | Seconds a hint outlives its last refresh |
+
+## Performance and budgets
+
+MVI does its work once per frame in the post-physics phase and reports it as `mvi.UpdateMs` (also the State row of the panel). Each frame it checks the authoring components for changes, scores the portals near each streaming source, steps every door, and floods the portal graph for the main view. The cost grows with the number of interiors, portals and streaming sources, not with the size of the level.
+
+- **Streaming.** MVI asks for cells, it does not read files. Its hints and holds go through the same streaming manager as everything else, so the MPS budgets and stage limits still apply. A door that waits long means those limits are too tight for your interior sizes. Fill in the interior's memory estimates so the panel's memory column is meaningful.
+- **Culling.** Culling an interior removes its entities from the main view, which saves draw and animation work for every closed building.
+- **Impostors.** One quad and one texture per window. The atlas is three tiles wide and two tall, so a **Impostor Tile Size** of 256 gives a 768 by 512 image per interior.
+- **Render Budget Governor and Simulation Lattice.** MVI does not read the stage budgets of [Mowo Render Budget Governor (MRBG)](/docs/technology/render-budget-governor/) and has no setting that depends on them. It does not use the tiers of [Mowo Simulation Lattice (MSL)](/docs/technology/simulation-lattice/). What it saves reaches them indirectly: interiors that are culled or not resident cost less to draw and to stream.
+
+## Limits and known issues
+
+- An interior is cells and a data layer. Level instances do not stream as interiors.
+- The impostor material builds its room frame from the window's normal and the world's up axis, so it is for upright windows. A sloped roof light shows a skewed room.
+- The impostor is a still image of the room as it was baked. Moving or lit-by-gameplay content inside is not in it.
+- Bake Impostors runs only on the edited level, not during Play.
+- Culling is worked out from the main camera and applies only to the view that camera renders through. Scene captures (a reflection or security camera inside an interior), other split-screen players' views and the editor's own camera in Play draw every interior. It removes only entities of the interior. Doors and windows always draw.
+- An Interior's content cells must not be shared with the street unless culling is off: a cell of the default grid is not culled with its interior.
+- MVI does not animate door meshes. A door's visible swing is yours to drive from its state and open fraction.
+- Door wait times have not been measured on a large city.
+- A save does not keep door states; doors come back as their **Start Open** says.
+
+## Related
+
+- [World Cells](/docs/technology/world-cells/) for cells, grids and ownership
+- [Predictive Streaming](/docs/technology/predictive-streaming/) for the hints MVI raises
+- [Unified World Interaction](/docs/technology/unified-world-interaction/) for the Portal State event
+- [Render Budget Governor](/docs/technology/render-budget-governor/) and [Simulation Lattice](/docs/technology/simulation-lattice/)
+- [Mowo Trace](/docs/technology/mowo-trace/) for the `mvi.*` counters
+- [Acoustics](/docs/gameplay/acoustics/) for audio rooms and portals
+- [Actors and world](/docs/gameplay/actors-and-world/)

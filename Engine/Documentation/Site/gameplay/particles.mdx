@@ -18,7 +18,7 @@ sources:
   - Engine/Source/Gameplay/Game/Api/Game/Components/TrailRendererComponent.h
   - Engine/Source/Gameplay/Game/Api/Game/Components/LineRendererComponent.h
   - Engine/Source/Gameplay/Game/Api/Game/Components/LaserBeamComponent.h
-verifiedAt: 6967790a0
+verifiedAt: e736d3d0f
 ---
 
 A particle effect is an emitter whose behavior is built from a stack of modules. Emitters simulate and render the same way in the editor viewport, in play-in-editor and in the packaged game, so you see an effect where you place it.
@@ -64,7 +64,7 @@ The details panel edits a selected module's values in place: numbers, on/off swi
 | Emission | Rate per second, max particles, a one-shot `burstCount` that fires once at start |
 | Lifetime and start | Lifetime range, start velocity, speed, size and color |
 | Simulation | `CPU` (default) or `GPU` |
-| Rendering | `Billboard` or `Mesh`; `Unlit` or `Lit` shading; texture and flipbook (`subUVColumns`, `subUVRows`); soft particles (`softFadeDistance`); alpha, additive or multiply blending |
+| Rendering | `Billboard`, `Mesh` or `Decal`; `Unlit` or `Lit` shading; texture and flipbook (`subUVColumns`, `subUVRows`); soft particles (`softFadeDistance`); alpha, additive or multiply blending; **Low Resolution** (`lowResolution`) draws the emitter into the reduced-resolution translucency target, a quarter of the fill at the default scale, for big soft smoke and glows (multiply emitters ignore it; `r.Particles.LowRes 2` sends every alpha and additive emitter there, see [Post-processing](/docs/rendering/post-processing-and-volumes/#reduced-resolution-translucency)) |
 | Billboard alignment | `Camera`, `Horizontal`, `Vertical` or `Stretched` along velocity |
 | Culling | `cullDistance`; 0 never culls |
 
@@ -72,7 +72,7 @@ The details panel edits a selected module's values in place: numbers, on/off swi
 
 | Module | Does |
 | --- | --- |
-| `Shape` | Spawn volume: sphere, hemisphere, cone, box, circle, edge or point |
+| `Shape` | Spawn volume: sphere, hemisphere, cone, box, circle, edge or point, or the triangles of a mesh (`MeshSurface`, `SkeletalSurface`) |
 | `Velocity` | Orbital and radial velocity, speed over life |
 | `Color`, `Size` | Gradients over life |
 | `Force`, `Noise` | Constant forces and turbulence |
@@ -80,10 +80,31 @@ The details panel edits a selected module's values in place: numbers, on/off swi
 | `Rotation` | Spin |
 | `Collision` | Bounces off the scene |
 | `Light` | Turns the brightest particles into point lights |
-| `Expression` | A small script run on spawn or update, with up to four custom per-particle attributes (`attr.name`) |
+| `Expression` | A small script run on spawn or update, with named typed per-particle attributes (`attr.name`), up to 16 components per emitter, and an `iterations` count |
+| `Grid` | GPU emitters only: particles exchange velocity and density through a regular grid, for fluid-like motion |
 | `SubEmitter` | Spawns particles in a child emitter on a parent's birth, death or collision |
 
 <Source path="Engine/Source/Simulation/Particles/Api/Particles/ParticleModule.h" />
+
+### Custom attributes
+
+An `Expression` script reads and writes named attributes that live on the particle for its whole life: `attr.heat = attr.heat + dt`. An attribute is a `float`, `vec2`, `vec3`, `vec4` or `int`, read as `attr.name` (or `attr.name.x` to `.w` for a vector), and starts at zero. Declare the type in the module's attribute list (`name:type`); a name you do not declare is a `float`, or a vector sized by the components the scripts touch. All attributes of an emitter share 16 components, stored as separate columns per attribute, so an emitter that declares none pays nothing. A script can hold up to 64 locals. Attributes work on CPU and GPU emitters, and other modules on the emitter see the same values. Effects saved before attributes existed load unchanged.
+
+### Spawning on a mesh
+
+The `Shape` module's `MeshSurface` and `SkeletalSurface` shapes spawn particles uniformly over the triangles of a model, by area. Set `surfacePath` to the model. `MeshSurface` uses a static mesh in its rest pose. `SkeletalSurface` poses the sampled triangle with the emitter entity's animator, so particles ride a moving character; give it `boneFilter` (bone names, separated by commas) to spawn only on triangles that have a vertex those bones move more than any other bone. A model that cannot be read spawns at the emitter and logs a warning.
+
+### Simulation stages
+
+An `Expression` with `iterations` above 1 runs its script that many times a frame, each with `dt / iterations`: sub-stepping for an integration that is not stable at the frame time. A GPU emitter can also carry a `Grid` module (the particle editor's Add Module list offers it, with cell counts, cell size, velocity blend, pressure and iterations): each frame its particles scatter velocity and density into a grid centred on the emitter, then gather it back, so neighbours drag toward each other's velocity (`velocityBlend`) and push away from denser cells (`pressure`). The limits are deliberate: nearest-cell exchange with no grid advection or boundary conditions, particles outside the box are untouched, at most 128 cells per axis and 2 million cells in all. It does nothing on a CPU emitter.
+
+### Decal particles
+
+Set an emitter's render mode to `Decal` and name a `decalMaterialPath` (a decal material, as a `DecalProjector` uses): every live particle projects the material onto the surfaces under it through the scene's deferred decal pass. The box is the particle's size wide and `decalDepth` deep, projected downward, and the particle's alpha is the decal's fade, so an alpha-over-life module fades the mark. At most 256 decals per emitter are drawn (the newest). Decal mode needs a CPU emitter. The particle asset preview draws decal particles too, onto the preview floor.
+
+### Lit particles
+
+`Lit` shading takes the sun and, when Global Illumination is on and the volumetric fog froxel grid is live, the indirect light stored in that grid, so a smoke column is tinted by the coloured light around it rather than only by the sun and a flat ambient. Without the grid a lit particle falls back to the sun plus ambient. CPU and GPU emitters shade the same way.
 
 ### Sub-emitters
 
@@ -101,7 +122,7 @@ The `Collision` module treats each particle as a sphere of `radius` and bounces 
 | Mesh render mode | Yes | No, billboards only |
 | Frustum culling and the fill budget | Yes | Distance from the emitter only |
 
-GPU emitters are spawned on the CPU and aged, moved, collided, sorted and drawn on the GPU. Expression scripts run on both paths. CPU emitter trees simulate in parallel (`fx.Particles.Parallel`). <Source symbol="ParticleSystem" />
+GPU emitters are spawned on the CPU and aged, moved, collided, sorted and drawn on the GPU. Their compute launches are sized from the live particle count, not the pool capacity, so a million-slot pool with 200 live particles costs about what 200 do. Expression scripts run on both paths. CPU emitter trees simulate in parallel (`fx.Particles.Parallel`). <Source symbol="ParticleSystem" />
 
 ## Effects scalability
 
@@ -117,6 +138,8 @@ Particle cost in a real scene is mostly fill. The scalability tiers scale every 
 | `r.Effects.LogStats` | Logs submitted, culled and dropped emitters every N views |
 
 The Low / Med / High / Epic switch over the particle editor's preview applies the same Effects row the game uses for that tier (spawn rate, particle cap, cull distance, emitter cap) and restarts the preview so the change shows at once. High and Epic share one row, so they look identical.
+
+Emitters the camera cannot see are throttled instead of simulated every frame: one that is off screen, past its cull distance or over the emitter or overdraw budget steps only every `fx.Particles.CulledTickInterval` frames (default 4; twice that past the cull distance; 0 or 1 turns throttling off). The skipped time is banked and replayed as a few sub-steps (at most half a second), so an emitter that comes back on screen is continuous rather than restarting. An emitter with `alwaysRelevant` set is never throttled.
 
 An emitter that alone exceeds the overdraw budget still draws, so an effect never flickers out in front of the player. See [Rendering](/docs/rendering/) for the quality tiers.
 

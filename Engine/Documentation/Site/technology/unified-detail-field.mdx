@@ -1,0 +1,274 @@
+---
+title: Mowo Unified Detail Field (MUDF)
+description: Wetness, puddles, snow, mud, dust, blood, scorch and wear as one tiled world field that the lighting, the weather and gameplay all read.
+order: 8
+status: partial
+sources:
+  - Engine/Source/World/DetailField/Api/MUDF/DetailField.h
+  - Engine/Source/World/DetailField/Api/MUDF/DetailFieldTypes.h
+  - Engine/Source/World/DetailField/Api/MUDF/DetailChannels.h
+  - Engine/Source/Gameplay/Game/Api/Game/MEnvironmentStatics.h
+  - Engine/Source/Simulation/Components/Api/Components/GameplayWeather.h
+  - Engine/Source/Gameplay/Game/Api/Scene/Scene.h
+  - Engine/Source/Gameplay/Game/Api/Game/Components/WeatherZoneComponent.h
+verifiedAt: f2764f487c
+---
+
+Mowo Unified Detail Field (MUDF) stores what lies on the ground once, per position: wetness, puddles, snow, mud, dust, blood, scorch, damage, flattening, temperature and contamination. The lighting draws it, the weather fills and dries it, and gameplay reads it. The puddle you see is the one a tyre drives through. You do not paint any of it: it builds from the weather and from what happens in the world, and you tune it with a few settings and read it from scripts.
+
+<Callout type="warning">
+**Status.** Available now: the channels, the three stored levels and the overlay, budgeted batched stamps, staggered drying and melting, CPU queries, per-wheel vehicle grip, wheel tracks and skids, footsteps, impacts, hits, explosions, lightning and trampled vegetation from [Mowo Unified World Interaction (MUWI)](/docs/technology/unified-world-interaction/), footstep and contact sounds that follow the ground, the GPU page buffer, roofs that keep the ground under them dry, save-game deltas, Visual Scripting nodes, the Project Settings section and the editor panel. Weather wetness, puddles and snow cover live only in the field; there is no separate path. Limits are listed at the end, among them that only the first eight channels are drawn.
+</Callout>
+
+## What you'll see in your game
+
+- **Rain darkens a road.** When a Weather actor starts to rain, porous surfaces darken first, smooth ones take a film, and after a while puddles fill the low spots. When the rain stops the road dries, and the puddles outlast the film around them.
+- **A car drives through a puddle.** Each wheel in contact reads the ground under it. The wheel in the puddle loses grip while the others keep it, and the tyre sound is the splash of standing water instead of tarmac.
+- **Boots and tyres leave tracks.** On wet ground a footstep leaves mud and a brief wet print. A wheel leaves a track every half metre, and a full rut while it skids. On snow, steps trample it.
+- **A grenade scorches the street.** An explosion leaves scorch, damage and heat over its radius, and dust. A hit on flesh leaves blood. Each stain relaxes toward clean at its own rate.
+- **A bridge keeps the ground dry.** Under a roof, a bridge or a canopy with collision, rain and snow stop building up, while the street beside it gets wet.
+
+## Channels
+
+Each channel has a format, a range, a rest value, a decay rule and a persistence setting. The built-in set is below. A project adds its own by name from C++, and every API takes the name. The lighting draws the first eight; the rest are CPU-only data for gameplay.
+
+| Channel | Drawn | Rest | How it goes back to rest | In a save |
+|---|---|---|---|---|
+| Wetness | Yes | 0 | Wets while it rains and dries after, at the Weather actor's wetting and drying times | Yes |
+| Puddles | Yes | 0 | Fill once the ground is soaked, drain slowly | Yes |
+| Snow | Yes | 0 | Builds while it snows, melts faster in rain | Yes |
+| Mud | Yes | 0 | Relaxes over 600 s | Yes |
+| Dust | Yes | 0 | Stays until rain washes it away over 60 s | Yes |
+| Blood | Yes | 0 | Relaxes over 1800 s; rain washes it over 120 s | No: kept while the level lives |
+| Scorch | Yes | 0 | Relaxes over 3600 s | Yes |
+| Damage | Yes | 0 | Never fades | Yes |
+| Flattening | No | 0 | Relaxes over 30 s | No: gone when its tile leaves residency |
+| Temperature | No | 15 (degrees C, range -60 to 1200) | Relaxes over 20 s, 10 s in rain | No: gone when its tile leaves residency |
+| Contamination | No | 0 | Relaxes over 900 s | Yes |
+
+Decay is frame-rate independent: a tile that is visited less often advances by the time since its last visit. Mud, Blood, Scorch, Damage, Flattening, Temperature and Contamination live on the cell and patch levels only; the global level holds the weather's wetness, puddles, snow and dust.
+
+## Levels
+
+| Level | Texel | What it holds |
+|---|---|---|
+| L0 global | 16 m | the weather's wetness and snow around the camera |
+| L1 cell | 0.5 m | stamps near the camera; far tiles are compressed and come back as they left |
+| L2 patch | 6.25 cm | small stamps close to the camera, in 4 m patches |
+| Overlay | none | this frame's stamps, before they are applied |
+
+A sample reads the finest level present at a position and falls back to the coarser ones, so a tile without detail still shows the weather.
+
+## How it works
+
+<Flow steps={["Weather, events and your stamps", "Queue, grouped by tile", "Apply (tile budget)", "Decay (tile budget)", "GPU pages and CPU copy"]} highlight={2} caption="Everything that changes the ground goes through one queue. The lighting reads the GPU pages; gameplay reads the CPU copy of the same quantized data." />
+
+Stamps and events are queued, grouped by tile and applied once per frame, up to `mudf.ApplyTilesPerFrame` tiles; the rest wait their turn, longest-waiting first. Decay visits `mudf.DecayTilesPerFrame` tiles per frame. Gameplay samples a CPU copy of the same quantized data the GPU draws, never a GPU readback. Changed pages are uploaded under `mudf.GpuUploadKB` per frame into a buffer of `mudf.GpuPages` pages; a tile without a page draws its coarser level.
+
+Weather zones feed the field per position, and a Weather actor without zones feeds it one uniform weather. Removing the Weather actor dries the weather channels and leaves stamped stains alone.
+
+### Roofs
+
+Rain and snow do not reach the ground under a roof, a bridge or a canopy. Within `mudf.ShelterRadius` of the camera the field probes the ground in 1 m columns against static collision. Each column is one ray that starts above the highest static body over that ground and notes every surface it meets: the topmost is the roof and the lowest is the ground, however thick the roof is. A gap of at least `mudf.ShelterClearance` makes the column sheltered. Only static bodies count, as for the rain shelter in the lighting, so a parked lorry is not a roof. The probing uses physics, not the GPU, so a dedicated server finds the same roofs as its clients.
+
+Under a roof:
+
+- Rain and snow stop building up. What was there dries and melts by the air alone.
+- Grip, footstep and contact sounds and **Get Detail Channel At** read the sheltered ground. A point on top of the roof reads the street's weather. The height of the point decides which, with the same soft edge the lighting uses.
+- Stamps and events still land. A spilled bucket wets a covered floor, and a flood wide enough to cover the street reaches under the roof too.
+- The lighting draws the covered ground as grip and sounds read it, so a spill under a roof shows while it rains outside.
+
+The field probes `mudf.ShelterColumnsPerFrame` columns per frame, nearest the camera first. When the frame runs over budget on the game thread or the worker threads, [Mowo Render Budget Governor (MRBG)](/docs/technology/render-budget-governor/) lowers that number, down to 64, and gives it back once there is headroom. Roofs are then found later; nothing on screen changes.
+
+When a static body is added, removed or moved, the field probes the ground under it again at once. That covers a roof moved in the editor, a level cell streamed in or out, and a wall knocked down. The old answer stands until the new one arrives. As a fallback, ground near the camera is probed again after `mudf.ShelterRefresh` seconds. Roofed ground farther out keeps its roofs while the camera is away.
+
+### What leaves marks
+
+`FGameplayWeather::Sample(world, position)` reads wetness, puddles, snow cover and mud from the field. Vehicles sample the ground under each wheel in contact, so one wheel in a puddle loses grip while the others keep it.
+
+The field answers MUWI's events on the tick after they happen:
+
+| Event | What it leaves |
+|---|---|
+| Footstep | mud on wet ground, flattening, a brief wet print |
+| Impact (a contact above a pebble's) and Hit | damage and dust; a hit on flesh leaves blood |
+| Explosion | scorch, damage, heat and dust over its radius |
+| Cloud-to-ground lightning | scorch and heat; it dries and melts what it strikes |
+| Vegetation pushed aside | flattening and trampled snow |
+
+Each wheel in contact also leaves a track every half metre, and a full rut while it skids: mud where the ground is wet, flattening and wear. Which surface takes which mark is decided by the surface table of [Mowo Material Intelligence (MMI)](/docs/technology/material-intelligence/): a footstep on metal leaves nothing.
+
+Scrapes, vehicle damage and destruction reach the field through [Mowo Temporal Geometry (MTG)](/docs/technology/temporal-geometry/) (`mtg.FeedDetailField`), which also turns the Flattening and Damage you see here into real terrain depth and collision.
+
+Footstep and contact sounds read the ground too. Where snow covers it, standing water lies or mud has built up, a step or a contact with the ground plays that surface's sound instead of the physics surface's, so a road in the rain splashes. A moving object keeps its own sound.
+
+### Saving
+
+A save game stores only the tiles that differ from rest, compressed, and only the channels marked as saved above, with the rest of the environment. The ground belongs to its level: travelling to another level does not carry it, and a level whose ground is dry and clean adds nothing to a save. [Mowo Environmental Memory (MEM)](/docs/technology/environmental-memory/) also keeps the ground as world memory, one record per tile. Each time a cell streams out, the tiles that changed are appended to the crash-safe store, so with `mem.RecoverOnLoad` on, a crash between saves keeps the scorches and stains too.
+
+## Set it up in the editor
+
+<Steps>
+<Step title="Place a Weather actor">
+Place a **Weather** actor in the level and choose a preset (Rain, Snow or Storm), or set **Rain Intensity** and **Snow Intensity** with the Custom preset. **Wetting Seconds**, **Drying Seconds** and **Puddle Amount** on the actor set how fast the ground gets wet, how fast it dries and how deep the puddles are. For weather that differs by place, add **Weather Zone** components. Without a Weather actor the ground stays dry and nothing builds up. See [Weather and wind](/docs/rendering/weather-and-wind/) and [Open-world environment](/docs/gameplay/open-world-environment/).
+
+<Screenshot id="technology-detail-field-weather-actor" alt="Details panel of a selected Weather actor with Weather Preset set to Rain, Puddle Amount, Wetting Seconds and Drying Seconds visible; the viewport behind shows a street with puddles forming." caption="A Weather actor on Rain is all the field needs to start wetting the ground." />
+</Step>
+<Step title="Give surfaces a surface type">
+Set **Surface Type** on each collider, and give each terrain layer its surface (Mud, Snow, Gravel, Grass and so on). Footsteps, tyres and impacts use it to choose the mark and the sound.
+</Step>
+<Step title="Check the project settings">
+Open **Project Settings ▸ Engine ▸ Weather & Time of Day** and find the **DETAIL FIELD** section. **Detail Field** is on by default. Leave the budgets alone until the panel shows you a reason to change them. See [Settings reference](#settings-reference).
+
+<Screenshot id="technology-detail-field-settings" alt="Project Settings window on Engine ▸ Weather & Time of Day, scrolled to the DETAIL FIELD section showing Detail Field, Channel View, Dirty Tiles, the tile budgets, the radii, GPU Pages, Upload Budget and the Roof Shelter rows." caption="The Detail Field section of the Weather and Time of Day settings." />
+</Step>
+<Step title="Add roofs">
+Anything static with collision shelters the ground under it: a bridge, a canopy, a shed. A roof made of foliage cards without collision shelters only in the lighting, not in grip or sounds. Move a roof in the editor and the field probes the ground under it again at once.
+</Step>
+<Step title="Play and look">
+Press Play, open **Window ▸ Debug & Profiling ▸ Detail Field**, and press the **Channel View** button to step through the channels. Drive or walk over the wet ground and press **Dirty Tiles** to see where stamps land.
+</Step>
+</Steps>
+
+## Inspect it while it runs
+
+Open **Window ▸ Debug & Profiling ▸ Detail Field**. Under **UNIFIED DETAIL FIELD** the panel shows these rows:
+
+- **State:** running with the channel count, or disabled when `mudf.Enabled` is 0.
+- **Tiles** and **Channel pages:** tiles and channel pages per level.
+- **Stamps** and **Decay:** stamps queued and applied, tiles applied and decayed per frame, and the apply and decay times.
+- **GPU:** pages used of the total, pages written, and the upload queued against `mudf.GpuUploadKB`.
+- **Shelter** and **Shelter cost:** chunks probed, chunks with a roof and the columns probed this frame, then the time this frame's roof probes took and the cost per column.
+- **Budgets:** the current tile budgets and the number of L2 patches.
+
+The buttons are:
+
+- **Channel View** (the button reads the current channel, for example **Channel View: Puddles**) cycles a heat ramp of one channel over the lit viewport (Off, Wetness, Puddles, Snow, Mud, Dust, Blood, Scorch, Damage).
+- **Dirty Tiles** (**Dirty Tiles: On** / **Off**) outlines the tiles the last frame changed: green where stamps landed, blue where only decay ran.
+- **Clear Field** wipes the active world's field.
+
+<Screenshot id="technology-detail-field-panel" alt="Mowo Editor with the Detail Field panel docked beside the viewport during a rain preset; Channel View set to Puddles so the viewport shows the heat ramp on the street, Dirty Tiles on." caption="The Detail Field panel with the puddle channel view." />
+
+<Screenshot id="technology-detail-field-dirty-tiles" alt="Game viewport during Play after a car has driven across a wet lot; Dirty Tiles is on, so tiles around the wheel tracks are outlined in green and the rest of the lot's tiles in blue." caption="Dirty Tiles: green where a stamp landed, blue where only decay ran." />
+
+### Mowo Trace
+
+The `mudf` channel of [Mowo Trace (MTR)](/docs/technology/mowo-trace/) records one event per field tick: the tile counts of each level and the overlay, stamps applied, tiles applied, carried and decayed, GPU pages used and written, and the apply and decay times in milliseconds. Capture a run and read it in the Trace views to see where a frame's detail time and upload went.
+
+<Screenshot id="technology-detail-field-trace" alt="Mowo Trace views on a captured run with the mudf channel selected, showing apply and decay milliseconds and pages written per frame as the weather changes from clear to rain." caption="The mudf channel in a captured trace." />
+
+## Visual Scripting
+
+The **Environment** nodes (from `MEnvironmentStatics`) read and write the field:
+
+| Node | What it does |
+|---|---|
+| **Get Detail Channel At** | A channel's value at a point, by channel name. 0 for an unknown channel. |
+| **Stamp Detail** | Paints a channel in a circle. The operation is 0 Add, 1 Max, 2 Min, 3 Set or 4 Multiply; hardness is the share of the radius at full strength. Applied on the next tick, decaying by the channel's own rule afterwards. |
+| **Submit Detail Event** | An event the field answers by its rules: 0 Impact, 1 Footstep, 2 Tyre Skid, 3 Explosion, 4 Fire, 5 Blood, 6 Water Splash, 7 Trample. Radius 0 takes the rule's own; strength 0 to 1 scales every stamp. |
+| **Reset Detail Channel** | Puts a channel back to rest everywhere. |
+
+`GetWetnessAt`, `GetSnowCoverAt` and `GetTyreGripScaleAt` give the gameplay weather at a point, and the MMI nodes `GetSurfaceGrip` and `GetSurfaceWetness` read it per surface.
+
+Example: a spilled bucket that makes a floor slippery.
+
+1. In a Visual Script actor, add an event for your interact input.
+2. Call **Stamp Detail** with channel `Wetness`, the actor's location, radius 2, value 1, operation 1 (Max) and hardness 0.5.
+3. Call **Submit Detail Event** with kind 6 (Water Splash) at the same point for the splash's own marks.
+4. In a guard's graph, call **Get Detail Channel At** with `Wetness` at its feet. Above 0.6, have it walk instead of run.
+
+The wet patch dries by the Wetness rule, so the guard goes back to running after a while. Under a roof it stays wet longer, because the rain is not drying or wetting it.
+
+<Screenshot id="technology-detail-field-vs-graph" alt="Visual Script editor with an event graph: an input event feeding Stamp Detail (channel Wetness, radius 2, value 1, operation 1) and Submit Detail Event (kind 6), and a second graph reading Get Detail Channel At into a Branch." caption="Stamping and reading the field from Visual Scripting." />
+
+## C++
+
+`Scene::GetDetailField()` returns the scene's `FDetailField`. <Source path="Engine/Source/World/DetailField/Api/MUDF/DetailField.h" /> Sampling is safe from any thread. Channels are found by name and addressed by index.
+
+```cpp title="WetFloor.cpp" nocompile
+#include "MUDF/DetailField.h"
+#include "Scene/Scene.h"
+
+using namespace Mowo;
+
+// Wets the ground at a position and reports whether a guard may run on it.
+bool WetAndCheck(Scene& scene, const FWorldPosition& position) {
+	FDetailField& field = scene.GetDetailField();
+	const int32_t wetness = field.Channels().Find("Wetness");
+	if (wetness < 0) {
+		return true;
+	}
+
+	FDetailStamp stamp;
+	stamp.center = position;
+	stamp.radius = 2.0f;
+	stamp.hardness = 0.5f;
+	stamp.channel = static_cast<uint32_t>(wetness);
+	stamp.op = EDetailStampOp::Max;
+	stamp.value = 1.0f;
+	field.Stamp(stamp);
+
+	return field.Sample(position, static_cast<uint32_t>(wetness)) < 0.6f;
+}
+```
+
+- **Events:** `field.SubmitEvent(FDetailEvent)` with an `EDetailEventKind` (Impact, Footstep, TyreSkid, Explosion, Fire, Blood, WaterSplash, Trample) goes through the field's rules, as **Submit Detail Event** does.
+- **Your own channels:** fill an `FDetailChannelDesc` (name, format R8, R16 or R16F, range, rest value, decay rule and seconds, persistence) and call `field.Channels().Register(desc)`. At most 32 channels exist, project channels are CPU-only data and are never drawn, and `RegisterFromText` reads one channel per line in the form `name format min max rest relaxSeconds washSeconds persistence`.
+- **Weather at a point:** `FGameplayWeather::Sample(world, position)` returns rain, snow, wetness, puddles, snow cover and mud together with wind, visibility and darkness. <Source path="Engine/Source/Simulation/Components/Api/Components/GameplayWeather.h" />
+- **Roofs:** `field.IsSheltered(position)` says whether the ground there has a roof.
+
+## Settings reference
+
+### Project Settings
+
+**Project Settings ▸ Engine ▸ Weather & Time of Day**, section **DETAIL FIELD**. Each row writes its console variable. A value typed in the console or passed on the command line wins for the session.
+
+| Setting | Console variable | Default | Effect |
+|---|---|---|---|
+| **Detail Field** | `mudf.Enabled` | On | Off freezes the field and the lighting stops reading it |
+| **Channel View** | `mudf.View` | Off | Draws one channel as a heat ramp over the viewport: Off, Wetness, Puddles, Snow, Mud, Dust, Blood, Scorch, Damage (0 to 8 in the console) |
+| **Dirty Tiles** | `mudf.Debug` | Off | Outlines the tiles the last frame changed |
+| **Stamp Tiles / Frame** | `mudf.ApplyTilesPerFrame` | 64 | Tiles that take their queued stamps per frame |
+| **Decay Tiles / Frame** | `mudf.DecayTilesPerFrame` | 32 | Tiles that dry, melt and fade per frame |
+| **Decay Interval** | `mudf.DecayInterval` | 0.25 s | Least time between two decay visits of one tile |
+| **Global Radius** | `mudf.L0Radius` | 2048 m | Metres the 16 m level is kept around the camera |
+| **Cell Radius** | `mudf.L1Radius` | 384 m | Metres the 0.5 m level is kept resident |
+| **Patch Radius** | `mudf.L2Radius` | 64 m | Small stamps inside it get a 6.25 cm patch |
+| **Patches** | `mudf.L2Patches` | 48 | High-detail patches held; the least recently used folds into its cell |
+| **GPU Pages** | `mudf.GpuPages` | 512 | 4 KB GPU pages; a tile without one shows its coarser level |
+| **Upload Budget** | `mudf.GpuUploadKB` | 256 KB | Changed pages uploaded per frame |
+| **Roof Shelter** | `mudf.Shelter` | On | Off = every column open to the sky |
+| **Shelter Radius** | `mudf.ShelterRadius` | 128 m | Ground probed for roofs around the camera |
+| **Shelter Columns / Frame** | `mudf.ShelterColumnsPerFrame` | 512 | Columns probed per frame; the Render Budget Governor lowers it under load |
+| **Shelter Refresh** | `mudf.ShelterRefresh` | 60 s | Fallback: seconds before ground near the camera is probed again; 0 = only when static bodies change |
+| **Shelter Clearance** | `mudf.ShelterClearance` | 0.5 m | Least gap between a surface and the ground that counts as a roof |
+
+The same page holds the rain and snow rendering switches. `r.Rain.Surface` (**Wet Surfaces**, on by default) turns the drawn wetness, puddles and snow on and off, and `r.Rain.Shelter` (**Rain Shelter**, on by default) keeps what stands under a roof, a bridge or a dense tree dry in the lighting.
+
+## Performance and budgets
+
+- Work per frame is bounded by the tile budgets: `mudf.ApplyTilesPerFrame` for stamps, `mudf.DecayTilesPerFrame` for decay and `mudf.ShelterColumnsPerFrame` for roofs. A busy scene makes stamps wait their turn instead of costing more time.
+- GPU memory is bounded by `mudf.GpuPages`: 512 pages of 4 KB is 2 MB at the default. Upload traffic is bounded by `mudf.GpuUploadKB`.
+- Gameplay reads never touch the GPU: they sample a CPU copy.
+- MRBG lowers `mudf.ShelterColumnsPerFrame` (down to 64) when the game thread or the worker threads run over budget, and gives it back with headroom. It changes how soon roofs are found, not what is on screen. The Governor does not move the other settings.
+- The **Shelter cost** row of the panel and the `mudf` trace channel show where the time goes.
+
+## Limits and known issues
+
+- Only the first eight channels are drawn; Flattening, Temperature, Contamination and project channels are data for gameplay.
+- The field follows the camera; stamps far beyond `mudf.L1Radius` keep only their compressed copy until the camera returns. Channels saved as None are gone when their tile leaves residency.
+- A roof without collision (a canopy of foliage cards) shelters only in the lighting, not in grip or sounds. Where a stamp has added detail to the ground under such a canopy, the lighting there follows the street's wetness too.
+- Blood is kept while the level lives but is not written into a save.
+- Project channels cannot be added from the editor or from config; they are registered from C++.
+
+## Related
+
+<CardGrid>
+<Card title="Unified World Interaction" href="/docs/technology/unified-world-interaction/" icon="Layers">The events that stamp the ground.</Card>
+<Card title="Temporal Geometry" href="/docs/technology/temporal-geometry/" icon="Layers">Turns flattening and damage into terrain depth.</Card>
+<Card title="Material Intelligence" href="/docs/technology/material-intelligence/" icon="Layers">Materials that react to the field.</Card>
+<Card title="Environmental Memory" href="/docs/technology/environmental-memory/" icon="Layers">Keeps the ground across saves and crashes.</Card>
+<Card title="Render Budget Governor" href="/docs/technology/render-budget-governor/" icon="Layers">Lowers the roof probe budget under load.</Card>
+<Card title="Open-world environment" href="/docs/gameplay/open-world-environment/" icon="Layers">Weather zones, thunderstorms and gameplay weather.</Card>
+<Card title="Weather and wind" href="/docs/rendering/weather-and-wind/" icon="Layers">The Weather actor and its presets.</Card>
+</CardGrid>

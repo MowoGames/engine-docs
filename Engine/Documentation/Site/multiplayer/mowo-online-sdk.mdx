@@ -6,8 +6,9 @@ order: 15
 sources:
   - Engine/Source/Network/OnlineServices/Api/mos/mos_sdk.h
   - Engine/Source/Network/OnlineServices/Api/mos/mos.hpp
+  - Engine/Source/Network/OnlineServices/Api/mos/mos_services.h
   - Engine/Features/MowoOnlinePlatform/MowoOnlinePlatform.mfeature
-verifiedAt: 6967790a0
+verifiedAt: 38383f8f57
 ---
 
 Mowo Online Services connects a game to the **Mowo Games Launcher** that started it: the signed-in Mowo ID player and an access token for your own backend, friends and presence, invites and **Join game**, achievements, cloud saves and the launcher overlay. The library, `mos_sdk`, has a pure C API, depends on nothing from the engine and ships as `mos_sdk.dll` (Windows x64), `libmos_sdk.dylib` (macOS arm64) or `libmos_sdk.so` (Linux x64). A game built with the engine uses it through the **MowoOnlinePlatform** Feature or Kit instead; see [Online platforms](/docs/multiplayer/online-platforms/#mowo-online).
@@ -55,6 +56,84 @@ One rule covers every call.
 - **A getter** reads what the last tick delivered and never blocks.
 
 Read an `Info` struct's other fields only when its `Result` is `MOS_Success`. Strings in it are valid until the callback returns, so copy what you keep.
+
+### Result codes
+
+`MOS_EResult` values never change inside a major version.
+
+| Value | Name | Meaning |
+|---|---|---|
+| 0 | `MOS_Success` | The call worked |
+| 1 | `MOS_InvalidParameters` | A parameter was missing or out of range |
+| 2 | `MOS_NotInitialized` | Called before `MOS_Initialize` |
+| 3 | `MOS_AlreadyInitialized` | `MOS_Initialize` ran twice |
+| 4 | `MOS_NotLaunchedByLauncher` | The game was not started by the launcher; play offline |
+| 5 | `MOS_NotConnected` | No link to the launcher yet; a setter keeps its value and sends it on connect |
+| 6 | `MOS_Unauthorized` | The launcher refused the session |
+| 7 | `MOS_IncompatibleVersion` | The launcher cannot speak this SDK's protocol |
+| 8 | `MOS_Timeout` | A request got no answer within 30 seconds |
+| 9 | `MOS_NotFound` | An unknown key, user or id |
+| 10 | `MOS_Conflict` | The request conflicts with the current state |
+| 11 | `MOS_RateLimited` | Too many requests |
+| 12 | `MOS_NotSupported` | The launcher does not support the call |
+| 13 | `MOS_Canceled` | Completed inside `MOS_Shutdown` |
+| 14 | `MOS_ServerError` | The backend failed |
+| 15 | `MOS_UnexpectedError` | Anything else |
+
+`MOS_GetConnectionStatus` reports `MOS_CS_Disconnected`, `MOS_CS_Connecting`, `MOS_CS_Connected` or `MOS_CS_Rejected`. A rejected session (`unauthorized` or an incompatible SDK) is final: the SDK never retries it. Any other drop is retried with a backoff from 500 ms up to 15 s, and the SDK re-sends what the game had set (presence, the cloud folder, overlay switches, reserved chords and the window).
+
+## What the SDK gives you
+
+Every call below takes a completion callback unless it is listed as a getter or setter. All of them are declared in `mos_sdk.h` <Source path="Engine/Source/Network/OnlineServices/Api/mos/mos_sdk.h" />.
+
+| Area | Calls | Notes |
+|---|---|---|
+| The player | `MOS_User_GetCurrent`, `MOS_User_GetId`, `MOS_User_GetHandle`, `MOS_User_GetAvatarUrl`, `MOS_User_GetLocale`, `MOS_User_QueryCurrent` | Getters read what the last tick delivered; `QueryCurrent` refreshes it |
+| Tokens | `MOS_Auth_GetToken`, `MOS_Auth_SubmitSteamTicket`, `MOS_AddNotifyAccountLinked` | `GetToken` returns a Mowo ID access token for your backend and its expiry time in Unix seconds; `Audience` asks for one scoped to another API. A Steam player submits an encrypted app ticket in hex to sign in or link accounts |
+| Friends | `MOS_Friends_QueryList`, `MOS_Friends_GetCount`, `MOS_Friends_GetByIndex`, `MOS_AddNotifyFriendsChanged`, `MOS_AddNotifyPresenceChanged` | A friend carries presence state (offline, online, away, busy, in game), the game and title they are in, a detail line, whether they are joinable and their party size |
+| Presence | `MOS_Presence_Set`, `MOS_Presence_Clear` | `Detail`, `Joinable`, `PartySize`, `PartyMax` and a `ConnectString`, which is what a friend's game receives when they join |
+| Invites | `MOS_Invites_Send`, `MOS_Invites_Accept`, `MOS_Invites_Decline`, `MOS_AddNotifyInviteReceived`, `MOS_AddNotifyJoinRequested` | `JoinRequested` fires when the player accepts an invite or chooses Join game; connect to its `ConnectString` |
+| Achievements | `MOS_Achievements_QueryList`, `GetCount`, `GetByIndex`, `GetByKey`, `MOS_Achievements_Unlock`, `MOS_Achievements_SetProgress`, `MOS_AddNotifyAchievementUnlocked` | An achievement has a key, name, description, icon, hidden flag, unlock time and a current and target count. Unlocking an unlocked one reports `AlreadyUnlocked` |
+| Cloud saves | `MOS_CloudSaves_SetDirectory`, `MOS_CloudSaves_RequestSync`, `MOS_CloudSaves_ResolveConflict`, `MOS_AddNotifyCloudSynced`, `MOS_AddNotifyCloudConflict` | See below |
+| Overlay | `MOS_Overlay_Open`, `ShowNotification`, `SetHotkeyEnabled`, `SetEnabled`, `ReserveChord`, `SetWindow`, `GetWindow`, `IsOpen`, `GetHotkey`, `MOS_AddNotifyOverlayStateChanged` | Pages: Home, Friends, Notifications, Achievements, Settings, Invite |
+| Shutdown | `MOS_AddNotifyShutdownRequested` | The launcher asks the game to save and quit, for an update or because the player chose Stop |
+| Housekeeping | `MOS_GetVersion`, `MOS_IsLaunchedByLauncher`, `MOS_GetLastError`, `MOS_EResult_ToString`, `MOS_RemoveNotify`, `MOS_SetOpenUrlHook` | `AddNotify…` returns an id for `MOS_RemoveNotify` |
+
+### Cloud saves
+
+Give the launcher the folder your game saves to with `MOS_CloudSaves_SetDirectory` (an absolute UTF-8 path). The launcher remembers it for the game and syncs the folder with the player's cloud saves before it starts the game and after the game exits. `MOS_CloudSaves_RequestSync` syncs now and `MOS_AddNotifyCloudSynced` reports how many files were uploaded and downloaded. When the folder changed on this machine and on another since the last sync, `MOS_AddNotifyCloudConflict` reports a conflict with the local and remote modification times and the other device's name; settle it with `MOS_CloudSaves_ResolveConflict` and `MOS_CR_KeepLocal` or `MOS_CR_KeepRemote`.
+
+### Start the game through the launcher
+
+`MOS_RestartAppIfNecessary("<product id>")` returns false when the launcher started the game (or `MOS_NO_RESTART=1`). Otherwise it opens the launcher's URL scheme, `mowo-games://launch/<product id>`, and returns true; exit at once, and the launcher starts the game again with a session. `MOS_RestartAppIfNecessaryWithSteamTicket` adds a Steam app id and encrypted ticket so the launcher can sign a Steam player in as it starts the game. `MOS_SetOpenUrlHook` replaces the system URL opener, for tests and sandboxes.
+
+## Services: entitlements, leaderboards, lobbies, parties, voice and telemetry
+
+`mos_services.h` adds one generic pair of calls for the launcher's backend services: `MOS_Services_Request(platform, method, paramsJson, callback, clientData)` answers with the result object as JSON, and `MOS_AddNotifyServiceEvent` delivers service events as a name plus JSON data <Source path="Engine/Source/Network/OnlineServices/Api/mos/mos_services.h" />. The game id is always the launched game's; a game cannot name another.
+
+| Method | Parameters | Returns |
+|---|---|---|
+| `entitlements.check` | `product_id` | Whether the player owns it, the source, and a signed token a game can verify offline |
+| `entitlements.list`, `entitlements.keys` | none | The player's items; the public keys that verify entitlement tokens |
+| `leaderboards.list` | none | The game's boards with their sort order and reset schedule |
+| `leaderboards.submit` | `board`, `score`, optional `metadata`, `submission_id`, `keep_best` | Whether it was accepted, a new best, the score and the rank |
+| `leaderboards.query` | `board`, `range` (`global`, `around_user` or `friends`), `offset`, `limit` | The total, the player's rank and the entries |
+| `lobbies.create`, `join`, `leave`, `get`, `update`, `search`, `invite` | lobby id or code, metadata, filters | The lobby record: id, name, host, join code, member limit, metadata, members and a revision number |
+| `parties.create`, `join`, `leave`, `get`, `ready`, `leader`, `kick`, `invite`, `connect` | party id, user id | The party record, which has a leader in place of a host |
+| `voice.get_token`, `voice.set_state`, `voice.leave` | `room_kind` (`lobby` or `party`), `room_id` | A voice room URL and token; mute and deafen state |
+| `telemetry.consent`, `telemetry.event` | none; a batch of events | The launcher's usage-data switch; how many events were accepted |
+
+A lobby or party reply or event with a lower `rev` than the one you hold is stale; ignore it. Events: `lobby.updated`, `party.updated`, `lobby.closed`, `party.closed` and `voice.state`.
+
+## Engine games: the Feature or Kit
+
+A game built with the engine does not call the SDK directly. Enable the **MowoOnlinePlatform** Feature or Kit in the **Features and Kits** window, then open **Project Settings ▸ Platform ▸ Mowo Online Services** and turn on **Enable Mowo Online**, enter the **Mowo Product ID** and, if the game should only run through the launcher, turn on **Restart Through Launcher**. These are `platform.mowoOnlineEnabled`, `platform.mowoProductId` and `platform.mowoRestartThroughLauncher` in the `.mproject` <Source path="Engine/Features/MowoOnlinePlatform/MowoOnlinePlatform.mfeature" />.
+
+The service comes up only when the project enables it and the launcher started the game. With **Restart Through Launcher** on, a start outside the launcher opens `mowo-games://launch/<product id>` and quits. The Feature or Kit ticks the SDK every frame, hands the game window to the overlay, points cloud saves at the game's save folder unless the game chose another, and quits the engine on the launcher's shutdown request. It is never built for mobile, and packaging ships `mos_sdk` beside the game whenever it is enabled.
+
+Gameplay code and Visual Scripting reach the rest through `MMowoOnlineStatics`: availability and connection state, the player's id, handle, locale and auth token, achievements, presence, friends and invites (`GetMowoFriendCount`, `InviteMowoFriend`, `ConsumeMowoInvite`, `AcceptMowoInvite`, `ConsumeMowoJoinRequest`), the overlay and cloud saves. Every function is a Visual Scripting node.
+
+In exclusive fullscreen the launcher cannot draw its overlay over the game, so the Feature or Kit draws an in-process overlay with Miri widgets (friends, waiting invites, achievements and toasts) on the same shortcut. It is on in exclusive fullscreen or with `--mowo-overlay=always`; `--mowo-overlay=never` leaves everything to the launcher. See [Online platforms](/docs/multiplayer/online-platforms/#mowo-online) for how Mowo Online sits beside Steam and Discord.
 
 ## Versions and compatibility
 

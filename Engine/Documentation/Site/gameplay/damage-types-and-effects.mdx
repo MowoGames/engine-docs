@@ -1,0 +1,186 @@
+---
+title: Damage types and effects
+description: Classify damage with tags, resolve who gets credit, tune radial falloff, write damage formulas, and play hit and death cues without touching combat code.
+order: 39
+sources:
+  - Engine/Source/Gameplay/Game/Api/Gameplay/DamageTypes.h
+  - Engine/Source/Gameplay/Game/Api/Gameplay/DamageSystem.h
+  - Engine/Source/Gameplay/Game/Api/Gameplay/GameplayDelegates.h
+  - Engine/Source/Gameplay/Game/Api/Gameplay/GameplayCue.h
+  - Engine/Source/Gameplay/Game/Api/Gameplay/GameplayEffectExecution.h
+  - Engine/Source/Gameplay/AssetSystem/Api/Gameplay/GameplayEffect.h
+  - Engine/Source/Gameplay/AssetSystem/Api/AssetSystem/Assets/StatusEffectAsset.h
+  - Engine/Kits/Combat/Api/Combat/MeleeWeaponComponent.h
+  - Engine/Kits/Combat/Api/Combat/WeaponSystem.h
+verifiedAt: 37c95f4067
+---
+
+[Abilities, health and damage](/docs/gameplay/abilities-and-damage/) introduces health, the damage pipeline and gameplay effects. This page goes one level down: what a damage type is, how credit and falloff are worked out, how a damage formula plugs in, and how cosmetic cues keep the hit effects out of your combat code.
+
+## Damage types are data
+
+A damage type is not a class. It is an `FDamageTypeInfo`, a small descriptor, so a game can have Fire, Poison and `Physical.Slash` without a subclass for each. <Source symbol="FDamageTypeInfo" />
+
+| Field | Default | Meaning |
+| --- | --- | --- |
+| `typeTag` | none | The type's [gameplay tag](/docs/gameplay/gameplay-tags/), for example `Damage.Fire` |
+| `damageMultiplier` | `1.0` | Scales the base damage before it is applied |
+| `isRadial` | `false` | Marks the type as an area type |
+| `impactCue` | none | Cue tag played on every hit, for example `GameplayCue.Damage` |
+| `deathCue` | none | Cue tag played when the hit kills, for example `GameplayCue.Death` |
+
+The combat weapons name a type by tag text. A melee weapon's `damageTypeTag` defaults to `Damage.Physical.Slash`, and the weapon system's `ApplyDamageToEntity` and `ExplodeAt` take the type tag as a string. Declare the tags you use under **Edit ▸ Project Settings ▸ Gameplay Tags**. See [Weapons and melee](/docs/gameplay/weapons-and-melee/).
+
+## Who gets the credit
+
+Every hit carries an `FDamageContext` with three links, so the thing that dealt the damage need not be the thing you reward:
+
+| Link | Meaning | Example |
+| --- | --- | --- |
+| `causer` | What physically dealt it | The rocket, the trap, the swinging weapon |
+| `instigator` | The actor responsible | The soldier who fired the rocket |
+| `instigatorController` | The controller to credit | The player or AI controller of that soldier |
+
+`FDamageContext::Build(causer, instigatorOverride)` resolves the chain. If the causer is a pawn it is its own instigator, and the controller is read off the responsible pawn. Pass `instigatorOverride` when the causer is not a pawn: a rocket's instigator is the shooter, not the rocket. <Source symbol="FDamageContext" />
+
+`FHitResult` records where it landed (`location`, `impactPoint`, `impactNormal`, `distance`, the hit actor and entity), so cues can play at the contact point.
+
+## Point damage
+
+`FDamageSystem` has two paths that share one event model. <Source symbol="FDamageSystem" />
+
+| Call | Target | Use it when |
+| --- | --- | --- |
+| `ApplyPointDamage` | A `HealthComponent` | You use the simple health layer |
+| `ApplyPointDamageGAS` | An ability system component | The target has attributes, clamps, tags and effects |
+
+Both return the damage actually dealt. The GAS path applies an instant effect to the target's `Health` attribute, so clamps, granted tags and cues all fire.
+
+### Attacker scale and crits
+
+`FDamageSystem::ResolveAttackerScale(attacker, &crit)` is what weapon and melee hits multiply in before the damage type's multiplier. It reads the attacker's ability system component: its `DamageMultiplier` attribute, and a crit roll where `CritChance` (0 to 1) multiplies by `CritMultiplier`, which is 2 when unset. An attacker without an ability system component scales by exactly 1.
+
+## Radial damage
+
+`FRadialDamageParams` describes a blast:
+
+| Field | Meaning |
+| --- | --- |
+| `baseDamage` | Damage inside `innerRadius` |
+| `minimumDamage` | Damage at `outerRadius` |
+| `innerRadius`, `outerRadius` | Full-damage and zero-falloff-end distances; beyond `outerRadius` the damage is 0 |
+| `falloffExponent` | `1` is linear; above 1 concentrates the damage near the core |
+
+`DamageAtDistance(d)` returns the value for a distance. Between the radii the damage is `minimumDamage + (baseDamage - minimumDamage) * (1 - t)^exponent`, where `t` runs from 0 at the inner radius to 1 at the outer. `FDamageSystem::ApplyRadialDamage` takes the origin, a list of `FRadialDamageTarget` (a position and a health component, an ability component, or both) and returns one `FRadialDamageResult` per target in input order, with distance, damage and whether it killed. A target with an ability component uses the GAS path; otherwise the health component path runs.
+
+## Listening to every hit
+
+`FDamageSystem::OnAnyDamage()` and `OnAnyDeath()` are process-wide multicast delegates. Each listener gets an `FDamageInfo`: the target, the damage dealt, the damage type tag, the hit, the context and whether it killed. `Add` returns a handle; `Remove(handle)` unbinds it. Score, hit markers, quests and the AI director bind here, so the code that deals damage never needs to know about them.
+
+```cpp title="KillFeed.cpp" wrap
+#include "Gameplay/DamageSystem.h"
+
+using namespace Mowo;
+
+const int32_t handle = FDamageSystem::OnAnyDeath().Add([](const FDamageInfo& info) {
+	if (info.damageType == FGameplayTag::Get("Damage.Fire")) {
+		// Award a "burned to death" stat to info.context.instigatorController.
+	}
+});
+
+// When the listener's owner shuts down:
+FDamageSystem::OnAnyDeath().Remove(handle);
+```
+
+## A damage formula
+
+A plain magnitude cannot say "attack power times weapon scale, minus the target's armor, never below one". For that, register an execution calculation: a function that reads attributes of the source and the target and writes modifiers. <Source symbol="FGameplayEffectExecutions" />
+
+<Steps>
+<Step title="Write the function">
+It receives an `FGameplayEffectExecutionContext` (the effect spec and the source and target ability components) and appends `GameplayModifier` entries to the output list.
+</Step>
+<Step title="Register it by name">
+`FGameplayEffectExecutions::Register(FName("Damage.Physical"), &MyFormula)`. It is a plain function pointer, so a game module that can unload must call `Unregister` on shutdown.
+</Step>
+<Step title="Name it on the effect">
+Set `executionCalculation` on the `GameplayEffectSpec`. The component runs it when an instant effect applies and on every period of a periodic one, and the output modifiers execute against the target's base value.
+</Step>
+</Steps>
+
+```cpp title="Formula.cpp" wrap
+#include "Gameplay/GameplayEffectExecution.h"
+
+using namespace Mowo;
+
+static void PhysicalDamage(const FGameplayEffectExecutionContext& context, std::vector<GameplayModifier>& out) {
+	GameplayModifier mod;
+	mod.attribute = FName("Health");
+	mod.op = EGEModOp::Add;
+	mod.magnitude = -10.0f * (context.spec ? context.spec->level : 1.0f);
+	out.push_back(mod);
+}
+
+void RegisterFormulas() {
+	FGameplayEffectExecutions::Register(FName("Damage.Physical"), &PhysicalDamage);
+}
+```
+
+### Magnitudes that come from elsewhere
+
+A modifier's magnitude is a plain number by default. Two other kinds are resolved once, when the effect is applied, so an active effect's numbers never shift under it:
+
+- **Attribute based.** `coefficient * (attribute + preMultiplyAdd) + postMultiplyAdd`, reading `backingAttribute` from the source or the target, current or base value (`backingSource`, `backingUseBase`).
+- **Set by caller.** The code that builds the spec puts a number under a tag with `SetSetByCallerMagnitude(tag, value)`, and the modifier reads it with its `setByCallerTag`. Use it for "this weapon deals X".
+
+## Immunity, cleanse and gating
+
+A spec can carry tags that control who it affects. Every list below is a list of [gameplay tags](/docs/gameplay/gameplay-tags/):
+
+| Field | Effect |
+| --- | --- |
+| `assetTags` | What the effect is, matched by the lists below |
+| `applicationRequiredTags` / `applicationBlockedTags` | The target must have all / none of them, or the effect does not apply |
+| `ongoingRequiredTags` / `ongoingBlockedTags` | While unmet, the effect stays but is inhibited: no modifiers, no periodic ticks, no granted tags |
+| `grantedImmunityTags` | While active, refuses any effect whose asset tags match |
+| `removeEffectsWithTags` | On application, removes active effects whose asset or granted tags match, a cleanse |
+| `grantedTags` | Tags the owner has while the effect is active |
+
+A fire shield is one duration effect that grants immunity to anything tagged `Damage.Fire`.
+
+## Cues: hit sparks without combat code
+
+An effect lists cue tags in `gameplayCues`; a damage type lists an `impactCue` and `deathCue`. When the effect applies, ticks or ends, the engine fires the cue. `FGameplayCueDispatcher::SetHandler(prefix, handler)` installs one handler for the whole subtree under a tag, and the most specific handler wins. <Source symbol="FGameplayCueDispatcher" />
+
+| Event | Fires when |
+| --- | --- |
+| `OnActive` | A duration or infinite effect began, or an ability turned a cue on |
+| `Executed` | An instant effect, a periodic tick or a one-shot cue fired |
+| `Removed` | A duration effect ended or the cue was turned off |
+
+The handler receives an `FGameplayCue` with `FGameplayCueParams`: the source, the instigator, `location`, `normal`, the raw `magnitude` (damage dealt, for a hit) and a `normalizedMagnitude` from 0 to 1 where the game defines the range. A cue with no handler does nothing, so authored data survives while the sounds are still missing. `SetObserver` sees every cue regardless of tag, which is useful for debug overlays.
+
+```cpp title="HitCues.cpp" wrap
+#include "Gameplay/GameplayCue.h"
+
+using namespace Mowo;
+
+FGameplayCueDispatcher::SetHandler(FGameplayTag::Get("GameplayCue.Damage"), [](const FGameplayCue& cue) {
+	if (cue.event == EGameplayCueEvent::Executed) {
+		// Spawn a spark at cue.params.location facing cue.params.normal;
+		// scale it by cue.params.normalizedMagnitude.
+	}
+});
+```
+
+A cue crosses the network as a 32-bit id derived from the tag path. The receiver can only resolve an id to a tag it has seen, and installing a handler or firing a cue records the tag. If a cue tag is authored but nothing on a client has touched it yet, call `FGameplayCueDispatcher::RegisterCueTag(tag)` at startup.
+
+## Status effects are the data route
+
+For damage over time and buffs that designers should tune without code, author a `.statuseffect` asset instead. It becomes a gameplay effect with the id `Status.<id>`: a `duration` of 0 or less is infinite, `period` makes it tick, `stacking` is `refresh` or `stack` with `max_stacks`, `tags` are the tags granted while active, and each `Modifier` names an attribute, an `op` (`add`, `multiply` or `override`) and a `magnitude`. A status asset needs at least one modifier or one tag to be valid. Apply it with `MStatusEffectStatics`; the details and an example file are in [Abilities, health and damage](/docs/gameplay/abilities-and-damage/#status-effects).
+
+## Tips
+
+- Keep damage types few and broad. Resistances and immunities match by tag ancestry, so `Damage.Physical` covers slash, pierce and blunt without listing each.
+- Put the numbers in data (status assets, weapon assets) and the rules in one registered formula.
+- Do the cosmetics in cue handlers, not in the code that applies damage. You can then change the look of a hit without touching combat code.

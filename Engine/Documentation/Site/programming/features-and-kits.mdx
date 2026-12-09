@@ -13,7 +13,12 @@ sources:
   - Engine/Source/Gameplay/Game/Api/Game/EngineModularRegistry.h
   - Engine/Source/Simulation/ECS/Api/ECS/SceneSystemRegistry.h
   - Engine/Source/Editor/EditorFramework/Api/EditorFramework/EditorPanelRegistry.h
+  - Engine/Source/Editor/EditorFramework/Api/EditorFramework/EditorPanelTicks.h
+  - Engine/Source/Editor/EditorFramework/Api/EditorFramework/EditorUtilityPanels.h
+  - Engine/Source/Editor/EditorFramework/Api/EditorFramework/EditorCommandlets.h
   - Engine/Source/Editor/EditorFramework/Api/EditorFramework/EditorExtensionRegistry.h
+  - Engine/Source/Editor/EditorFramework/Api/EditorFramework/PropertyHandle.h
+  - Engine/Source/Editor/EditorFramework/Api/EditorFramework/DetailCustomization.h
   - Engine/Kits/Combat/Combat.mkit
   - Engine/Features/ScanHierarchy/ScanHierarchy.mfeature
   - Engine/Source/Core/Core/Api/Core/ProjectLayout.h
@@ -21,7 +26,7 @@ sources:
   - Engine/Source/Assets/Project/Api/Project/FeatureModules.h
   - Engine/Source/Core/Core/Api/Core/EngineCapabilities.h
   - Engine/Source/Core/Core/Api/Core/EngineFeatureRequirements.h
-verifiedAt: 68b3ad4ca
+verifiedAt: 1a1fee2969
 ---
 
 Features and Kits are the two kinds of add-on package. Each is a folder with a manifest and, usually, C++ modules and an `Assets/` folder. When a project enables one, its content mounts into the virtual filesystem, its modules load and register their types, and its editor module (if it has one) extends the editor.
@@ -160,7 +165,13 @@ signedOnly=true
 VoiceChat=network,process
 ```
 
-`allowedCapabilities` lists, per Feature or Kit, the capabilities the project accepts (`*` accepts all). With `signedOnly=true`, a Feature or Kit without a signing key (`publicKey`) is flagged. The Features & Kits window shows the findings in amber under the Feature or Kit's name, for example "This Feature or Kit uses 'process', which this project has not allowed". Features and Kits that ship with the engine are exempt, and findings never stop a Feature or Kit from loading, so a warning is something to review or to turn into a check in your own pipeline.
+`allowedCapabilities` lists, per Feature or Kit, the capabilities the project accepts (`*` accepts all). With `signedOnly=true`, a Feature or Kit without a signing key (`publicKey`) is flagged. In the editor and a dev build the Features & Kits window shows the findings in amber under the Feature or Kit's name, for example "This Feature or Kit uses 'process', which this project has not allowed" — a warning to review or fix.
+
+In a **shipped build** the finding is enforced: a Feature or Kit installed from outside the engine that uses a capability the project has not allowed, declares an unknown one, or is unsigned under `signedOnly` **does not load its code** — it fails closed, and the log names the exact line to add (the `[allowedCapabilities]` entry, or `signedOnly=false`). Features and Kits that ship with the engine are exempt. Fix every amber finding before you ship, or the Feature or Kit will be inert in the player.
+
+<Callout type="warning">
+Capability enforcement can break a shipped Feature or Kit that under-declares what it uses. Resolve the amber findings in the Features & Kits window — add each capability to `[allowedCapabilities]` (or sign the Feature or Kit) — before packaging a release.
+</Callout>
 
 ## Enabling a Feature or Kit
 
@@ -269,7 +280,7 @@ public class MyFeatureEditor : ModuleRules
 
 Two registries are available:
 
-- **`FEditorDockPanelRegistry`** registers dock panels. A panel appears under the **Window** menu and restores with the layout like a built-in one. <Source symbol="FEditorDockPanelRegistry" />
+- **`FEditorDockPanelRegistry`** registers dock panels. A panel appears under **Window > Features** and restores with the layout like a built-in one. Its `Tick` runs only while its tab is shown, behind no other tab and not in a closed drawer; keep what it displays behind a signature or a dirty flag so it catches up on the first frame it is shown. A panel that drives work nobody has to watch, such as a scan or a job, sets `TickPolicy = EEditorPanelTickPolicy::Always`. Set `ListInWindowMenu = false` to leave the panel out of the Window menu, and call `Show(kind)` to open or focus it from your own menu entry. <Source symbol="FEditorDockPanelRegistry" />
 - **`FEditorExtensionRegistry`** adds menu entries (File, Edit, Tools, Window, Build, Help; entries that name the same `Group` share a submenu), toolbar buttons beside the play controls, Asset Browser asset actions (rows in an asset's context menu), Details customizations keyed by component type, viewport modes, and asset drop handlers: `AddAssetDropHandler` places an asset type the editor has no built-in drop for when it is dragged from the Asset Browser into the level or the Outliner. The handler gets the asset path, the release point and a `SpawnActor` that records the spawn as one undo step, and returns the entity it placed. The Smart Props Kit places a `.prop` this way, and its editor module also adds the Smart Prop asset editor, the Props viewport mode, its Details blocks, the prop-set thumbnail and the New > Smart Prop entry, so the editor needs no link to the Kit. <Source symbol="FEditorExtensionRegistry" />
 
 ```cpp title="MyFeatureEditor.cpp"
@@ -310,6 +321,12 @@ extern "C" MOWO_MODULE_EXPORT void ShutdownModule() {
 }
 ```
 
+Three more registries cover the cases a dock panel does not:
+
+- **`FEditorPanelTicks`** ticks something that is not a dock panel instance, such as a panel you host yourself, under the same rule: a `WhenVisible` entry runs only while the tab named by `TabId` is shown, gets `OnShown` on the first frame it is shown again and `OnHidden` when it stops being shown; an `Always` entry runs every frame. <Source symbol="FEditorPanelTicks" />
+- **`FEditorUtilityPanels`** registers a team tool under **Tools > Utilities** instead of the Window menu (see [Editor utilities](/docs/editor/editor-utilities/)). <Source symbol="FEditorUtilityPanels" />
+- **`FEditorCommandlets`** registers a batch command that `MowoEditor --run=<name>` runs without a window after one full editor frame, so subsystems that finish starting on their first tick are ready, exiting with the code the command returns. <Source symbol="FEditorCommandlets" />
+
 <Callout type="warning">
 Remove in `ShutdownModule` everything you added in `InitializeModule`. A panel factory, a menu callback and every widget they built are code inside your DLL; an entry left behind is called or destroyed after that code is gone.
 </Callout>
@@ -320,11 +337,39 @@ A Feature or Kit with its own asset type or settings registers them with **`FEdi
 
 | Call | What it adds |
 | --- | --- |
-| `AddSettingsPage` | A page in Project Settings or Editor Preferences, under **Features & Kits**. Name an `MCLASS` with `ConfigClass` and the page lists its `MPROPERTY(Config)` fields and writes the project's `Config/DefaultGame.ini`, or give a `Build` function for a page of your own |
+| `AddSettingsPage` | A page in Project Settings or Editor Preferences, under **Features & Kits**. Name an `MCLASS` with `ConfigClass` and the editor generates the page from its `MPROPERTY(Config)` fields, or give a `Build` function for a page of your own. Name a console variable category with `CvarCategory` (`"Online/Discord"`) and the page is generated from every console variable registered under that category, with the control, range and default each registration gives |
+| `AddConsoleBinding` | The console variables and commands a panel, toolbar button or menu entry of yours edits or runs, under a surface name. The editor coverage check counts a variable or command as reachable from the editor only when a settings row or a binding names it |
 | `AddAssetAction` | An entry in the Asset Browser's right-click menu for the asset extensions you list |
 | `AddNewAssetEntry` | An entry in the Asset Browser's **New asset** menu; the browser picks a unique name and calls your `Create` to write the file |
 
+A generated page is the same one every `MDeveloperSettings` class gets under **Game**. Fields are grouped by their `Category`, the settings search finds them by label, stored name or tooltip, each row has a reset arrow back to the value the class's constructor sets, and a field marked `ConfigRestartRequired` shows the **restart** chip. A Project Settings page has a **Platform** choice. **All platforms** writes `Config/Default<File>.ini`, where `<File>` is the class's `Config=` (Game by default). A platform writes an override into `Config/<Platform>/<Platform><File>.ini`, and a field with no override there inherits the All platforms value. An Editor Preferences page writes the user's own config layer. A detail customization registered for the class also shapes its settings page, as described below.
+
+Give each console variable you register an editor category so it gets a settings row: pass `FCVarEditorMeta().Category("Area/Page")` (with `.DisplayName`, `.Range`, `.Units`, `.Enum`, `.TierDriven("sg.<Group>")` or `.RequiresRestart("why")` as they apply) after the flags in `MakeConsoleVar`, or call `IConsoleManager::Get().SetEditorMeta(name, meta)` where the registration cannot take it. A variable that is only for diagnosing the engine is flagged `EConsoleVariableFlags::DebugOnly` instead, and one a tool writes for itself `Internal`, with `.InternalReason("...")`; neither gets a row. `mbt docs --lint` fails a published variable that has none of these.
+
 An importer needs none of this: register the translator with `FImportTranslatorRegistry::Get().Register(...)` and it is removed when the module unloads.
+
+### Property handles and detail customization
+
+**`IPropertyHandle`** is one reflected property over every object being edited. It works on an ECS component, any `MSTRUCT` instance and the fields of an `MCLASS`. `GetValue` returns `MultipleValues` when the objects disagree. `SetValue`, `SetValueFromText`, `Modify` and `ResetToDefault` write every object as one undo entry, and `AddChangedCallback` tells the widgets you built. The objects come from an `IPropertyObjectSource`. In a Details customization that source is `FDetailsCustomizationContext::Properties`, which holds the selection's components. For your own data, use `FStructInstanceSource` (struct instances plus an optional `FPropertyEditHistory` for undo) or `FObjectInstanceSource` (objects). <Source symbol="IPropertyHandle" />
+
+```cpp
+auto handle = FStructPropertyHandle::Make(context.Properties, context.Type, "radius");
+float radius = 0.0f;
+if (handle && handle->GetValue(radius) == EPropertyAccess::MultipleValues) {
+	// show the mixed state
+}
+handle->SetValue(2.0f); // every selected entity, one Ctrl+Z
+```
+
+**`FDetailCustomizationRegistry`** customizes a type wherever it is edited: in the Details panel, on a generated settings page, or in any pane laid out by `FDetailLayoutBuilder`. <Source symbol="FDetailCustomizationRegistry" />
+
+| Call | What it does |
+| --- | --- |
+| `RegisterClassLayout` | An `IDetailCustomization` for one type. It can hide fields, move them between categories, order categories and add rows of its own |
+| `RegisterPropertyType` | An `IPropertyTypeCustomization` that draws the value of every field of a struct type or `MOWO_CUSTOM` key. Return true from `HidesChildren` when the widget covers the struct's fields too |
+| `SetCategoryOrder`, `HideProperty` | The same metadata without writing a customization |
+
+Entries leave with the module that registered them.
 
 ## The module ABI check
 

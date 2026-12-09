@@ -1,0 +1,136 @@
+---
+title: Files and the virtual filesystem
+sidebarTitle: Files and the VFS
+description: Read and write game content through the VFS, mount your own folders, understand mount priority and caching, and know when to use native file helpers instead.
+order: 19
+sources:
+  - Engine/Source/Platform/Filesystem/Api/Filesystem/VFS.h
+  - Engine/Source/Platform/Filesystem/Api/Filesystem/FileSystem.h
+  - Engine/Source/Platform/Filesystem/Api/Filesystem/NativeFileSystem.h
+  - Engine/Source/Platform/Filesystem/Api/Filesystem/MEAFFileSystem.h
+  - Engine/Source/Platform/Filesystem/Api/Filesystem/StreamingIOQueue.h
+  - Engine/Source/Core/Core/Api/Core/FileHelper.h
+  - Engine/Source/Core/Core/Api/Core/FPaths.h
+verifiedAt: 39f5ff6b6e
+---
+
+Game code does not open files by operating-system path. It asks the **virtual filesystem** (`VFS`) for a key such as `Assets/Textures/player.png`, and the VFS finds the bytes wherever they live: a loose file in your project during development, a signed archive in a shipped build, an overlay from a patch or DLC. The same code works in all three.
+
+## Mount points
+
+A mount point is a prefix plus a file system behind it. Mounting makes the file system's files reachable under that prefix.
+
+| Mount | What it serves |
+| --- | --- |
+| `Assets` | Your project's assets folder. Asset paths serialize as `Assets/...`. |
+| `Content` | The engine's own content. It is shared: the engine archive and the open project's loose files can both sit under it, and closing a project removes only its own. |
+| Embedded sets | Content compiled into a module, such as the editor's icons, mounted at initialization. |
+| Working directory | Mounted at the root as the lowest-priority fallback, so a relative key no archive holds is read loose from disk. |
+
+Backends implement `IFileSystem`. The engine ships `NativeFileSystem` (a folder on disk) and `MEAFFileSystem` (a packed archive, which can be compressed, encrypted and signed; see [Archives](/docs/content-pipeline/archives/)).
+
+```cpp wrap
+#include "Core/Ref.h"
+#include "Filesystem/NativeFileSystem.h"
+#include "Filesystem/VFS.h"
+
+Mowo::VFS& vfs = Mowo::VFS::Get();
+
+// A folder of extra data under a prefix of your own.
+vfs.Mount("MyGameData", Mowo::Ref<Mowo::IFileSystem>(new Mowo::NativeFileSystem("D:/Shared/MyGameData")), 10);
+
+// Now "MyGameData/tuning/enemies.json" resolves there.
+const bool present = vfs.Exists("MyGameData/tuning/enemies.json");
+
+vfs.Unmount("MyGameData");
+```
+
+`Mount(prefix, fileSystem, priority)` takes a priority, default 0. **Higher priority is checked first**, which is how an overlay wins over the archive it shadows. `Unmount(prefix)` drops every file system at that prefix; `Unmount(prefix, fileSystem)` drops one from a shared prefix. Mounting and unmounting take an exclusive lock, so runtime mounts do not race parallel loads.
+
+<Callout type="note">
+A shipped game reads content only from its signed archives. The working directory is not mounted as a fallback in release and profile packages (`vfs.PackagedLooseFiles` is 0 there), so a loose file beside the package can never stand in for content the cook missed. Absolute paths still pass through, which is how saves and per-user config are read and written.
+</Callout>
+
+## Reading and writing
+
+```cpp wrap
+#include "Filesystem/VFS.h"
+
+#include <string>
+#include <vector>
+
+Mowo::VFS& vfs = Mowo::VFS::Get();
+
+// Whole text file.
+const std::string text = vfs.ReadTextFile("Assets/Data/waves.json");
+
+// Bytes, with a way to tell "missing" from "empty".
+std::vector<uint8_t> bytes;
+if (vfs.TryReadFile("Assets/Audio/step.wav", bytes)) {
+	// bytes holds the file, possibly zero-length
+}
+
+// Look at bytes without copying: a cache hit shares the buffer.
+std::shared_ptr<const std::vector<uint8_t>> shared = vfs.ReadFileShared("Assets/Data/table.bin");
+
+// Part of a big file, never cached.
+std::vector<uint8_t> chunk(65536);
+const size_t got = vfs.ReadFileRange("Assets/Worlds/big.bin", 1048576, chunk.size(), chunk.data());
+
+// Listing merges every mount that matches.
+for (const Mowo::FileInfo& entry : vfs.ListDirectory("Assets/Data")) {
+	(void)entry.name;
+}
+```
+
+| Call | Use it for |
+| --- | --- |
+| `ReadFile`, `ReadTextFile` | Small files you want a copy of. They cannot tell a missing file from an empty one. |
+| `TryReadFile` | When a missing file is a real case. Returns false if the file cannot be opened. |
+| `ReadFileShared` | Hot paths that only look at the bytes. Returns `nullptr` only when the file cannot be opened. |
+| `ReadFileRange(path, offset, size, out)` | Streaming a span of a large file. A native file seeks; a block-compressed archive entry decompresses only the blocks the range touches. Not cached, so streamers do not evict everything else. |
+| `GetFileSize` | Size through the same kept handle `ReadFileRange` uses, so "how big, then give me a range" opens once. Returns -1 on failure. |
+| `ReadFileAsync` | One-off whole-file reads on the job system. Asset loads and streaming use the streaming IO queue instead, which has priorities, cancellation and a bandwidth budget. |
+| `Open(path, mode)` | A streamed `IFile` handle with `Read`, `Write`, `Seek`, `Tell`. Modes are `Read`, `Write`, `Append`, `ReadWrite`. |
+| `WriteFile`, `WriteTextFile` | Writing to a writable mount, such as a native one. |
+
+<Callout type="tip">
+When you write through an `IFile`, call `Commit()` instead of `Close()` and check the result. A writer that stages into a temp file only knows at the end whether the swap into the final name worked; `Close()` cannot say. The whole-file helpers (`WriteAll`, `WriteAllText`) do this for you.
+</Callout>
+
+`ListDirectory` returns the union of every matching mount, one entry per name, with the highest-priority mount winning, sorted by name. That is what makes engine locales plus project locales under one prefix, or a DLC next to the base archive, list correctly.
+
+## Paths
+
+`VFS::NormalizePath`, `GetExtension`, `GetFileName`, `GetDirectory` and `JoinPath` are static helpers. Normalization strips a leading slash and uses forward slashes. A native absolute path is the exception: every VFS entry point falls back to a native passthrough after the mounts miss, and keeps an absolute path's leading separator, so an asset loaded by absolute path still resolves.
+
+Use `ResolveNativePath(path)` when a third-party library needs a real file; it returns an empty string if the file is not on a native mount (an archive entry has no native path). A reader that issues its own OS reads can ask `ResolvePhysical`, which names a plain slice of a native file, or `ResolvePhysicalStored` for an archive entry with the decoder to run on what it read.
+
+Where your project's folders and the per-user data live is the job of `FPaths` (`ProjectAssetsDir()`, `ProjectSavedDir()`, `ProjectLogsDir()`, `ProjectSaveGamesDir()` and more). Ask it; do not hard-code a folder name. See [Project layout](/docs/getting-started/project-layout/) for what each folder is.
+
+## The read cache
+
+The VFS keeps an LRU cache of whole-file reads, on by default. `SetCacheMaxEntries`, `SetCacheMaxMemory`, `SetCacheEnabled`, `ClearCache` and `GetCacheMemoryUsage` control and inspect it.
+
+<Callout type="warning">
+`VFS::WriteFile` and `WriteTextFile` invalidate the path they write. A file you rewrite some other way (through `FFileHelper`, an `IFile` you opened yourself, or an outside tool) can still be served from the cache with its old bytes in the same session. Call `InvalidateCache(path)` after writing it.
+</Callout>
+
+## Native file helpers
+
+`FFileHelper` (`Core/FileHelper.h`) is for operating-system paths outside the VFS: tool files, exported screenshots, scratch data. `LoadFileToString`, `LoadFileToBytes`, `SaveStringToFile`, `SaveBytesToFile`, `FileExists`, `FileSize`, `DirectoryExists`, `CreateDirectories`, `Remove`, `Move`, `Copy`, `GetLastWriteTime` and `ListDirectory` do what they say. Game content goes through the VFS; save files and user data go through `FPaths` plus these helpers.
+
+## Diagnosing a missing file
+
+- `vfs.DumpMounts` logs the mount table in resolution order, with the backend of each entry, and the cache occupancy.
+- `vfs.LogMisses 1` logs every failed `Open` with the path and the mounts that were tried. Turn it on when a file "is there" but the game cannot find it, then check the prefix and the priority order.
+- `--record-open-order` writes the keys a play session opens, in first-open order. A package can lay its archives out in that order so a level load reads forward through the archive; see [Archives](/docs/content-pipeline/archives/).
+
+All console variables are in the [console variable reference](/docs/reference/console-variables/).
+
+## Where to go next
+
+- [Archives](/docs/content-pipeline/archives/) for the packed format the VFS mounts in a shipped build.
+- [Loading assets](/docs/content-pipeline/loading-assets/) for the asset layer on top of the VFS.
+- [Derived data cache](/docs/content-pipeline/derived-data-cache/) for cached imports.
+- [Threading and jobs](/docs/programming/threading-and-jobs/) for running reads off the main thread.

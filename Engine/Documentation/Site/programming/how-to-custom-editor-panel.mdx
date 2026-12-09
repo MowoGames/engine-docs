@@ -1,0 +1,210 @@
+---
+title: "How to: write a custom editor panel"
+sidebarTitle: "How to: custom editor panel"
+description: Add a dockable panel and a menu entry to the editor from a project Feature's editor module, with live updates, a button and clean unloading.
+order: 24
+sources:
+  - Engine/Source/Editor/EditorFramework/Api/EditorFramework/EditorPanelRegistry.h
+  - Engine/Source/Editor/EditorFramework/Api/EditorFramework/EditorExtensionRegistry.h
+  - Engine/Source/Editor/EditorFramework/Api/EditorFramework/EditorFeatureExtensions.h
+  - Engine/Source/Core/Core/Api/Core/IConsoleManager.h
+  - Engine/Features/Replay/Replay.mfeature
+verifiedAt: 39f5ff6b6e
+---
+
+The editor is an executable with no public headers, so your game module cannot link into it. Editor tools live in a **Feature**: a package with a manifest and a module of type `Editor`, which loads only in the editor, never ships in a game, and links `EditorFramework`, the library that holds the editor's extension points.
+
+In this guide you add a small **Diagnostics** panel that shows whether VFS miss logging is on and lets you toggle it with a button. The panel docks like a built-in one, appears under **Window > Features**, and a Tools menu entry opens it. Everything in it is the pattern you use for a real tool.
+
+You should have read [Writing a Feature or Kit](/docs/programming/features-and-kits/) once; this guide follows its steps with a concrete panel.
+
+<Steps>
+<Step title="Create a Feature with an editor module">
+Open the **Features & Kits** window and choose **New Feature...** (or right-click the list). Fill in:
+
+- **Name:** `Diagnostics` (it must be a valid C++ identifier and not already taken).
+- **Location:** Project.
+- **Editor module:** Enabled.
+
+Choose **Create Feature**. The editor writes `Features/Diagnostics/Diagnostics.mfeature`, a runtime module under `Code/`, and a second module folder for the editor half, declared `"type": "Editor"` in the manifest. See [Features & Kits window](/docs/editor/features-and-kits-window/) for every field of the dialog.
+
+The new Feature has no binary yet. Nothing loads until you build it in a later step.
+</Step>
+<Step title="Check the editor module's rules">
+The editor module depends on `EditorFramework` and on `Core`. Its `Build.cs` follows this shape (the engine's own Replay editor module is the model):
+
+```csharp title="DiagnosticsEditor.Build.cs"
+public class DiagnosticsEditor : ModuleRules
+{
+	public DiagnosticsEditor(ReadOnlyTargetRules Target) : base(Target)
+	{
+		Category = ModuleCategory.Editor;
+
+		PublicDependencyModuleNames.Add("EditorFramework");
+
+		PrivateIncludePaths.Add(EngineLoopIncludeDirectory);
+		CompilerFlags.Add("/FIstdafx.h");
+	}
+}
+```
+
+If the generated file lacks a dependency your code needs, add it here. The manifest lists the module with `"type": "Editor"`, so a package of your game never carries it.
+</Step>
+<Step title="Write the panel">
+A panel is a Miri widget tree. Miri is the one UI framework for the editor and for games, and its headers are public. Create the module's source file:
+
+```cpp title="DiagnosticsEditorModule.cpp" nocompile
+#include "stdafx.h"
+
+#include "Core/FModuleManager.h"
+#include "Core/IConsoleManager.h"
+
+#include <EditorFramework/EditorExtensionRegistry.h>
+#include <EditorFramework/EditorPanelRegistry.h>
+
+#include <Miri/Core/CText.h>
+#include <Miri/Framework/MiriDeclarativeSyntax.h>
+#include <Miri/Mowo/MiriMowoStyle.gen.h>
+#include <Miri/Widgets/MBoxPanel.h>
+#include <Miri/Widgets/MButton.h>
+#include <Miri/Widgets/MTextBlock.h>
+
+#include <memory>
+#include <string>
+#include <utility>
+
+namespace MowoStyle = Miri::Mowo;
+
+static const char* const kPanelKind = "DiagnosticsPanel";
+static const char* const kMenuEntryId = "Diagnostics.Open";
+
+class FDiagnosticsPanel {
+public:
+	Miri::TSharedPtr<Miri::MWidget> Build() {
+		m_status = MiriNew(Miri::MTextBlock).Text(Miri::CText::FromString("")).Font(MowoStyle::ToFontInfo(MowoStyle::MowoTypography.Body)).ColorAndOpacity(MowoStyle::MowoColors::TextPrimary);
+
+		Miri::TSharedPtr<Miri::MTextBlock> caption = MiriNew(Miri::MTextBlock).Text(Miri::CText::FromString("Toggle miss logging")).Font(MowoStyle::ToFontInfo(MowoStyle::MowoTypography.Body)).ColorAndOpacity(MowoStyle::MowoColors::TextPrimary);
+		Miri::TSharedPtr<Miri::MButton> toggle = MiriNew(Miri::MButton).ButtonColor(Miri::MiriColor(0.0f, 0.0f, 0.0f, 0.0f)).HoverColor(MowoStyle::MowoColors::SurfaceHover).PressColor(MowoStyle::MowoColors::Surface4).CornerRadius(MowoStyle::MowoMetrics.Radius.Small).ContentPadding(Miri::MiriMargin(8.0f, 4.0f))[Miri::TSharedPtr<Miri::MWidget>(caption)];
+		toggle->SetOnClicked([this]() {
+			Toggle();
+		});
+
+		Miri::TSharedPtr<Miri::MWidget> root = MiriNew(Miri::MVerticalBox) + Miri::MVerticalBox::Slot().AutoHeight().Padding(8.0f)[Miri::TSharedPtr<Miri::MWidget>(m_status)] + Miri::MVerticalBox::Slot().AutoHeight().Padding(8.0f, 0.0f)[Miri::TSharedPtr<Miri::MWidget>(toggle)];
+
+		Refresh();
+
+		return root;
+	}
+
+	// The shell calls this every frame while the tab is shown. Touch the
+	// widget only when the text would change.
+	void Tick() {
+		Refresh();
+	}
+
+private:
+	static Mowo::IConsoleVariable* Variable() {
+		return Mowo::IConsoleManager::Get().FindByName("vfs.LogMisses");
+	}
+
+	void Toggle() {
+		if (Mowo::IConsoleVariable* variable = Variable()) {
+			variable->SetFromString(variable->GetValueAsString() == "true" ? "false" : "true");
+		}
+		Refresh();
+	}
+
+	void Refresh() {
+		Mowo::IConsoleVariable* variable = Variable();
+		const std::string text = variable ? "vfs.LogMisses = " + variable->GetValueAsString() : "vfs.LogMisses is not registered";
+		if (text != m_shown) {
+			m_shown = text;
+			m_status->SetText(Miri::CText::FromString(text));
+		}
+	}
+
+	Miri::TSharedPtr<Miri::MTextBlock> m_status;
+	std::string m_shown;
+};
+
+MOWO_IMPLEMENT_MODULE_API_VERSION()
+
+extern "C" MOWO_MODULE_EXPORT void InitializeModule() {
+	Mowo::FEditorDockPanelDesc desc;
+	desc.Kind = kPanelKind;
+	desc.Title = "Diagnostics";
+	desc.Create = [](int32_t) {
+		auto panel = std::make_shared<FDiagnosticsPanel>();
+
+		Mowo::FEditorDockPanelInstance instance;
+		instance.Surface = panel->Build();
+		instance.Tick = [panel]() {
+			panel->Tick();
+		};
+
+		return instance;
+	};
+	Mowo::FEditorDockPanelRegistry::Get().Register(std::move(desc));
+
+	Mowo::FEditorMenuExtension entry;
+	entry.Id = kMenuEntryId;
+	entry.Menu = Mowo::EEditorMenu::Tools;
+	entry.Label = "Open Diagnostics";
+	entry.Execute = []() {
+		Mowo::FEditorDockPanelRegistry::Get().Show(kPanelKind);
+	};
+	Mowo::FEditorExtensionRegistry::Get().AddMenuEntry(std::move(entry));
+}
+
+extern "C" MOWO_MODULE_EXPORT void ShutdownModule() {
+	Mowo::FEditorExtensionRegistry::Get().RemoveMenuEntry(kMenuEntryId);
+	Mowo::FEditorDockPanelRegistry::Get().Unregister(kPanelKind);
+}
+```
+
+What each part does:
+
+- **`FEditorDockPanelDesc`** names the panel by `Kind` (a stable id the layout saves) and `Title`. `Create` is called to build an instance; its argument is the instance index (0 for the first). `MaxInstances` defaults to 1.
+- **`FEditorDockPanelInstance`** is what the tab hosts: the `Surface` widget and optional hooks. `Tick` runs once per frame while the tab is shown, in front and not in a closed drawer. `CaptureState` and `ApplyState` carry a string of your panel's state across a restart, and `SetLocked` and `IsLocked` serve a lock toggle.
+- **`Show(kind)`** opens the tab or focuses it if it is open.
+- The panel object is owned by a `shared_ptr` captured in the `Tick` lambda, so it lives as long as the instance does. Do not keep a raw pointer to the panel anywhere else.
+</Step>
+<Step title="Build and enable">
+In the Features & Kits window, right-click the Diagnostics row and choose **Build** (or build the module from a terminal with `./mbt.cmd build -t DiagnosticsEditor`). Enable the Feature with its check box, then restart the editor: a code Feature that is enabled after start-up loads at once, but one that was never built must be built first, and the window shows a restart banner when a change needs it.
+
+Your project's `Config/Features.ini` now lists it under `[Features]`.
+</Step>
+<Step title="Open it">
+Choose **Window > Features > Diagnostics**, or **Tools > Open Diagnostics**. The tab docks wherever you drop it and its position is saved with the layout. Click **Toggle miss logging** and the status line flips between `false` and `true`; type `vfs.LogMisses` in the console and the panel follows within a frame, because `Tick` re-reads it.
+
+<Screenshot id="programming-custom-panel-diagnostics" alt="Mowo Editor with a docked Diagnostics panel open: the status line reads vfs.LogMisses = false and the Toggle miss logging button sits below it; the Window menu in the background shows Features with Diagnostics listed" caption="A project Feature's editor module docks its own panel." />
+</Step>
+</Steps>
+
+## Rules for panels that unload cleanly
+
+- **Remove everything you added.** A panel factory, a menu callback and every widget they built are code inside your DLL. In `ShutdownModule`, remove each menu entry and unregister each panel; `Unregister` closes live instances first, while your code is still mapped. Anything left behind is called or destroyed after the DLL is gone.
+- **Update only when something changed.** `Tick` runs every frame the tab is shown. Compare a signature or a string, as `Refresh` does, and touch widgets only on a difference.
+- **Background work.** A panel's `Tick` does not run while its tab is hidden. If the panel drives work nobody has to watch, such as a scan, set `desc.TickPolicy = Mowo::EEditorPanelTickPolicy::Always`.
+- **Stay out of the Window menu** with `desc.ListInWindowMenu = false` when the panel is opened from your own menu entry or from **Tools > Utilities**.
+- **Undo.** If the panel edits data the user can undo, route the edit through the editor's property handles and history rather than writing fields directly. See [Writing a Feature or Kit](/docs/programming/features-and-kits/#property-handles-and-detail-customization).
+
+## Make the editor aware of your tool
+
+The editor keeps a coverage check that counts a console variable or command as reachable from the editor only when a settings row or a binding names it. A panel that runs commands registers them:
+
+```cpp nocompile
+Mowo::FEditorConsoleBinding binding;
+binding.Surface = "Diagnostics panel";
+binding.Commands = { "vfs.DumpMounts" };
+Mowo::FEditorFeatureExtensions::Get().AddConsoleBinding(std::move(binding));
+```
+
+Remove it in `ShutdownModule` with `RemoveConsoleBinding("Diagnostics panel")`. The same registry adds a Project Settings or Editor Preferences page (`AddSettingsPage`) and Asset Browser actions (`AddAssetAction`, `AddNewAssetEntry`).
+
+## Where to go next
+
+- [Writing a Feature or Kit](/docs/programming/features-and-kits/) for the manifest, loading phases, trust and packaging.
+- [Features & Kits window](/docs/editor/features-and-kits-window/) for the other registries: viewport modes, toolbar buttons and detail customizations.
+- [Editor utilities](/docs/editor/editor-utilities/) for panels reached from **Tools > Utilities**.
+- [Debug draw from C++](/docs/programming/debug-draw/) for drawing into the viewport from a tool.

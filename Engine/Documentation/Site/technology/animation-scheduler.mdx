@@ -1,0 +1,258 @@
+---
+title: Mowo Animation Scheduler (MAS)
+description: Spends animation time where it is seen, with importance scores, reduced evaluation rates, interpolated poses and job caps. Rule-based, not machine learning.
+order: 11
+status: partial
+sources:
+  - Engine/Source/Simulation/Animation/Api/Animation/AnimScheduler.h
+  - Engine/Source/Simulation/Animation/Api/Animation/AnimLOD.h
+  - Engine/Source/Simulation/Animation/Api/Animation/Components/AnimLODComponent.h
+  - Engine/Source/Simulation/Animation/Api/Animation/Components/AnimatorComponent.h
+  - Engine/Source/Gameplay/Game/Api/Animation/AnimationSystem.h
+  - Engine/Source/Gameplay/Game/Api/Animation/LatticeAnimImportance.h
+  - Engine/Source/Gameplay/SceneRenderer/Api/Renderer/VertexAnimationCrowd.h
+  - Engine/Source/Gameplay/Game/Api/Gameplay/SignificanceSystem.h
+  - Engine/Source/Simulation/Physics/Api/Physics/ClothBudget.h
+  - Engine/Source/Simulation/Physics/Api/Physics/ClothSystem.h
+  - Engine/Source/Simulation/Physics/Api/Physics/Components/ClothComponent.h
+verifiedAt: f2764f487c
+---
+
+The Mowo Animation Scheduler (MAS) decides which animators are evaluated this frame and how fully. A character you can see and are fighting animates at full rate with IK and facial curves. A crowd extra at the end of the street animates every eighth frame with the pose blended in between, and skips the features nobody can see. It uses a documented importance formula and fixed rules. It is not a neural network and does not learn.
+
+<Callout type="note">
+**Status.** Available: the importance formula judged from the main camera, gameplay flags that force full detail, fast-turn lookahead, the four-level animation LOD ladder with interpolated skipped frames, the evaluation budget, the per-frame ground-trace cap, skeleton-batched pose jobs, time-sliced vertex-animation crowd rings, [Mowo Simulation Lattice (MSL)](/docs/technology/simulation-lattice/) as the default importance source, the `mas` trace channel, the Animation Scheduler panel and the cloth cap. Not built: Visual Scripting nodes, and split-screen judging (it uses the first camera only).
+</Callout>
+
+## What you'll see in your game
+
+- **A street of pedestrians.** The ones near you and facing you animate every frame. The ones further down the street animate every second, fourth or eighth frame and blend towards each new pose, so they still move smoothly. Their feet stop tracing the ground and their faces hold, because at that distance nobody can tell.
+- **A fast camera turn.** You spin the camera 180 degrees. Pedestrians the view edge is about to sweep over were already raised to a finer rate, so none of them appears in a bind pose.
+- **A fight.** The characters in combat never drop below full detail, even when a crowd on screen uses up the evaluation budget.
+- **Capes and flags.** With a cloth cap set, the cloths that matter most on screen keep simulating; the others blend onto the skinned pose over a quarter of a second.
+
+## How it works
+
+<Flow steps={["Importance", "Level", "Interval and features", "Evaluate or interpolate", "Pose"]} highlight={1} caption="Every playing animator, every update." />
+
+### The level ladder
+
+Importance picks a level on a four-level ladder. A level sets how often the animator is evaluated and which features still run. The defaults:
+
+| Level | Importance at or above | Evaluated | Features that still run |
+|---|---|---|---|
+| 0 | 0.75 | Every frame | All |
+| 1 | 0.4 | Every 2nd frame | IK, foot placement, hand IK, spring bones, look-ats and control rig, animation layers |
+| 2 | 0.15 | Every 4th frame | Hand IK |
+| 3 | below 0.15 | Every 8th frame | None of the optional features |
+
+Facial curves run only at level 0. The thresholds are `a.LOD.Level0Importance`, `a.LOD.Level1Importance` and `a.LOD.Level2Importance`, the intervals are `a.LOD.Level1Interval` to `a.LOD.Level3Interval`, and each feature's last level is an `a.LOD.<Feature>MaxLevel` variable (see the settings reference). `a.LOD.Hysteresis` (0.05) keeps a character on a boundary from flickering. Graph branches past a node's **LOD Threshold** are skipped too.
+
+### How importance is decided
+
+Every playing animator gets an importance from 0 to 1 each update. The first source that has an opinion wins:
+
+1. **Gameplay flags** on the `AnimLOD` component: **In Combat**, **In Dialogue** or **Player Owned**. Any of them forces level 0, every frame, and the evaluation budget never defers it. <Source path="Engine/Source/Simulation/Animation/Api/Animation/Components/AnimLODComponent.h" />
+2. A **pinned level** or an importance written on the `AnimLOD` component.
+3. The **Simulation Lattice**: an entity the lattice manages (or whose parent it manages) animates at its tier — Full is level 0, Near level 1, Mid level 2, Far and Dormant level 3 — with the lattice score as its importance. An entity the lattice has not scored yet is left to the next source. A game can install its own provider with `AnimationSystem::SetImportanceProvider`. <Source path="Engine/Source/Gameplay/Game/Api/Animation/LatticeAnimImportance.h" />
+4. The **scheduler's formula**, judged from the main camera:
+
+```
+size  = clamp(screen size / mas.FullScreenSize)
+sig   = significance score, or size when the animator has none
+vis   = 1 when drawn this frame, else 0
+importance = (wSig * sig + wSize * size + wVis * vis) / (wSig + wSize + wVis)
+```
+
+Screen size is the animator's bounds radius (the `AnimLOD` component's **Bounds Radius**, else `mas.DefaultRadius`) over its distance times the tangent of half the vertical field of view. Importance never falls as an animator grows on screen. <Source path="Engine/Source/Simulation/Animation/Api/Animation/AnimScheduler.h" />
+
+5. Without a main camera (a server, a tool), the distance bands of [Animation](/docs/gameplay/animation/) decide.
+
+The importance picks a level on the ladder (`a.LOD.Level0Importance` and the rest). A level sets the update interval (every frame, 2nd, 4th or 8th) and which features run: IK, foot placement, hand IK, facial curves, spring bones and the cloth flag, look-ats and the control rig, layers, and graph branches past a node's **LOD Threshold**.
+
+### Fast camera turns
+
+When the camera turns faster than `mas.TurnSpeedThreshold`, an animator within the view's half angle plus the turn rate times `mas.TurnLookaheadSeconds` is raised to at least `mas.TurnBoost`, and the off-screen interval no longer slows it. The agents the view edge is about to sweep over are on a fine rate before they appear, so a 180-degree turn shows no old and no bind pose.
+
+### Pose age and guarantees
+
+Each animator reports its **pose age**: the frames since the pose it shows was evaluated. An animator that comes back into view, or is promoted to a finer level, evaluates on that frame and shows age 0. Between evaluations the shown pose is interpolated towards the latest one, so a reduced rate moves every frame instead of stepping.
+
+### Budgets and caps
+
+- `a.BudgetMs` keeps the most important evaluations that fit the frame and defers the rest with their time banked; forced animators are outside it. -1, the default, follows the quality tier: 1.5 ms on Low, 2.5 on Medium, 4 on High, no budget on Epic and Cinematic. `a.BudgetMaxDeferFrames` (8) is how many frames in a row one animator may be held back.
+- `a.MaxIKJobsPerFrame` caps ground traces; forced animators go first, and one passed over for `a.IKMaxCappedFrames` goes ahead of the rest.
+- Evaluations fan out on the job system `mas.PoseBatch` at a time, grouped by skeleton; events still fire in the same order.
+- With `mas.LogCapHits` on, the category `MAS` logs at most every 300 updates how many evaluations were deferred and traces capped.
+
+### Cloth cap
+
+`mas.Cloth.MaxActive` caps how many cloths and soft bodies simulate at once (0, the default, is no cap). Always Simulate cloths go first, then the largest on screen blended with their animator's importance and scaled by Budget Priority; a cloth stops simulating only on levels coarser than `mas.Cloth.MaxLODLevel` (3, every level, by default) that have also dropped Secondary Physics. Culled cloth blends onto the skinned pose over `mas.Cloth.BlendSeconds` while it keeps its slot, so the cap is never exceeded, and `mas.Cloth.Hysteresis` with `mas.Cloth.MinActiveSeconds` keep two equal cloths from trading a slot. While the cap holds cloths back, a debug line tagged `[MAS]` says at most every 300 updates how many simulate and how many wait. See [cloth](/docs/gameplay/vehicles-cloth-and-ragdolls/#how-many-cloths-simulate).
+
+### Crowd rings
+
+Vertex-animation crowds submitted with `FVertexAnimationCrowd::SubmitScheduled` refresh their frame in three rings: ring 0 (importance at least `mas.Crowd.Ring0Importance`) every frame, ring 1 every `mas.Crowd.Ring1Period` frames and ring 2 every `mas.Crowd.Ring2Period`. Each agent has its own slice of the period, so every frame refreshes an even share of the ring. Between refreshes the agent keeps its frame while its transform still moves. <Source path="Engine/Source/Gameplay/SceneRenderer/Api/Renderer/VertexAnimationCrowd.h" />
+
+## Set it up in the editor
+
+<Steps>
+<Step title="Check the scheduler is on">
+Open **Project Settings ▸ Engine ▸ Animation**. The **ANIMATION SCHEDULER (MAS)** section has **Animation Scheduler** on by default. It judges importance from the main camera. With it off, the distance bands of the [Animation](/docs/gameplay/animation/) guide decide.
+
+<Screenshot id="technology-animation-scheduler-settings" alt="Project Settings open on the Animation page, scrolled to the ANIMATION SCHEDULER (MAS) section: Animation Scheduler toggle, the three weights, Full Screen Size, Default Radius, Fast Turn, Turn Lookahead and Turn Boost" caption="The Animation Scheduler (MAS) section of Project Settings ▸ Engine ▸ Animation." />
+</Step>
+<Step title="Set the evaluation budget">
+In the **VISIBILITY AND BUDGET** section, set **Evaluation Budget** (`a.BudgetMs`) in milliseconds. -1 follows the quality tier. Under **FOOT PLACEMENT AND HAND IK**, **Max IK Jobs Per Frame** caps the ground traces per frame.
+</Step>
+<Step title="Add an AnimLOD component to characters that need an override">
+Select a character, choose **Add Component** in Details and pick **AnimLOD** from the Animation category. Use **Forced Level** to pin a level, **Most Detailed Level** and **Least Detailed Level** to clamp the range (set the least detailed level to 0 to keep a hero at full detail everywhere), and the **Scheduler** category for the gameplay flags and the bounds radius.
+
+| Field | Effect |
+|---|---|
+| **Forced Level** | -1 picks from importance; 0 to 3 pins the level |
+| **Most Detailed Level**, **Least Detailed Level** | Clamp the level range |
+| **In Combat**, **In Dialogue**, **Player Owned** | Any of them forces level 0, every frame, and the budget never defers it |
+| **Bounds Radius** | The radius the scheduler projects to judge on-screen size; 0 uses `mas.DefaultRadius` |
+
+<Screenshot id="technology-animation-scheduler-animlod-component" alt="Details panel of a character with the AnimLOD component: Forced Level, Most Detailed Level, Least Detailed Level, and the Scheduler category with In Combat, In Dialogue, Player Owned and Bounds Radius; during Play the current level, importance, pose age and reason are shown" caption="The AnimLOD component in Details." />
+</Step>
+<Step title="Cap cloth if scenes have many">
+Set **Max Active Cloth** under **CLOTH CAP** on the same settings page. On a cloth component, the **Budget** category has **Always Simulate** (ranked above every other cloth, for the player's cape) and **Budget Priority** (multiplies the cloth's rank).
+</Step>
+<Step title="Play and watch">
+Press Play and open **Window ▸ Debug & Profiling ▸ Animation Scheduler**. Press **Overlay: Off** to turn the viewport overlay on to see each animator's level.
+
+<Screenshot id="technology-animation-scheduler-panel" alt="The Animation Scheduler panel during Play in a crowded scene: State, Animators per level, This Frame, Per Level, Budget, Camera Turn and IK Cap rows, the Scheduler: On, Overlay: Off and Crowd Rings: On buttons, and the most important animators with level, importance and pose age" caption="The Animation Scheduler panel." />
+</Step>
+</Steps>
+
+## Inspect it while it runs
+
+- **Window ▸ Debug & Profiling ▸ Animation Scheduler** shows the animators per level, those evaluated, interpolated and skipped per level, the budget and how much it deferred, how many gameplay forced, the camera's turn rate and how many it raised, the ground-trace cap, and the most important animators with their level, importance and pose age. Its buttons (**Scheduler**, **Overlay**, **Crowd Rings**, each showing On or Off) turn the scheduler, the viewport overlay and the crowd rings on and off.
+- The viewport overlay (`a.Debug.LOD`) labels every animator with its level, interval, importance, pose age, and FORCED or TURN when those apply.
+- The `AnimLOD` component's Details show the current level, importance, pose age and why.
+- In the **Animation Graph** editor, the preview plays the state machine and the pose graph on the preview mesh. **Preview LOD** evaluates the graph at a level and dims the nodes its LOD Threshold skips; the scrub field pauses and shows the pose at a time.
+- The `mas` trace channel records, per animation update, the evaluated, interpolated, skipped, deferred, forced and turn-raised counts, the animators per level, the capped traces, the turn rate and the cost per evaluation. Open the Channels view of the [Mowo Trace (MTR)](/docs/technology/mowo-trace/) views, pick `mas`, and plot the deferred count against the frame times to see whether the budget caused a hitch.
+
+<Screenshot id="technology-animation-scheduler-overlay" alt="Game viewport during Play with a.Debug.LOD on: characters labelled with level, interval, importance and pose age, one labelled FORCED and one TURN" caption="The viewport overlay." />
+
+<Screenshot id="technology-animation-scheduler-trace" alt="The Mowo Trace Channels view with the mas channel picked and the Deferred field plotted over a run" caption="The mas channel in the Mowo Trace views." />
+
+## Visual Scripting
+
+There are no Animation Scheduler nodes. The scheduler reads the Simulation Lattice's tiers by itself, so a Visual Scripting game that pins or forces a tier with the [Simulation Lattice](/docs/technology/simulation-lattice/) nodes also moves the animator's level (Full is level 0, Near 1, Mid 2, Far and Dormant 3). To force full detail for one character, tick **In Combat**, **In Dialogue** or **Player Owned** on its AnimLOD component, or pin the lattice tier to Full.
+
+## C++
+
+Set the gameplay flags on a character's `AnimLODComponent`:
+
+```cpp title="AnimLodFlags.cpp"
+#include <Animation/Components/AnimLODComponent.h>
+#include <ECS/World.h>
+
+void SetInCombat(Mowo::World& world, Mowo::EntityID entity, bool inCombat) {
+	if (Mowo::AnimLODComponent* lod = world.GetComponent<Mowo::AnimLODComponent>(entity)) {
+		lod->combat = inCombat;
+	}
+}
+```
+
+Feed your own importance by implementing `IAnimImportanceProvider` and installing it with `AnimationSystem::SetImportanceProvider`. Returning false means no opinion, and the next source decides. Passing null restores the Simulation Lattice as the default.
+
+```cpp title="MyImportance.cpp"
+#include <Animation/AnimLOD.h>
+
+class FMyImportance : public Mowo::IAnimImportanceProvider {
+public:
+	bool GetAnimImportance(Mowo::EntityID entity, const Mowo::Vec3& worldPosition, Mowo::FAnimImportance& out) const override {
+		out.importance = 0.5f; // 0 = nobody can see it, 1 = in the player's face
+		out.tier = -1;         // >= 0 pins the level directly
+		return true;
+	}
+};
+```
+
+`AnimationSystem::GetLastLODStats` returns the numbers the panel shows: animators per level, evaluated, skipped, interpolated, forced, turn-raised and deferred counts and the camera's turn rate. The provider is not owned: it must outlive its registration, and it is asked once per character per frame, so keep it cheap.
+
+Public headers: <Source path="Engine/Source/Simulation/Animation/Api/Animation/AnimLOD.h" />, <Source path="Engine/Source/Simulation/Animation/Api/Animation/AnimScheduler.h" />, <Source path="Engine/Source/Simulation/Animation/Api/Animation/Components/AnimLODComponent.h" /> and <Source path="Engine/Source/Gameplay/Game/Api/Animation/AnimationSystem.h" />.
+
+## Settings reference
+
+These are console variables, and all but `a.LODBoneMask` and `a.Debug.LOD` are on **Project Settings ▸ Engine ▸ Animation** (the overlay is the panel's **Overlay** button).
+
+### Scheduler
+
+| Console variable | Default | Effect |
+|---|---|---|
+| `mas.Enabled` | 1 | Judge importance from the main camera; 0 leaves the distance bands |
+| `mas.Weight.Significance`, `mas.Weight.ScreenSize`, `mas.Weight.Visible` | 0.3, 0.5, 0.2 | Weights of the formula |
+| `mas.FullScreenSize` | 0.2 | Screen size at which the size term is full |
+| `mas.DefaultRadius` | 1 | Bounds radius in metres without an `AnimLOD` component |
+| `mas.TurnSpeedThreshold` | 90 | Degrees per second that count as a fast turn |
+| `mas.TurnLookaheadSeconds` | 0.35 | How far ahead of a fast turn agents are raised |
+| `mas.TurnBoost` | 0.8 | Importance an agent ahead of the turn is raised to |
+| `mas.PoseBatch` | 4 | Evaluations per job, grouped by skeleton; 0 one per job |
+| `mas.LogCapHits` | 1 | Log deferred evaluations and capped traces |
+
+### Ladder, budget and IK
+
+| Console variable | Default | Effect |
+|---|---|---|
+| `a.LOD` | -1 | Update-rate LOD around the focus: -1 auto, 0 off, 1 on |
+| `a.LODNearRadius`, `a.LODFarRadius` | 30, 120 | Radii of the distance bands used when the scheduler has no opinion |
+| `a.LODNearInterval`, `a.LODFarInterval` | 4, 16 | Frame interval between and beyond those radii |
+| `a.OffscreenInterval` | -1 | Interval for an animator not drawn for two updates; 0 visibility does not throttle, -1 follows the quality tier |
+| `a.BudgetMs` | -1 | Evaluation budget per frame; 0 none, -1 follows the quality tier |
+| `a.BudgetMaxDeferFrames` | 8 | Frames in a row the budget may hold one animator back |
+| `a.LODFeatures` | 1 | Each level drops its features; 0 changes only the update rate |
+| `a.LODInterpolate` | 1 | Blend skipped frames towards the last evaluation |
+| `a.LODBoneMask` | 1 | Apply the skeleton's per-LOD bone removal; 0 animates every bone at every LOD |
+| `a.LOD.Level0Importance`, `Level1Importance`, `Level2Importance` | 0.75, 0.4, 0.15 | Importance at or above which a level holds |
+| `a.LOD.Level1Interval`, `Level2Interval`, `Level3Interval` | 2, 4, 8 | Frames between evaluations |
+| `a.LOD.Hysteresis` | 0.05 | How far importance falls below a threshold before demotion |
+| `a.LOD.IKMaxLevel`, `FootPlacementMaxLevel`, `HandIKMaxLevel`, `FacialMaxLevel`, `SecondaryMaxLevel`, `ProceduralMaxLevel`, `LayersMaxLevel` | 1, 1, 2, 0, 1, 1, 1 | Coarsest level that still runs each feature; -1 never |
+| `a.FootPlacement`, `a.HandIK` | 1, 1 | Ground adaptation and hand targets for every component in the project |
+| `a.MaxIKJobsPerFrame` | 64 | Animators that may trace the ground per frame; 0 no cap |
+| `a.IKMaxCappedFrames` | 4 | Frames the cap may pass one animator over |
+| `a.PoseJobBatch` | 8 | Interpolated poses per worker job |
+| `a.Debug.LOD` | 0 | The viewport overlay |
+
+### Crowd rings and cloth cap
+
+| Console variable | Default | Effect |
+|---|---|---|
+| `mas.Crowd.Enabled` | 1 | Crowd rings on |
+| `mas.Crowd.Ring0Importance`, `mas.Crowd.Ring1Importance` | 0.5, 0.2 | Ring thresholds |
+| `mas.Crowd.Ring1Period`, `mas.Crowd.Ring2Period` | 2, 4 | Frames between refreshes |
+| `mas.Cloth.MaxActive` | 0 | Cloths simulated at once; 0 no cap |
+| `mas.Cloth.BlendSeconds` | 0.25 | Blend onto and off the skinned pose |
+| `mas.Cloth.Hysteresis` | 0.1 | Rank bonus a simulating cloth holds |
+| `mas.Cloth.MinActiveSeconds` | 0.5 | How long a cloth keeps a slot it just took |
+| `mas.Cloth.MaxLODLevel` | 3 | Coarsest level cloth simulates at; it also runs wherever Secondary Physics does, so -1 ties it to `a.LOD.SecondaryMaxLevel` |
+
+See [Console variables](/docs/reference/console-variables/) for the full list.
+
+## Performance and budgets
+
+- Evaluation cost falls with the number of animators at coarse levels. A level 3 animator is evaluated one frame in eight; the other seven frames cost one pose blend.
+- The budget and the caps bound the worst case: `a.BudgetMs` for evaluation time, `a.MaxIKJobsPerFrame` for ground traces and `mas.Cloth.MaxActive` for cloth.
+- [Mowo Render Budget Governor (MRBG)](/docs/technology/render-budget-governor/) moves `a.BudgetMs` (0.5 to 8 ms) and `mas.Cloth.MaxActive` (2 to 64, by 8) when the game thread or the job workers are over budget: it tightens the animation budget first, and it gives it back when the frame has room. The animation pass reports its cost to the governor every frame.
+- MSL is the default importance source, so its tier caps and budget also decide how many animators run at the finest levels.
+
+## Limits and known issues
+
+- The scheduler judges from one camera, the main one; split screen uses the first.
+- The cloth cap counts cloths, not their particles: a cape and a 4,000-vertex sail each take one slot.
+- Interpolation trails the latest evaluation by up to one interval on a reduced rate.
+- There are no Visual Scripting nodes for the scheduler.
+- Without a main camera (a server, a tool) the scheduler has nothing to measure and the distance bands decide.
+
+## Related
+
+- [Simulation Lattice](/docs/technology/simulation-lattice/)
+- [Render Budget Governor](/docs/technology/render-budget-governor/)
+- [Mowo Trace](/docs/technology/mowo-trace/)
+- [Traffic Intelligence](/docs/technology/traffic-intelligence/)
+- [Animation](/docs/gameplay/animation/)
+- [AI crowds and director](/docs/gameplay/ai-crowds-and-director/)
+- [Vehicles, cloth and ragdolls](/docs/gameplay/vehicles-cloth-and-ragdolls/)

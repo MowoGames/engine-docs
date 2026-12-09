@@ -1,0 +1,87 @@
+---
+title: Mesh LODs and impostors
+description: How a mesh's levels of detail are made and picked, how they crossfade, and where impostors, terrain levels, meshlets and sector proxies take over.
+order: 21
+sources:
+  - Engine/Source/Gameplay/SceneRenderer/Api/Renderer/LodCrossfade.h
+  - Engine/Source/Gameplay/SceneRenderer/Api/Renderer/ScalabilityTiers.h
+  - Engine/Source/Assets/AssetFormats/Api/AssetFormats/MmodelBuilder.h
+verifiedAt: 37c95f4067
+---
+
+A distant object does not need its full triangle count. Mowo keeps several representations of the same thing and switches between them by how much of the screen it covers: discrete mesh levels of detail (LODs) for ordinary meshes, camera-facing impostor cards for foliage, a continuous quadtree for terrain, a cluster hierarchy for [Virtualized Geometry](/docs/rendering/virtual-geometry/), and low-poly proxies for whole streamed-out sectors.
+
+## Where the levels come from
+
+LODs are part of the cooked model. The import dialog builds them (see [Importing](/docs/content-pipeline/importing/)):
+
+- **Auto-generate** reduces LOD0 to a target triangle fraction. LOD1 keeps 35 % of the triangles and LOD2 keeps 12 % by default; `r.LOD1TriangleRatio` and `r.LOD2TriangleRatio` set the project defaults, and the import dialog overrides them per model.
+- **Use authored LODs** folds meshes named `Name_LOD1`, `Name_LOD2` and so on into `Name`. FBX LOD groups and glTF `MSFT_lod` import the same way, and a glTF `MSFT_screencoverage` value sets where a level takes over.
+- A mesh whose simplifier recorded its measured error carries that error with it, so the renderer can place its boundaries individually instead of using one global number.
+
+## How a level is picked
+
+Each frame the renderer computes the fraction of the screen a mesh's bounding sphere covers and compares it with the boundaries. Below the **LOD1 coverage** boundary the mesh draws LOD1, below the **LOD2 coverage** boundary LOD2. The boundaries come from the quality tier:
+
+| Tier | LOD1 coverage | LOD2 coverage | Mesh LOD bias |
+|---|---|---|---|
+| Low | 0.12 | 0.045 | +2 |
+| Medium | 0.10 | 0.035 | +1 |
+| High | 0.08 | 0.025 | 0 |
+| Epic | 0.06 | 0.02 | 0 |
+| Cinematic | 0.04 | 0.015 | 0 |
+
+`r.LOD1Coverage` and `r.LOD2Coverage` replace the tier's value (-1 keeps it). `r.MeshLODBias` moves every boundary that many levels toward the camera, so coarser levels come sooner while a close object keeps LOD0; -1 follows the tier.
+
+A mesh that carries its own error uses `r.LOD.ErrorPixels` (default 1): the coarser level is allowed to show at most that many pixels of simplification error before the finer one takes over. 0 ignores the per-mesh error and uses the global boundaries.
+
+`r.MeshLOD` is the master switch (-1 code default, 0 off, 1 on). With it off every mesh draws LOD0.
+
+### Crossfade
+
+A level change would pop, so both levels draw during the switch with complementary screen-door masks, and temporal anti-aliasing smooths the pattern. `r.LODCrossfadeTime` is the window in seconds (default 0.2); 0 switches at once. The fade state is kept per entity and submesh, so a mesh with several sections fades each section on its own.
+
+### Residency
+
+`r.MeshStreaming` (default 1) registers meshes that carry LODs with the streaming manager, which can evict a level the camera is not using and restore it on demand. When the GPU's device-local memory passes 95 % of the budget the OS grants, `r.TextureStreaming.VramPressure` shrinks the texture and mesh-LOD pools until usage relaxes below 85 %.
+
+## Culling small things
+
+`r.Cull.ScreenSize` (default 1) drops draws whose bounding sphere projects under 2 pixels on both axes in the main view. Shadow views never use it, because a sub-pixel caster can still cast a visible shadow. Cinematic turns small-object culling off.
+
+## Foliage impostors
+
+Foliage trees hand off to **impostor cards** past `r.Foliage.ImpostorDistance` (default 90 m). An impostor is a camera-facing card that shows a view of the mesh baked into an octahedral atlas of the upper hemisphere (`r.Foliage.Impostor.FrameGrid`, default 8, so 8 by 8 = 64 views; range 2 to 16, read when foliage builds). The card blends the three nearest views, is lit with the baked normals and writes baked depth, so it meets the ground and takes shadows on its own surface.
+
+Across a band before the handoff distance, `r.Foliage.Impostor.CrossfadeBand` (default 0.1 of the distance, at most 0.5; 0 is a hard switch) both the mesh and the card draw with complementary dither masks. Impostors do not cast shadows, so a tree stops casting at the handoff. The full authoring workflow, including **Use Impostor** and **Impostor Resolution** per foliage type, is in [Procedural foliage](/docs/editor/procedural-foliage/).
+
+`r.Foliage.Impostor.MeshShader` (default 0) draws the cards in mesh-shader batches of 16 where the device has mesh shaders; the instanced quad draw is the default until the mesh path has been measured.
+
+## Terrain
+
+Terrain does not use discrete levels. With `r.Terrain.CDLOD` on (the default), a quadtree selects instanced patches displaced by a height texture, and each node morphs continuously into the coarser grid over the last fraction of its range (`r.Terrain.MorphZone`, 0.05 to 0.95, default 0.30). `r.Terrain.ErrorPixels` (default 3) is the screen-space error tolerance: lower selects denser nodes with finer far detail at more draws. `r.Terrain.Wireframe 1` shows the live density. `r.Terrain.CDLOD 0` is the legacy path with per-chunk meshes and discrete levels.
+
+## Meshlets
+
+Meshes imported with cluster hierarchies choose a cut through that hierarchy per frame instead of a level: `r.MeshletLodError` (default 1) is the projected error in pixels under which a meshlet renders. The path runs from Epic up on a device with mesh shaders (`r.MeshletGBuffer`, -1 follows the tier). See [Virtualized Geometry](/docs/rendering/virtual-geometry/) for the details and `r.Meshlet.ShadowLodError` for how shadow casters choose their own cut.
+
+## Distant sectors (HLOD)
+
+In a streamed world, a sector that is streamed out can still draw a low-poly proxy of itself.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `wp.HLOD` | 1 | Draw proxies for streamed-out sectors |
+| `wp.HLOD.FarRadius` | 6000 | Farthest distance, in metres, at which a streamed-out sector still draws its proxy |
+| `wp.HLOD.ResidentDistance` | 1000 | A resident sector past this distance draws its proxy instead of its entities; gameplay, physics and streaming are untouched. 0 keeps resident sectors drawing entities |
+| `wp.HLOD.Atlas` | 1 | Draw the proxy with its baked albedo and normal atlas when the cook produced one |
+| `wp.HLOD.AtlasSize` | 256 | Atlas edge baked into each proxy at cook, 16 to 2048, rounded up to a power of two; 0 keeps per-object vertex colours only |
+
+## Check what you see
+
+Use the **LOD Colours** view in the static mesh editor to see each level, and see [Debug views](/docs/rendering/debug-views/) for the viewport views. To judge a transition, lower `r.LOD1Coverage` and `r.LOD2Coverage` or raise `r.MeshLODBias` so the switch happens near the camera.
+
+## API reference
+
+- [Console variables](/docs/reference/console-variables/)
+- [SceneRenderer module](/docs/api/scenerenderer/)

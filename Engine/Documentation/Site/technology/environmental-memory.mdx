@@ -1,0 +1,269 @@
+---
+title: Mowo Environmental Memory (MEM)
+description: What the world keeps between sessions, as a per-cell journal of changes with versioned records, transactions, a budget and a crash-safe store.
+order: 12
+status: available
+sources:
+  - Engine/Source/Gameplay/Game/Api/WorldState/EnvironmentalMemory.h
+  - Engine/Source/Gameplay/Game/Api/WorldState/WorldStateJournal.h
+  - Engine/Source/Gameplay/Game/Api/WorldState/PersistentStateProviders.h
+  - Engine/Source/Gameplay/Game/Api/SaveGame/SaveGame.h
+  - Engine/Source/Gameplay/Game/Api/Game/Components/PersistentStateComponent.h
+  - Engine/Source/Gameplay/Game/Api/Game/MEnvironmentalMemoryStatics.h
+  - Engine/Source/Gameplay/Game/Api/Game/MSaveStatics.h
+  - Engine/Source/Gameplay/Game/Api/Scene/Scene.h
+verifiedAt: f2764f487c
+---
+
+Mowo Environmental Memory (MEM) is how a changed world stays changed: a door you broke, a crate you moved, a car parked across the road. Cell content is cooked and stays read-only. What the player changes is stored as a delta against it, so the world can unload a district, load it again and put every change back. The same delta is what a world-state save writes. As a developer you mark which entities remember, choose how long, and read the result in one editor panel. You do not write save code for each object.
+
+<Callout type="note">
+**Status.** Available: the four layers, the journal (tombstones, component overlays, runtime spawns and per-class records, each keyed by cell and stable entity id), built-in state providers with versioned records and migration, transactions, the journal budget with compaction planned off the game thread, world memory for level-scale state such as the ground the [Mowo Unified Detail Field (MUDF)](/docs/technology/unified-detail-field/) paints, the crash-safe store of a snapshot plus an append log, the Environmental Memory panel, the PersistentState Details view, the Project Settings page and the Visual Scripting nodes. Not built: automatic persistence of run-time geometry other than the ground and Temporal Geometry dents. A system that wants it registers a world-memory provider.
+</Callout>
+
+## What you'll see in your game
+
+- **A door stays broken.** The player kicks a door open in a district, walks away, and the district streams out. When the player returns the door is as they left it. The journal wrote the door's open state when the cell unloaded and applied it when the cell loaded again.
+- **A crate that was destroyed stays gone.** A destroyed entity leaves a tombstone, so the cooked level does not respawn it. With the entity marked **Never**, it comes back as authored instead.
+- **The city remembers the story.** A quest blows up a bridge. A graph sets a world flag named `BridgeDown`. The flag streams, saves and loads with the rest of the world, and any other graph can read it.
+- **A crash does not erase the last hour.** With the crash-safe store on, a crash between saves loses nothing from cells the player had already left, and **Recover On Load** brings it back.
+
+## How it works
+
+### Layers
+
+| Layer | Holds | Lifetime |
+|---|---|---|
+| Base world | The cooked level and its streaming cells | Read-only. Every load starts from it |
+| Runtime | The live entities | Gone when the cell unloads |
+| Persistent delta | The journal: records in the Always and CellBound categories, keyed by cell and stable 64-bit entity id | A save holds exactly this |
+| Transient | Session records, and Never entities | Session records last while the game runs and across level travel. Never entities keep nothing |
+
+### Categories
+
+Put a **PersistentState** component on an entity and choose its **Category**:
+
+| Category | Kept across streaming | Written to saves | Notes |
+|---|---|---|---|
+| Always | Yes | Yes | Global and never evicted. Use it for quest-critical changes |
+| CellBound | Yes | Yes | The default. Grouped with its streaming cell and the first to be forgotten when the journal is over budget |
+| Session | Yes, and across level travel | No | Forgotten on quit or when a slot loads |
+| Never | No | No | Not even a tombstone: the entity comes back as authored |
+
+The component has three more switches. **Persist Transform** and **Persist Components** keep the whole reflected component state as an overlay. **Use State Providers** turns on the providers described below. All three are on by default.
+
+### Records
+
+The journal records only what differs from the cooked cell, and only when it actually changed. A capture that produces the same bytes takes no new sequence number and writes nothing. A destroyed entity leaves a tombstone. Each record carries the entity id, its cell, its state type, the schema version it was written with, a sequence number and the transaction that wrote it, if any.
+
+Environment values that no entity owns, such as the data layers a story beat switched or a bridge that is down, are records too. Their state type starts with `Env.`.
+
+### State providers
+
+Reflection cannot see everything: whether a door is open, a body's velocity, an actor's health. A state provider captures that runtime state as a small versioned record keyed by entity and state type. These providers are built in:
+
+| Provider | Applies to | Remembers |
+|---|---|---|
+| `PhysicsProp` | Dynamic rigid bodies that are not vehicles | Position, rotation and velocities |
+| `Vehicle` | Vehicles | Pose, gear, and the VehicleStatus component's fuel, body and engine damage, lock and owner |
+| `Health` | Actors with a health component | Health and whether the actor is dead |
+| `Door` | Toggle interactables | Open, locked, cooldown |
+| `Pickup` | Pick-up interactables | Available, cooldown |
+| `Schedule` | Resident AI schedules | Current activity, patrol position, wander centre |
+
+An older record goes through its provider's migration before it applies. A record from a newer build, or of a type no provider reads, is kept and saved again rather than dropped. A record whose entity is not in the world is kept too, and is never an error.
+
+### World memory
+
+Some state belongs to a level rather than to an entity: the ground and geometry a system reshaped at run time. A world-memory provider captures it as one record per level.
+
+- The journal captures every provider when a cell streams out and when a save captures the world. It appends the record to the crash-safe store, writes it into the slot and applies it on load after the entity records.
+- A level that never had such state writes nothing. A level whose state went back to clean writes the clean state, so a load does not bring back the old damage.
+- An unchanged capture is no change and appends nothing.
+- A record captured in one level is kept but applied only in that level.
+
+State too large to rewrite on every change is kept in parts, one record per part. The provider names the parts that changed and only those are captured. A part back at rest has its record removed. The provider captures every part only on a level's first capture or after its `Version` changes.
+
+The Detail Field's ground is the built-in provider, one record per tile. Scorches, stains, mud and wet or snowy ground persist like a destroyed crate. A scorch appends the tiles it touched, not the whole field. [Mowo Temporal Geometry (MTG)](/docs/technology/temporal-geometry/) keeps its dents and surface marks as CellBound environment records per level and World Cell, so the budget can forget a far cell's craters one cell at a time.
+
+### Transactions
+
+A transaction groups related changes, such as a door unlocked, its key consumed and the quest flag set. Aborting puts every touched record back as it was. In the store a committed transaction is one log frame, so recovery applies all of it or none.
+
+### Crash-safe store
+
+<Flow steps={["Cell streams out", "Changes captured in the journal", "Frame appended to the log and flushed", "Save writes a new snapshot", "Log emptied"]} highlight={2} caption="With mem.Store on, every cell that streams out is on disk before the next frame needs it." />
+
+With `mem.Store` on, a world-state save or load attaches a store beside the slot: a snapshot plus an append log. A save writes the snapshot atomically (to a temporary file, then renamed) and empties the log. Each log frame carries its length and a checksum, so a frame cut short or garbled by a crash is detected and replay stops there. A snapshot that was written but whose log was not yet emptied is handled too: frames the snapshot already holds are skipped.
+
+With `mem.RecoverOnLoad` on, a load replays the frames newer than the save, which gives the world as it was at the crash. With it off, a load reverts to the save, as a deliberate reload should.
+
+### Budget and compaction
+
+`mem.BudgetKB` caps what the world remembers. Over it, the journal first drops what is lossless to drop, such as the state of destroyed entities and empty overlays. It then forgets CellBound records of cells the player is not in, oldest cell first. Always records are never evicted. The plan is made on a background worker from a copy of the journal's bookkeeping, never while a transaction is open, and applied between frames in one step. An entry that changed while the plan was being made, and a cell the player walked back into, are kept. The evictions reach the store as one checksummed log frame, so recovery sees all of them or none.
+
+## Set it up in the editor
+
+<Steps>
+<Step title="Check that it is on">
+MEM is on by default. Open **Project Settings ▸ Engine ▸ Save & Persistence** and check that **World-State Journal** under **World Persistence** is on. It is the `world.Persistence` console variable. With it off, every call is a safe no-op and the panel shows `Disabled (world.Persistence = 0)`.
+</Step>
+<Step title="Mark the entities that remember">
+Select an entity in the Outliner. In **Details**, choose **Add Component** and add **PersistentState** (category Gameplay). Set **Category**: Always for quest-critical objects, CellBound for ordinary props, Session for state that must not reach a save, Never for entities that should always come back as authored.
+
+<Screenshot id="technology-environmental-memory-persistent-state-component" alt="The Details panel for a door entity in a test level, with the PersistentState component expanded showing Category set to CellBound, and Persist Transform, Persist Components and Use State Providers all ticked" caption="The PersistentState component on a door." />
+</Step>
+<Step title="Set the budget and the store">
+Open **Project Settings ▸ Engine ▸ Save & Persistence** and find the **Mowo Environmental Memory (MEM)** section. Set the **Journal Budget** in KB. Turn on **Append Journal Store** to keep a snapshot and an append log beside each save slot. Turn on **Recover On Load** if a load should replay what streamed out after the save. The same page holds **Autosave Interval** and **Autosave On Travel**.
+
+<Screenshot id="technology-environmental-memory-project-settings" alt="Project Settings open on Engine ▸ Save & Persistence, scrolled to the Mowo Environmental Memory (MEM) section showing Journal Budget, Append Journal Store and Recover On Load, with the World Persistence section above it" caption="The Save & Persistence settings page." />
+</Step>
+<Step title="Press Play and change the world">
+Play the level, break the door and walk far enough that its cell streams out. Open **Window ▸ Logs & History ▸ Environmental Memory**. The entry counts rise as cells stream out.
+
+<Screenshot id="technology-environmental-memory-panel" alt="The Environmental Memory panel docked beside the viewport during Play in a test level, with State showing Enabled recording, Entries showing tombstones and modified counts, Budget showing KB used against the limit, Store showing frames appended, and the Tombstones and Class and Environment Records lists populated" caption="The Environmental Memory panel during Play." />
+</Step>
+<Step title="Return and confirm">
+Walk back. The door is as you left it. Select it and read its **Details**: the PersistentState component shows what MEM holds for it.
+
+<Screenshot id="technology-environmental-memory-entity-details" alt="The Details panel on a broken door during Play, with the PersistentState component showing a Remembered row (overlay, 1 class record, the entity UUID) and a Record row for the Door provider with its schema version, category, sequence and byte count" caption="What MEM holds for one entity." />
+</Step>
+<Step title="Save and load the world">
+In the level, call **Save To Slot** and **Load From Slot** on `MSaveStatics` (see [Save games](/docs/gameplay/save-games/)). A save holds the Always and CellBound records; Session records and Never entities are not written.
+</Step>
+</Steps>
+
+## Inspect it while it runs
+
+**Window ▸ Logs & History ▸ Environmental Memory** shows, for the active scene, under **MOWO ENVIRONMENTAL MEMORY (MEM)** and **AUTOSAVE**:
+
+| Row or list | What it shows |
+|---|---|
+| State | `Enabled · empty`, `Enabled · recording`, `Disabled (world.Persistence = 0)` or `No active scene` |
+| Entries | Tombstones, modified entities and runtime spawns |
+| Size | The journal's encoded size |
+| Budget | Tracked bytes against `mem.BudgetKB` as a percentage, the number of class records and the journal sequence |
+| Store | Whether a store is attached, and its frames, appended changes, checkpoints and torn frames |
+| Last Apply | What the last load applied, migrated, found missing, found unknown or found newer |
+| Autosave | The editor and runtime autosave status and the time of the last autosave |
+| Lists | **Tombstones**, **Modified**, **Runtime Spawns** and **Class and Environment Records**, each by entity, UUID and detail |
+
+Buttons: **Compact** runs the lossless step at once and reports the records dropped. **Checkpoint Store** writes a snapshot and empties the log (it is enabled only when a store is attached, and is refused while a transaction is open). **Clear Journal** discards every entry after a confirmation, so destroyed entities respawn on the next sector reload or level load.
+
+The **PersistentState** component's Details show the **Remembered** row (destroyed, overlay, number of class records, entity UUID) and one **Record** row per record with its type, schema version, category, sequence and size.
+
+Log lines go to the `LogMEM` category in the Output Log: a warning when the journal is over budget and evicted records, and an error when a store frame cannot be written. MEM has no trace channel or profiler zone of its own, so [Mowo Trace (MTR)](/docs/technology/mowo-trace/) shows its cost only as part of the frame it ran in. [Mowo World Cells (MWC)](/docs/technology/world-cells/) counts the MEM records each cell owns.
+
+## Visual Scripting
+
+**Environmental Memory Statics** sets and reads world values by name: a bridge that is down, a district under curfew, how many times the market burned.
+
+| Node | What it does |
+|---|---|
+| Set World Flag, Set World Number, Set World Text | Remembers a value under a name. **Saved** on writes it to saves (Always). Off keeps it for the session and across level travel (Session) |
+| Get World Flag, Get World Number, Get World Text | The remembered value, or the fallback when none is remembered or it is of another kind |
+| Has World Value | Whether a value of any kind is remembered under the name |
+| Forget World Value | Forgets it. False when there was none |
+| Is Remembered Destroyed | Whether the world remembers an entity id as destroyed by play, so it does not come back when its cell streams in |
+| Checkpoint World Memory | With the store attached, writes a snapshot now and empties the log. False without a store |
+
+Every node is a safe no-op (false or the fallback) with no active world or with `world.Persistence` off. Graph values live apart from the engine's own environment records, so a graph cannot overwrite them.
+
+Worked example: a quest blows up a bridge.
+
+1. On the quest event, call **Set World Flag** with name `BridgeDown`, value true and **Saved** on.
+2. On the bridge actor's Begin Play, call **Get World Flag** with name `BridgeDown` and fallback false.
+3. Branch on the result: when true, destroy the bridge actor or switch it to its broken mesh.
+4. After a load, or after the district streams back in, step 2 runs again and the bridge is still down.
+
+## C++
+
+| Type | Use |
+|---|---|
+| `FWorldStateJournal` | The scene's journal, reached with `Scene::GetWorldStateJournal()`. Captures, records, transactions, compaction and the store |
+| `FPersistentStateProviderRegistry` | Register your own state types: `Register` per entity, `RegisterWorld` per level, `AddApplyListener` for systems that depend on restored state |
+| `FWorldStateTransaction` | Scoped grouping of changes. `Abort()` rolls them back |
+| `MEnvironmentalMemoryStatics` | The world-value calls above, for C++ |
+
+<Source symbol="FWorldStateJournal" /> <Source symbol="PersistentStateComponent" /> <Source symbol="SaveGameManager" />
+
+Give a provider a stable `Name`, since that is its record type on disk. Bump `Version` when the payload changes and handle the old layout in `Migrate`. `Order` sorts providers that touch the same entity, for example a pose before the velocity that applies on top of it. A provider registered from a game module must call `Unregister` when the module shuts down.
+
+```cpp title="LeverProvider.cpp" nocompile
+#include <WorldState/PersistentStateProviders.h>
+
+static bool LeverApplies(Mowo::Scene& scene, Mowo::EntityID id) { return scene.GetWorld()->HasComponent<LeverComponent>(id); }
+static void LeverCapture(Mowo::Scene& scene, Mowo::EntityID id, MDF::MdfNode& out) { out.SetProperty("pulled", scene.GetWorld()->GetComponent<LeverComponent>(id)->pulled); }
+static void LeverApply(Mowo::Scene& scene, Mowo::EntityID id, const MDF::MdfNode& in) { scene.GetWorld()->GetComponent<LeverComponent>(id)->pulled = in.GetProperty("pulled").AsBool(false); }
+
+Mowo::FPersistentStateProvider lever;
+lever.Name = "Lever";
+lever.Version = 1;
+lever.Applies = &LeverApplies;
+lever.Capture = &LeverCapture;
+lever.Apply = &LeverApply;
+Mowo::FPersistentStateProviderRegistry::Get().Register(lever);
+```
+
+A world-memory provider is an `FWorldMemoryProvider` with a `Capture` that writes the whole state of the scene and returns whether there is anything to keep, and an `Apply` that puts it back. For state kept in parts, set `ChangedParts`, `CapturePart` and `ApplyPart` instead of `Capture`. After a change that must survive a crash before the next cell unload, call `CaptureWorldMemory` on the scene's journal.
+
+Reading the journal and grouping changes:
+
+```cpp title="WorldMemoryReport.cpp"
+#include <Logging/Logger.h>
+#include <Scene/Scene.h>
+#include <WorldState/WorldStateJournal.h>
+
+void ReportWorldMemory(Mowo::Scene& scene) {
+	Mowo::FWorldStateJournal* journal = scene.GetWorldStateJournal();
+	if (!journal) {
+		return;
+	}
+
+	const Mowo::FWorldStateApplyStats& stats = journal->LastApplyStats();
+	MOWO_LOG_INFO("MEM: %zu tombstones, %zu bytes tracked, last load applied %d, kept %d unknown", journal->TombstoneCount(), journal->TrackedBytes(), stats.applied, stats.unknownType);
+
+	// Related changes reach the store in one frame: recovery applies all or none.
+	Mowo::FWorldStateTransaction transaction(journal);
+	// ... SetEnvironmentValue, PutRecord and the like go here ...
+}
+```
+
+## Settings reference
+
+| Setting (Project Settings ▸ Engine ▸ Save & Persistence) | Console variable | Default | Effect |
+|---|---|---|---|
+| World-State Journal | `world.Persistence` | On | Off turns MEM off |
+| Journal Budget | `mem.BudgetKB` | 32768 | Journal budget in KB. 0 = no ceiling |
+| Append Journal Store | `mem.Store` | Off | The crash-safe snapshot and append log beside each slot |
+| Recover On Load | `mem.RecoverOnLoad` | Off | Replay the store's newer frames on load |
+| Autosave Interval | `save.AutosaveInterval` | 300 s | Seconds between runtime autosaves into the autosave slot. 0 = off |
+| Autosave On Travel | `save.AutosaveOnTravel` | On | Flush the outgoing scene's world state into the autosave slot before a map travel |
+
+## Performance and budgets
+
+MEM does no work per entity per frame. It captures when a cell streams out, when a save captures the world, and when a system calls `CaptureWorldMemory`. A capture whose payload hash is unchanged costs the hash, not a store frame. Once a frame the scene polls for a finished background compaction and applies it in one step.
+
+The budget is in bytes, not milliseconds. Over `mem.BudgetKB`, a plan is made on a worker thread and applied between frames. If the journal is over budget and no streaming cells remain to evict, it logs a warning telling you to raise the budget or move records to CellBound.
+
+MEM does not read the stage budgets of [Mowo Render Budget Governor (MRBG)](/docs/technology/render-budget-governor/) and is not throttled by them. It does not depend on the tiers of [Mowo Simulation Lattice (MSL)](/docs/technology/simulation-lattice/). The Lattice decides what is simulated, MEM decides what is remembered, and both key their work on the same streaming cells. The store adds a disk write and a flush per cell that streams out, so turn it on for games where losing the last hour matters.
+
+## Limits and known issues
+
+- Applying a compaction plan still erases records on the game thread, one step per plan.
+- The journal holds one version of each record, but the store's log keeps every appended version of a tile until the next checkpoint writes a new snapshot.
+- A checkpoint is safe at any time, during play too: a load with `mem.RecoverOnLoad` takes the store's snapshot when it is newer than the save, then replays the log on top of it.
+- Only a world-memory provider makes run-time geometry persist. The built-in ones keep the Detail Field's ground and Temporal Geometry's dents and marks.
+- A level travel captures every world-memory provider before the journal leaves the old level. State captured in one level is applied only when that level loads.
+- World-state saves and loads are refused off authority in multiplayer: only the host writes world state.
+- **Compact** in the panel plans and applies on the game thread. Only the automatic budget plans on a worker.
+
+## Related
+
+- [Simulation Lattice and Environmental Memory](/docs/gameplay/simulation-lattice-and-environmental-memory/), the gameplay guide
+- [Save games](/docs/gameplay/save-games/) for slots, checkpoints and autosave
+- [Saving, undo and recovery](/docs/editor/saving-and-recovery/) for the Environmental Memory panel
+- [World Cells](/docs/technology/world-cells/), the unit MEM records are keyed by
+- [Unified Detail Field](/docs/technology/unified-detail-field/) and [Temporal Geometry](/docs/technology/temporal-geometry/), the built-in world memory
+- [Simulation Lattice](/docs/technology/simulation-lattice/) and [Render Budget Governor](/docs/technology/render-budget-governor/)
+- [Mowo Trace](/docs/technology/mowo-trace/)

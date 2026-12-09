@@ -13,30 +13,33 @@ sources:
   - Engine/Source/Gameplay/SceneRenderer/Api/Renderer/AcesOutputTransform.h
   - Engine/Source/Gameplay/SceneRenderer/Api/Renderer/KhronosNeutralTonemap.h
   - Engine/Source/Render/Renderer/Api/Renderer/RenderFrameData.h
-verifiedAt: 6967790a0
+  - Engine/Source/Gameplay/SceneRenderer/Api/Renderer/PostSharpen.h
+  - Engine/Source/Gameplay/SceneRenderer/Api/Renderer/PostEffectBudget.h
+  - Engine/Source/Gameplay/SceneRenderer/Api/Renderer/PostTechniqueMath.h
+verifiedAt: c439e2d28a
 ---
 
 The post-processing chain turns the lit HDR image into the final frame: depth of field, motion blur, auto-exposure, bloom, tonemapping, color grading, lens flare and sharpening. Each scene has a baseline set of post-process values. **Volumes** override those values in regions of the world, or everywhere, and blend between each other as the camera moves.
 
 ## The post chain
 
-<Flow steps={["DoF", "Motion blur", "Auto-exposure", "Bloom", "Temporal upscale", "Tonemap + grading", "Post-process material", "TAA", "Lens flare", "FXAA / CAS"]} highlight={5} caption="Post-processing order. See Frame pipeline for where it sits in the frame." />
+<Flow steps={["DoF", "Temporal upscale or TAA", "Motion blur", "Auto-exposure", "Bloom", "Tonemap + grading", "Post-process material", "Lens flare", "FXAA / SMAA", "Sharpening"]} highlight={2} caption="Post-processing order. See Frame pipeline for where it sits in the frame." />
 
 | Effect | Notes | Main controls |
 |---|---|---|
-| Depth of field | Circle of confusion from depth; a separable gaussian below Epic, a circular bokeh disk at Epic and Cinematic. With the physical camera on, the blur follows the f-stop, the focal length and the focus distance (see below). | `r.DoF.Bokeh` (-1 tier, 0 gaussian, 1 disk), `r.DepthOfField.PhysicalCamera` |
-| Motion blur | Tile-based; uses per-object velocity when available. Off at Low. Skipped on a view's first frame, on a camera cut (a jump of more than 25 m or a turn past 90 degrees) and on the frame after a stall of more than 0.25 s, so a teleport or a load hitch never smears the picture. A moving object that also turned by more than `r.MotionBlur.Rotational.MinAngle` degrees since the last frame (a wheel, a propeller, a rotor) is blurred along the arc it swept about its pivot, not along the straight chord, up to `r.MotionBlur.Rotational.MaxAngle` degrees on each side. | `r.MotionBlurObject` (default 1), `r.MotionBlur.Rotational` (default 1) |
-| Auto-exposure | Runs before bloom, so the bloom threshold works on exposed luminance | `r.AutoExposure.*` |
-| Local exposure | Lifts shadows and holds highlights locally after lighting | `r.LocalExposure` (-1 scene, 0 off, 1 on) |
-| Bloom | A mip chain of 4 to 6 levels depending on tier. Off at Low. | `r.Bloom.Mips` |
+| Depth of field | Circle of confusion from depth; a separable gaussian below Epic, a circular bokeh disk at Epic and Cinematic. Bright, strongly defocused points are drawn as sprites in the aperture's shape (scatter bokeh, below). With the physical camera on, the blur follows the f-stop, the focal length and the focus distance (see below). | `r.DoF.Bokeh` (-1 tier, 0 gaussian, 1 disk), `r.DoF.Scatter`, `r.DepthOfField.PhysicalCamera` |
+| Motion blur | Tile-based; uses per-object velocity when available. Off at Low. Skipped on a view's first frame, on a camera cut (a jump of more than 25 m or a turn past 90 degrees) and on the frame after a stall of more than 0.25 s, so a teleport or a load hitch never smears the picture. A moving object that also turned by more than `r.MotionBlur.Rotational.MinAngle` degrees since the last frame (a wheel, a propeller, a rotor) is blurred along the arc it swept about its pivot, not along the straight chord, up to `r.MotionBlur.Rotational.MaxAngle` degrees on each side. A still camera blurs nothing: the velocity comes from the motion-vector pass, which excludes the temporal anti-aliasing jitter. | `r.MotionBlurObject` (default 1), `r.MotionBlur.Rotational` (default 1) |
+| Auto-exposure | Runs before bloom, so the bloom threshold works on exposed luminance. Meters the resolved image when a temporal upscaler ran, not the jittered one, so exposure does not follow the jitter | `r.AutoExposure.*` |
+| Local exposure | Lifts shadows and holds highlights locally after lighting. It compares each pixel with its neighbourhood after exposure, so the result does not drift while eye adaptation settles | `r.LocalExposure` (-1 scene, 0 off, 1 on) |
+| Bloom | A mip chain of 4 to 6 levels depending on tier, or a convolution with a whole-screen lens kernel (below). Both are built from the temporal resolve's output so small bright objects far away do not flicker with the jitter. Off at Low. | `r.Bloom.Mips`, `r.Bloom.Method` |
 | Tonemap | See below, including the tone curve | `r.Tonemap` |
-| Translucency | Glass, water and soft-blended meshes composite onto the depth-of-field result, so in-focus glass stays sharp over a blurred background. Particles still draw before depth of field. | `r.Translucency.AfterDoF` (default 1; 0 restores the old order) |
+| Translucency | Glass, water and soft-blended meshes composite onto the depth-of-field result, so in-focus glass stays sharp over a blurred background. Particles still draw before depth of field. Materials and emitters that opt in draw at a reduced resolution (below). | `r.Translucency.AfterDoF` (default 1; 0 restores the old order), `r.Translucency.SeparateResolution` |
 | Color grading | Contrast, saturation, white balance, lift-gamma-gain, a 3D LUT, chromatic aberration, film grain | `r.ColorGradingLUT` (a `.cube` path; 1D and 3D files both load, a 1D curve is expanded to a 33-cube) |
 | Vignette | Darkens the frame edges before the tonemap, like a lens. Intensity scales the darkening and is bounded, so the corners never fall below half brightness; the default is subtle. | Volume and scene settings |
 | Post-process material | An ordered, weighted list of PostProcess-domain materials at four points (see below) | `r.PostProcessMaterial` for the single After Tonemap path |
 | Lens flare | Screen-space ghosts and halo | Volume and scene settings |
 | Light coronas | A point or spot light the camera is beyond the range of lights nothing near the camera, so it would vanish. It keeps a small soft glow of a few pixels instead, hidden behind geometry, so distant streetlights and runway lights stay visible. The glow fades in over the first 15 % past the light's range. Drawn into the HDR scene before translucency, in the main view only. | `r.LightCoronas` (default 1), `r.LightCoronas.Size` (pixels, 3), `r.LightCoronas.Intensity` (1), `r.LightCoronas.MaxCount` (1024) |
-| Sharpening | Contrast-adaptive sharpening in the final pass | `r.Sharpness` (percent) |
+| Sharpening | Contrast-adaptive sharpening after anti-aliasing and the upscale, before the UI; stands down when the upscaler sharpens (see below) | `r.Sharpen` (default 1), `r.Sharpness` (percent), `r.Sharpen.NoiseLimit` |
 
 The project-wide defaults are on **Project Settings > Engine > Post Process**.
 
@@ -79,7 +82,7 @@ The **Exposure Method** setting (Auto or Manual, in the Auto Exposure group of t
 
 In Auto, auto-exposure is on at every tier. It meters the scene's absolute luminance over about 30 stops (2^-10 to 2^20 cd/m2), so a scene lit in lux or lumens meters correctly: a white wall under a 100000 lux sun and the same wall under moonlight both settle on mid-grey with one camera setup. Metering is average, spot, center-weighted or a histogram percentile window (`r.AutoExposure.Metering`). The histogram percentile window is the default for a scene that never chose a mode: it ignores the darkest half and the brightest 5 percent of the pixels by default, so a sky filling the frame as the camera looks up does not drag the whole image's exposure with it. Sky pixels (at the far plane) also count at a reduced weight, `r.AutoExposure.SkyWeight`, so a sky that is dark but not black and fills the frame does not outvote the lit geometry and lift the exposure until the geometry clips to white; a frame that is all sky still meters on the sky. A scene saved with an explicit metering mode keeps it. Adaptation advances by the smoothed frame time, capped at 1/30 second, so a frame hitch (a shader or asset stall, a sky recapture) moves exposure no further than a slow frame would. The renderer keeps the HDR image pre-scaled to a safe range and reads the adapted exposure back a few frames late; it pairs each read-back with the pre-scale it was written under, and only starts or stops following the exposure once it leaves or re-enters a band with separate edges, so the pre-scale does not hunt around a threshold.
 
-The limits of the adapted exposure are **Min EV100** and **Max EV100**, on the same scale as the physical camera (exposure = 1 / (1.2 x 2^EV100)). Min EV100 is the darkest scene the adaptation lifts to, Max EV100 the brightest it darkens for. The defaults (about -4.3 and 4.1) reproduce the fixed 0.05 to 16 clamp older scenes used, which suits lights authored in Legacy units; for a scene lit in lux or lumens widen the range (about -6 to 18 covers moonlight to a noon sun). Scenes saved before the range was EV100 are converted on load, so they look the same.
+The limits of the adapted exposure are **Min EV100** and **Max EV100** (the **AUTO EXPOSURE** group of **World Settings** and of a Volume Profile; a new scene starts with a Min of -10), on the same scale as the physical camera (exposure = 1 / (1.2 x 2^EV100)). Min EV100 is the darkest scene the adaptation lifts to, Max EV100 the brightest it darkens for. The defaults (about -4.3 and 4.1) reproduce the fixed 0.05 to 16 clamp older scenes used, which suits lights authored in Legacy units; for a scene lit in lux or lumens widen the range (about -6 to 18 covers moonlight to a noon sun). Scenes saved before the range was EV100 are converted on load, so they look the same.
 
 The variables below override the scene's values for testing:
 
@@ -100,9 +103,76 @@ With the physical camera on and **Physical Depth Of Field** enabled (the default
 
 **Auto Focus** (in the Depth of Field section of the scene's post-process settings and of a volume profile) replaces the authored focus distance with the distance under the centre of the screen. A small GPU pass meters 32 centre-weighted depth samples over a disk `r.DoF.AutoFocus.Region` of the screen height across (default 0.06), ignores the sky, and racks the focus toward the result at `r.DoF.AutoFocus.Speed` per second (default 4), so the focus pulls instead of jumping. A camera cut snaps it. Nothing is read back to the CPU. `r.DoF.AutoFocus 1` turns it on for every scene.
 
+### Scatter bokeh
+
+A gather blur averages a bright defocused point into a soft blob. Scatter bokeh draws it as the aperture instead: before the blur, every 2 x 2 block whose circle of confusion is at least `r.DoF.Scatter.MinRadius` pixels (default 4) and whose exposed luminance is above `r.DoF.Scatter.Threshold` (default 1.5, where 1 is display white) sends the light above the threshold to a list of sprites and keeps the rest for the blur. The sprites are drawn after the blur, sized to their circle of confusion, with their light spread over the aperture's area, so a bigger disc is dimmer rather than brighter. The blur and the sprites together carry the original light once.
+
+Depth of field runs before auto-exposure in the chain, so the threshold is applied with the exposure the previous frame adapted to. When the exposure jumps (a cut from a dark interior to daylight) the choice of which points scatter lags by that one frame. Nothing flashes: the light a point carries is the same whether it is drawn as a sprite or blurred, only its shape differs for that frame.
+
+The aperture is a polygon of **Aperture Blades** (default 6; below 3 is a circle) turned by **Blade Rotation** degrees, or the **Bokeh Shape** image when one is set: white where light passes, the image's centre at the disc's centre. All three are in the Depth Of Field section of **World Settings**, beside the scene's other post-process settings, and of a volume profile, so a project without volumes can set them. The same World Settings section turns the scene's depth of field on and sets its focus distance, focus range, max blur and auto focus. At most `r.DoF.Scatter.MaxSprites` sprites (default 16384) are drawn per frame; points past the budget stay in the blur. `r.DoF.Scatter 0` turns scatter bokeh off.
+
+### Convolution bloom
+
+The mip chain adds up blurred copies of the bright pass, so a highlight gets a round glow. **Method: Convolution** (in the Bloom section of the scene's post-process settings and of a volume profile) convolves the bright pass with a whole-screen lens kernel instead, so a highlight takes the kernel's whole shape: by default a tight core, a long halo that reaches further in red than in blue, and a faint six-ray star. **Kernel** names an image of the lens's response to one bright point, centred, to use instead; **Kernel Size** is the kernel's radius as a fraction of the screen's longer side (default 0.25). The kernel's energy is normalised, so Intensity keeps its meaning.
+
+The convolution runs as a forward FFT of the bright pass, a multiply by the kernel's spectrum and an inverse FFT on the GPU, in a grid of `r.Bloom.FFT.Resolution` texels (256, 512 or 1024, default 512) that the picture fills half of. It costs more than the chain; use it where the highlights carry the shot. `r.Bloom.Method` overrides the scene's choice for every scene (-1 follows it, 0 chain, 1 convolution).
+
+### Reduced-resolution translucency
+
+Big soft translucent surfaces and particles (smoke, haze, glow shells) cost far more fill rate than their detail is worth. A material with **Reduced resolution** checked in the Material Editor, and a particle emitter with **Low Resolution** checked, draw into a target at `r.Translucency.SeparateResolution` of the screen's size (default 0.5; 1 turns it off and everything draws at full resolution). After the full-resolution particles, that target is composited onto the scene with a depth-aware upsample: where the reduced pixels around a screen pixel lie on that pixel's surface they are blended smoothly, and across a depth edge the pixel takes only the one nearest its own depth, so smoke behind a pillar does not smear onto the pillar's edge.
+
+Water, thin translucent and Modulate materials stay at full resolution, since they read or multiply the scene behind them. So do Multiply emitters. A material graph goes to the reduced target only with Alpha blending. With translucency after depth of field (`r.Translucency.AfterDoF 1`, the default) on a frame where depth of field runs, the reduced meshes go where the rest of the translucents go: they are drawn into the reduced target after the blur and upsampled onto the depth of field result over the full-resolution translucents, so in-focus glass stays sharp at either resolution. Emitters always draw, and composite, before depth of field.
+
+Under sustained GPU overload the [render budget governor](/docs/technology/render-budget-governor/) lowers `r.Translucency.SeparateResolution` 0.1 at a time, never below 0.5, after the dynamic resolution floor and the post-effect budgets, and raises it back to the project's value once the frame has headroom. A project that set it below 0.5 is left where it is, and a project that set it to 1 (off) is never switched on. `r.Particles.LowRes` picks the emitters: 0 none, 1 those with Low Resolution (default), 2 every alpha and additive emitter.
+
 ### Accessibility
 
 After the tonemap, `r.ColorBlind.Mode` applies color-vision correction (1 protanopia, 2 deuteranopia, 3 tritanopia) at `r.ColorBlind.Strength`. `r.ColorBlind.Simulate` previews the frame as a viewer with that deficiency sees it. `r.DisplayGamma` (1.8 to 2.6, default 2.2) re-encodes the SDR image for the player's panel.
+
+### Sharpening
+
+The sharpening pass is contrast-adaptive: on each pixel it works out the strongest sharpening that keeps the result between its darkest and brightest neighbours, so edges gain contrast without halos or clipping. A pixel that stands alone against its neighbours (film grain, dither, a firefly) is sharpened less, by `r.Sharpen.NoiseLimit` (0 to 1, default 0.5).
+
+It runs after anti-aliasing and the upscale and before the UI. With FXAA it runs after FXAA, so FXAA never softens the edges it just sharpened.
+
+Who sharpens depends on the upscaler that produced the frame:
+
+| Upscaler | Sharpening |
+|---|---|
+| None, TAA, FXAA, SMAA | The sharpening pass |
+| TSR | The upscaler's own sharpening, at the strength below, or at `r.TSR.Sharpness` when the strength is 0. The pass stays off, so the image is never sharpened twice. |
+| FSR 1 (Spatial) | FSR 1's own sharpening, at the strength below, or at `r.FSR1.Sharpness` when the strength is 0. `r.FSR1.Sharpness 0` turns FSR 1's sharpening off: the sharpening pass then runs on FSR 1's output at the strength below. |
+| FSR 2 and later | The upscaler, when the strength is above 0 |
+| DLSS, XeSS, MetalFX | The sharpening pass. These upscalers do not sharpen. |
+
+The strength comes from `r.Sharpness` in percent (-1, the default, uses the scene's or the volume's value). Turn it off with `r.Sharpen 0`, with **Sharpen** in World Settings or a post-process volume, or with **Sharpening** in the game's graphics settings. Buffer visualisation view modes never sharpen.
+
+### GPU budgets per effect
+
+With `r.PostBudget 1`, each post effect has a GPU time budget, set per scalability tier. When an effect stays over its budget, it steps down one level at a time, in this order: lower quality, half resolution, fewer samples, off. An effect skips the steps it has no setting for.
+
+| Effect | Steps | Budget (ms), Low / Medium / High / Epic / Cinematic |
+|---|---|---|
+| Ambient occlusion | Half resolution, half the slices, off | 0.6 / 0.8 / 1.0 / 1.5 / 3.0 |
+| Reflections | Half-resolution screen trace, half the march steps, screen-space reflections off | 0.8 / 1.2 / 1.6 / 2.5 / 5.0 |
+| Depth of field | Gaussian instead of the bokeh disk, off | 0.4 / 0.6 / 0.8 / 1.2 / 3.0 |
+| Motion blur | 8 samples instead of 15, off | 0.3 / 0.4 / 0.6 / 0.8 / 2.0 |
+| Bloom | Two fewer mips, off | 0.3 / 0.4 / 0.5 / 0.7 / 1.5 |
+| Lens flare | Half the ghosts, off | 0.2 / 0.25 / 0.3 / 0.5 / 1.0 |
+| Sharpening | Off | 0.15 / 0.2 / 0.25 / 0.3 / 0.6 |
+
+Budgets follow the tier groups: reflections follow `sg.ReflectionQuality`, every other effect follows `sg.PostProcessQuality`, and both fall back to `r.Quality`. When the tier changes, every effect goes back to full quality.
+
+The budgets have hysteresis, so an effect does not flicker between levels:
+
+- An effect steps down only after 20 measured frames more than 10 % over its budget.
+- It steps back up only after 240 frames under 60 % of its budget. Between those two lines nothing changes.
+- If an effect goes straight back over its budget after stepping up, its next wait to step up is twice as long, up to 3840 frames. An effect that sits just over the line stays at the lower level.
+- The 8 frames after any step are not counted, because the GPU timings lag the frame.
+
+The budgets use the GPU's timestamp queries, and only the main view is measured and degraded. Thumbnails and capture views always keep full quality. No step reallocates anything or rebuilds the post chain: half-resolution ambient occlusion renders a smaller part of the targets the tier allocated, and fewer bloom mips run a shorter part of the chain that was built, so stepping down and back up causes no hitch. Only a change of the tier or of `r.AO.Divisor` / `r.Bloom.Mips` itself reallocates.
+
+`r.PostBudget.<Effect>` (`AmbientOcclusion`, `Reflections`, `DepthOfField`, `MotionBlur`, `Bloom`, `LensFlare`, `Sharpen`) overrides an effect's budget in milliseconds; below 0 the tier's value applies. You can edit the per-tier budgets on **Project Settings > Engine > Scalability**, and turn the budgets on under **GPU Budgets** on the **Post Processing** page. To see each effect's cost, budget and current step, open **Post-Effect Budgets** from the viewport's stat overlays menu, or run `stat postbudget`. The panel shows the costs even while the budgets are off.
 
 ### Post-process materials
 
@@ -140,11 +210,14 @@ In the editor's **Place Actors** palette, the **Volumes** category has **Post Pr
 | Field | Range | Meaning |
 |---|---|---|
 | Global | on/off | A global volume always contributes. A local volume contributes when the camera is inside its box or within its Blend Distance. On by default. |
-| Half Extents | 0.1 to 1000 | Half-size of the box around the entity's position. Used only when not global. |
+| Shape | Box, Sphere, Convex | The area a local volume covers, turned with the entity's rotation. Used only when not global. |
+| Half Extents | 0.1 to 1000 | Half-size of the box around the entity's position. Box shape only. |
+| Radius | 0.1 to 1000 | Radius of the sphere around the entity's position. Sphere shape only. |
+| Convex Points | up to 48 points | The corners of a convex volume, in the entity's space; the volume is their convex hull. Fewer than four points, or a flat set, covers nothing. Convex shape only; set on the Volume component. |
 | Priority | -100 to 100 | Lower priorities blend first; higher ones override them. With equal priorities the later one wins. |
-| Blend Distance | 0 to 50 | Distance outside the box over which the influence fades to zero, in world units. |
+| Blend Distance | 0 to 50 | Distance outside the shape over which the influence fades to zero, in world units. |
 | Weight | 0 to 1 | A multiplier on the volume's influence. Animate it to crossfade two volumes. |
-| Profile Asset | `.mvolume` | A shared profile. When set, it wins over the inline profile. The asset loads in the background, so the first frames after a level opens blend the inline profile. |
+| Profile Asset | `.mvolume` | A shared profile. When set, it wins over the inline profile, which is edited in the component's **Inline Profile** block when no asset is set. The asset loads in the background, so the first frames after a level opens blend the inline profile. |
 | Override Anti-Aliasing | on/off | Lets this volume set the anti-aliasing method. Off by default. |
 | Anti-Aliasing Method | None, FXAA, TAA, SMAA | The method inside the volume. Greyed while the checkbox is off, and while an upscaler somebody chose owns anti-aliasing. See [Override anti-aliasing in a volume](/docs/rendering/upscaling-and-anti-aliasing/#override-anti-aliasing-in-a-volume). |
 
@@ -165,16 +238,17 @@ The renderer reads the blended `ScenePostProcess` at `BeginScene`, so it needs n
 | Group | Slots |
 |---|---|
 | Tonemap and exposure | Tonemap on/off, exposure; the tone curve (on/off, slope, toe, shoulder, black and white clip); exposure method, auto-exposure metering, compensation, minimum and maximum EV100, adaptation speeds, low and high percentiles |
-| Bloom | On/off, intensity, threshold, clamp |
+| Bloom | On/off, intensity, threshold, clamp, method, convolution kernel and kernel size |
 | SSAO | On/off, radius, intensity, bias |
 | SSR | On/off, intensity, max distance, max steps, thickness, roughness cutoff |
 | Anti-aliasing | Scene AA mode. It suspends the upscaler the quality tier picked for None, FXAA and SMAA, never one somebody chose. |
 | Color grading | Contrast, saturation, temperature, lift, gamma, gain, LUT path and strength, post-process material path |
 | Post-process materials | The list of materials with their point, priority and weight; a volume adds entries instead of replacing the list |
 | Vignette, chromatic aberration, film grain | On/off and their parameters |
-| Depth of field | On/off, focus distance, focus range, max blur |
+| Depth of field | On/off, focus distance, focus range, max blur, auto focus, aperture blades, blade rotation, bokeh shape |
 | Motion blur | On/off, intensity, max velocity |
 | Lens flare | On/off, intensity, threshold, ghost count, ghost spacing, halo radius |
+| Sharpening | On/off, strength |
 
 ## Set up a post-process volume
 
@@ -186,7 +260,7 @@ Drag a **Post Process Volume** from the **Volumes** category of the Place Actors
 Leave **Global** on for a scene-wide look. Turn it off, then set **Half Extents** to cover a room or area and **Blend Distance** for a soft transition as the camera approaches.
 </Step>
 <Step title="Override the settings you want">
-Create a Volume Profile asset, switch on the override for each setting you want to change, for example **Bloom intensity** or **Saturation**, set its value, and assign the asset to **Profile Asset**. Everything you leave off falls through to the scene or lower-priority volumes. The anti-aliasing method has its own **Override Anti-Aliasing** checkbox on the component. The inline profile is not edited in the Details panel; code and saved levels can still fill it.
+For a look used by one volume only, edit it in the **Inline Profile** block of the Volume component in Details: it lists every setting the Volume Profile editor has, under the same groups, each with an override checkbox beside its value. Changing a value switches its override on, the reset button beside an overridden row switches it off, and every change is one undo step. To share a look, create a Volume Profile asset instead, set its overrides in the [Volume Profile editor](/docs/editor/volume-profile-editor/) and assign it to **Profile Asset**; while one is assigned the Inline Profile block only names the asset, because the asset is what the volume blends. Everything you leave off falls through to the scene or lower-priority volumes. The anti-aliasing method has its own **Override Anti-Aliasing** checkbox on the component. During Play the inline rows show their values but cannot be edited.
 </Step>
 <Step title="Set the priority">
 Give the local volume a higher **Priority** than your global volume so it wins inside its box.

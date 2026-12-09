@@ -1,0 +1,154 @@
+---
+title: Strings, names and containers
+description: FName, std::string helpers, parsing, the TArray and TMap aliases, bit flags, smart pointers and the small utilities that fill the gaps between them.
+order: 15
+sources:
+  - Engine/Source/Core/Core/Api/Core/FName.h
+  - Engine/Source/Core/Core/Api/Core/FStringUtils.h
+  - Engine/Source/Core/Core/Api/Core/FStringFormat.h
+  - Engine/Source/Core/Core/Api/Core/FParse.h
+  - Engine/Source/Core/Core/Api/Core/TContainers.h
+  - Engine/Source/Core/Core/Api/Core/TArrayView.h
+  - Engine/Source/Core/Core/Api/Core/TBitFlags.h
+  - Engine/Source/Core/Core/Api/Core/TBitArray.h
+  - Engine/Source/Core/Core/Api/Core/TLazy.h
+  - Engine/Source/Core/Core/Api/Core/TScopedExit.h
+  - Engine/Source/Core/Core/Api/Core/TSmartPtr.h
+  - Engine/Source/Core/Core/Api/Core/Ref.h
+  - Engine/Source/Core/Core/Api/Core/WeakRef.h
+  - Engine/Source/Core/Core/Api/Core/Scope.h
+  - Engine/Source/Core/Core/Api/Core/FGuid.h
+  - Engine/Source/Core/Core/Api/Core/Hash.h
+verifiedAt: 39f5ff6b6e
+---
+
+Mowo does not ship its own string or container classes. Strings are `std::string`, containers are the standard ones under Unreal-style names, and Core adds the small pieces the standard library lacks. This page lists them and says when to reach for each. The one-line overview is in [Core libraries](/docs/programming/core-libraries/).
+
+## Strings
+
+Text is UTF-8 in a `std::string` or `std::string_view`. Convert at the operating-system boundary only.
+
+```cpp wrap
+#include "Core/FStringUtils.h"
+#include "Core/FStringFormat.h"
+
+#include <string>
+#include <vector>
+
+using Mowo::FStringUtils;
+
+const std::string label = Mowo::FStringFormat::Printf("Wave %d of %d", 3, 10);
+const std::vector<std::string> parts = FStringUtils::Split("a,b,,c", ',');
+const std::string title = FStringUtils::Trimmed("  Hello  ");
+const bool same = FStringUtils::EqualsIgnoreCase("PlayerStart", "playerstart");
+```
+
+`FStringUtils` is static functions. A function either returns a new string or changes its argument in place, never both; the `InPlace` suffix says which. <Source symbol="FStringUtils" />
+
+| Function | Notes |
+| --- | --- |
+| `ToUpper`, `ToLower`, `ToUpperInPlace`, `ToLowerInPlace` | ASCII case conversion |
+| `EqualsIgnoreCase`, `StartsWith`, `EndsWith` | `StartsWith` and `EndsWith` take `string_view` and are case-sensitive |
+| `Trimmed`, `TrimInPlace` | Whitespace as `std::isspace` sees it: ASCII only |
+| `Split(s, ch)` | Keeps empty segments: `"a,b,,c"` gives four parts |
+| `SplitAny(s, chars)` | Splits on any one of a set of characters |
+| `ReplaceFirst`, `ReplaceAll` | `ReplaceAll` returns the number of replacements |
+| `Join(parts, separator)` | The inverse of `Split` |
+| `WideFromUtf8`, `Utf8FromWide` | Native wide strings: UTF-16 on Windows, UTF-32 elsewhere |
+
+<Callout type="warning">
+Never widen with `std::wstring(s.begin(), s.end())`. It casts byte by byte and mangles every non-ASCII path. Use `FStringUtils::WideFromUtf8`.
+</Callout>
+
+`FStringFormat::Printf(fmt, ...)` builds a string with `printf` rules; the arguments are not checked at compile time and the call allocates. `PrintfTo(buffer, fmt, ...)` writes into a fixed array and truncates. For a hot path, pre-allocate. <Source symbol="FStringFormat" />
+
+### Parsing text
+
+`FParse` tokenises a `const char*` stream and advances the pointer past what it consumed, so calls chain over one cursor. It is what the console uses for command arguments. <Source path="Engine/Source/Core/Core/Api/Core/FParse.h" />
+
+```cpp wrap
+#include "Core/FParse.h"
+
+#include <string>
+
+const char* stream = "spawn \"Red Barrel\" count=3 -loud";
+std::string command;
+std::string name;
+Mowo::FParse::Token(stream, command);
+Mowo::FParse::Token(stream, name);
+
+int count = 1;
+Mowo::FParse::Value(stream, "count", count);
+const bool loud = Mowo::FParse::Param(stream, "-loud");
+```
+
+- `Token` reads the next whitespace-delimited token; a quoted region counts as one token and the quotes are dropped. It returns false at the end of the stream.
+- `Value(stream, key, out)` finds `key=value` or `key="value with spaces"` anywhere in the rest of the stream, ignoring the case of the key, for a string, int, float or bool. The stream moves only on success.
+- `Param(stream, key)` is true when `key` is present as a bare token, for flags.
+
+`FStringUtils` splitting does not understand quotes. When the input can contain them, use `FParse`.
+
+## Names
+
+`FName` is an interned string: every distinct string lives once in a global pool, and an `FName` is an eight-byte pair of pool index and number. Comparing and hashing two names compares integers. Use it for identifiers that you compare more than once (asset ids, class and property names, tags) and not for free text or for building strings in a hot loop. <Source symbol="FName" />
+
+- Compare is case-insensitive and the name keeps the spelling of the first string that created it: `FName("PlayerStart") == FName("playerstart")`.
+- `FName::None` and `FName()` are the empty name; `IsNone()` tests it.
+- `FName(base, number)` makes a numbered name that shares its base's pool entry. Two numbered names are equal only when both base and number match. `ToString()` includes the numeric suffix; `GetBaseString()` never does.
+- `operator<` orders by string, so it is stable across runs. `FName::FastLess` orders by pool index, which is fast but differs from run to run: use it for in-memory sets only.
+- `GetIndex()` is for debugging. The index is not stable between processes. Save `ToString()` when you persist a name.
+- `std::hash<Mowo::FName>` exists, so a name is a key in `TMap` and `TSet` as it stands.
+
+## Containers
+
+`TArray<T>`, `TMap<K, V>` and `TSet<T>` are aliases for `std::vector`, `std::unordered_map` and `std::unordered_set`. Everything the standard library offers works: algorithms, range-for, structured bindings. <Source symbol="FContainers" />
+
+`FContainers` adds Unreal-flavoured helpers that take the container as their first argument, so they also work on raw standard containers:
+
+| Call | Result |
+| --- | --- |
+| `FContainers::Add(array, value)` | Appends |
+| `FContainers::Remove(array, value)` | Removes every equal element, returns whether any went |
+| `FContainers::Contains(container, value)` | Works on arrays, maps (by key) and sets |
+| `FContainers::IndexOf(array, value)` | The index, or -1 |
+| `FContainers::Find(map, key)` | A pointer to the value, or null |
+| `FContainers::FindOrAdd(map, key)` | Default-constructs a missing entry |
+| `FContainers::Add(set, value)` | True when the value was new |
+| `FContainers::Num`, `IsEmpty` | Size and emptiness |
+
+`TArrayView<T>` is `std::span<T>`: a pointer and a size that accepts an array, a vector, a C array or a pointer with a count. Take it by value in function parameters that only read a range.
+
+`TBitFlags<E>` is a type-safe bit set over an enum whose enumerators are distinct bits, stored in the enum's underlying type. `Add`, `Remove`, `Toggle`, `Set(flag, bool)` and `Clear` change it; `Has` needs every bit of a flag, `HasAny` one bit; `Raw()` gives the number.
+
+`TBitArray` is packed booleans, one bit each, in 64-bit words, so its layout is well defined (unlike `std::vector<bool>`). It has `Resize`, `Set`, `Get`, `SetAll`, `CountSetBits` and a raw word view for bulk operations.
+
+## Pointers that are not garbage collected
+
+`MObject`s are held by `TObjectPtr` and friends (see [Objects and garbage collection](/docs/programming/objects-and-gc/)). For everything else:
+
+| Type | Is | Use when |
+| --- | --- | --- |
+| `Scope<T>` | `std::unique_ptr`, made with `FScope::CreateScope<T>(args)` | One owner |
+| `TSharedPtr<T>`, `TWeakPtr<T>` | `std::shared_ptr`, `std::weak_ptr`, made with `FSmartPtr::MakeShared` | Shared ownership of a plain class |
+| `Ref<T>` | An intrusive count in the object: derive from `RefCounted`, create with `FRef::CreateRef<T>(args)` | You want no separate control block, or you hand the pointer across a C-style boundary |
+| `WeakRef<T>` | A non-owning handle to a `RefCounted` object; `Lock()` gives a `Ref` or null | A cache or back-pointer that must not keep the object alive |
+
+`WeakRef` is safe after the last strong reference is gone: its bookkeeping outlives the object, and `Lock()` never returns a reference to an object that is already dying. A true `IsValid()` is only a snapshot; call `Lock()` when you mean to use the object. <Source symbol="WeakRef" />
+
+<Callout type="warning">
+Do not use `TWeakPtr` or `WeakRef` for an `MObject`. They do not know about the collector. Use `TWeakObjectPtr`.
+</Callout>
+
+## Small utilities
+
+- **`TLazy<T>`** constructs a value on first `Get()` under `std::call_once`, with the default constructor or a factory lambda you pass. The lazy lifetime is visible where you declare it, and a type with no default constructor works. `IsInitialized()` and `TryGet()` read without creating.
+- **`MOWO_SCOPE_EXIT { ... };`** runs a block when the scope ends however it ends: return, exception or fall-through. For a rollback that you cancel on success, keep a named guard with `FScopeExit::MakeScopedExit(lambda)` and call `Dismiss()` on the success path. <Source symbol="TScopedExit" />
+- **`FGuid`** is a 128-bit identifier. `FGuid::NewGuid()` makes a random one, `IsValid()` is false for all zeros, `ToString()` gives four blocks of eight hex digits separated by dashes, and `ParseExact` reads it back (and accepts dashes and whitespace between blocks). It sorts and hashes, so it is a map key. `NewGuid` seeds a random engine each call, so do not call it in a tight loop.
+- **`FHash::FNV1a64(data, size, seed)`** and **`FNV1a64(string_view)`** are 64-bit FNV-1a hashes. Unlike `std::hash`, they are the same in every process and on every platform, so persist those and not `std::hash` values. Pass the running value as `seed` to hash in chunks.
+
+## Choosing
+
+- An identifier you compare often: `FName`. A string you show or edit: `std::string`.
+- A list you iterate: `TArray`. A lookup: `TMap`. When iteration order must be stable between runs, do not use the unordered containers: sort a `TArray` or use `std::map`.
+- A function parameter that only reads a range: `TArrayView`.
+- Anything that owns memory and is not an `MObject`: `Scope`, or `TSharedPtr` when ownership really is shared.

@@ -1,0 +1,186 @@
+---
+title: "How to: add your own kind of asset"
+sidebarTitle: "How to: custom asset type"
+description: Define a designer-editable asset class in your game module, create and edit it in the editor, load it in code, and know when a Feature adds more.
+order: 23
+sources:
+  - Engine/Source/Gameplay/Game/Api/Game/MDataAsset.h
+  - Engine/Source/Gameplay/Game/Api/Game/TDataAssetRef.h
+  - Engine/Source/Gameplay/Game/Api/Game/EngineModularRegistry.h
+  - Engine/Source/Gameplay/AssetSystem/Api/AssetSystem/AssetSerializer.h
+  - Engine/Source/Gameplay/AssetSystem/Api/AssetSystem/AssetType.h
+  - Engine/Source/Core/Core/Api/Core/FileTypes.h
+verifiedAt: 39f5ff6b6e
+---
+
+Designers want to author things that are not meshes or textures: a weapon, an enemy archetype, a loot table, a quest reward. In Mowo the way to give them a new kind of asset from your game module is a **data asset class**. You write a C++ class, and the editor and engine do the rest: a file type, an editor, undo, references, the cook.
+
+This guide builds a loot table, from the class to a designer editing it and code reading it. It ends with what to do when a data asset is not enough.
+
+## Build a loot table
+
+<Steps>
+<Step title="Create the classes">
+The editor's **New C++ Class** wizard lists actors and components, so create these two classes from a terminal, where any reflected parent can be named:
+
+```bash
+./mbt.cmd newclass MLootEntry --project MyGame --parent-class MObject --parent-include Core/MObject.h
+./mbt.cmd newclass MLootTableData --project MyGame --parent-class MDataAsset --parent-include Game/MDataAsset.h
+```
+
+An asset class is a normal reflected class; the header tool writes its descriptor during the build. See [Game modules](/docs/programming/game-module/) for the module's files and the options of `newclass`.
+</Step>
+<Step title="Declare the fields">
+```cpp title="MLootEntry.h" nocompile
+#pragma once
+
+#include "Core/MObject.h"
+#include "Reflection/Reflect.h"
+
+#include <string>
+
+#include "MLootEntry.generated.h"
+
+namespace Mowo {
+
+// A sub-object a loot table owns: one row of the table.
+MCLASS()
+class MLootEntry : public MObject {
+public:
+	MGENERATED_BODY()
+
+	MPROPERTY(EditAnywhere)
+	MCATEGORY("Loot")
+	std::string itemId;
+
+	MPROPERTY(EditAnywhere)
+	MCATEGORY("Loot")
+	float weight = 1.0f;
+
+	MPROPERTY(EditAnywhere)
+	MCATEGORY("Loot")
+	int32_t minCount = 1;
+
+	MPROPERTY(EditAnywhere)
+	MCATEGORY("Loot")
+	int32_t maxCount = 1;
+};
+
+} // namespace Mowo
+```
+
+```cpp title="MLootTableData.h" nocompile
+#pragma once
+
+#include "Game/MDataAsset.h"
+#include "Game/TDataAssetRef.h"
+#include "MyGame/MLootEntry.h"
+
+#include <vector>
+
+#include "MLootTableData.generated.h"
+
+namespace Mowo {
+
+MCLASS()
+class MLootTableData : public MDataAsset {
+public:
+	MGENERATED_BODY()
+
+	MPROPERTY(EditAnywhere)
+	MCATEGORY("Loot")
+	float emptyChance = 0.2f;
+
+	// Instanced: the table owns each row, and the file nests it.
+	MPROPERTY(EditAnywhere, Instanced)
+	MCATEGORY("Loot")
+	std::vector<TObjectPtr<MLootEntry>> entries;
+
+	// A typed reference to another loot table; the cook and the picker follow it.
+	MPROPERTY(EditAnywhere)
+	MCATEGORY("Loot")
+	TDataAssetRef<MLootTableData> fallback;
+
+	MFUNCTION()
+	float TotalWeight() const;
+};
+
+} // namespace Mowo
+```
+
+- Every object field is a `TObjectPtr`. The collector is incremental; a raw pointer written during marking hides the object from it.
+- `Instanced` makes the table own its rows. The file nests them under the field, and every load builds its own copies.
+- `TDataAssetRef<T>` is a typed reference that saves as an asset reference; `Get()` loads the asset and checks its class.
+- `MFUNCTION()` makes `TotalWeight` callable from Visual Scripting.
+- Override `PostLoad()` if you need to derive state after the properties are read.
+
+```cpp title="MLootTableData.cpp" nocompile
+#include "stdafx.h"
+#include "MyGame/MLootTableData.h"
+
+namespace Mowo {
+
+float MLootTableData::TotalWeight() const {
+	float total = 0.0f;
+	for (const TObjectPtr<MLootEntry>& entry : entries) {
+		if (entry) {
+			total += entry->weight;
+		}
+	}
+
+	return total;
+}
+
+} // namespace Mowo
+```
+</Step>
+<Step title="Build it into the editor">
+With the editor running, choose **Build > Compile Game Module**. The class registers when the module loads, so it shows up everywhere without any further registration. See [Working with C++](/docs/editor/working-with-cpp/) for what the swap does.
+</Step>
+<Step title="Create the asset">
+In the Asset Browser, right-click in the folder where it belongs, choose **More > Data Asset from C++ Class** and pick `MLootTableData` from the list. A `.data` file is created with the class defaults. Double-click it to open the Data Asset editor.
+
+<Screenshot id="programming-custom-asset-data-editor" alt="The Data Asset editor open on a new loot table: the Loot category shows Empty Chance 0.2, an Entries list with an add picker and Up, Down and Remove buttons per row, and a Fallback asset picker" caption="The class's reflected fields become the editor; nothing was written for it." />
+
+In the editor, set **Empty Chance**, use the **Entries** add picker to add a row, and fill its **Item Id** and **Weight**. Each instanced row is a section with its own fields. Every change is an undo step.
+</Step>
+<Step title="Load it in code">
+```cpp wrap
+#include "Game/MDataAsset.h"
+
+#include "MyGame/MLootTableData.h"
+
+float RollWeight() {
+	Mowo::MDataAsset* asset = Mowo::FDataAssetStore::LoadAs("Assets/Loot/Goblin.data", Mowo::MLootTableData::StaticClass());
+	const Mowo::MLootTableData* table = static_cast<const Mowo::MLootTableData*>(asset);
+	return table ? table->TotalWeight() : 0.0f;
+}
+```
+
+`FDataAssetStore::LoadAs` builds the object from the file, roots it so the collector keeps it, and returns the same pointer for every later load of that path until `Unload`. It returns `nullptr` when the file is missing or holds another class. From a graph, the **Load Data Asset** nodes do the same. Hold a `TDataAssetRef<MLootTableData>` as a field instead of a path string when an actor or another asset points at the table: the editor then shows a picker filtered to that class.
+</Step>
+</Steps>
+
+## What the engine does for you
+
+- **Saving.** Only fields that differ from the class defaults are written, so raising a default in C++ reaches every asset that never overrode it, and adding a field does not rewrite existing files. A field a newer build added is kept when an older build saves the file.
+- **Versioning.** When a layout change is incompatible (a rename, a split, a changed unit), call `FDataAssetStore::RegisterClassVersion(className, version, migrate)` from your module start; the migration runs on older files before any property is read. See [Serialization and versioning](/docs/programming/serialization-and-versioning/).
+- **The file.** A `.data` file is an asset package with an id and an import table, so the Asset Browser, delete-safety, redirects and the cook treat it like any other asset.
+- **Finding assets by name.** For a set of assets you look up by id (every item in the game), put them in a [Data Registry](/docs/gameplay/data-registry/) instead of loading paths by hand.
+
+## When a data asset is not enough
+
+A data asset covers authored data that code reads. Some formats do not fit: a graph with its own editor, a binary payload the cook must transform, a source file the importer converts. For those the engine has two seams, and it is worth knowing where they stop.
+
+- **Serializers.** A Feature or Kit registers an `AssetSerializer` through `FEngineModularRegistry::RegisterAssetSerializer` from its `InitializeModule`. The serializer lists the extensions it imports, produces an `Asset`, and can opt into the browser's Create menu with `DescribeNewAsset` and `CreateNewAsset`. The engine's own Combat Kit registers its item, weapon and progression assets this way. See [Writing a Feature or Kit](/docs/programming/features-and-kits/).
+- **Editors.** A Feature's editor module adds an asset action, a Details customization or a dock panel through the editor extension registries; see [How to: write a custom editor panel](/docs/programming/how-to-custom-editor-panel/).
+
+<Callout type="warning">
+A serializer's output is an `AssetType`, and `AssetType` is a fixed list inside the engine with no extension point for a game. File extensions are owned the same way, by the engine's file-type table. A new asset type with its own extension is therefore an engine change today, not something a game module can register. If you reach for one, check first whether a `.data` asset class with `Instanced` sub-objects and an editor-side panel does the job; it does for nearly all authored data.
+</Callout>
+
+## Where to go next
+
+- [Data assets as objects](/docs/programming/data-assets/) for the file format and struct data assets.
+- [Reflection](/docs/programming/reflection/) for `MPROPERTY` and the specifiers a field can carry.
+- [Loading assets](/docs/content-pipeline/loading-assets/) for synchronous and asynchronous loads.

@@ -1,0 +1,132 @@
+---
+title: Bandwidth and relevancy
+description: Budget a session's network traffic - the per-client and host budgets, how to make an object cheaper, and how to tune relevancy, priority and large transfers.
+order: 19
+sources:
+  - Engine/Source/Network/Networking/Api/Networking/Components/NetworkObjectComponent.h
+  - Engine/Source/Network/Networking/Api/Networking/Session/NetSessionTypes.h
+  - Engine/Source/Network/Networking/Api/Networking/Session/FNetSession.h
+  - Engine/Source/Network/Networking/Api/Networking/Replication/ReplicationManager.h
+  - Engine/Documentation/Generated/console.json
+verifiedAt: 38383f8f57
+---
+
+A co-op host sends every client a stream of state, and it does so over the host player's home connection. The engine therefore works to a budget, not to "as much as it takes". This page is the how-to for living inside that budget: what the numbers are, which knobs on an object make it cheaper, and what to change when a client is missing updates. The mechanism itself is described on [Replication](/docs/multiplayer/replication/#relevancy-and-budgets); read that for how objects compete each snapshot.
+
+## The budget in numbers
+
+| Number | Default | Set by |
+|---|---|---|
+| Outgoing bytes per second per client | 6000 (48 kbit/s) | `net.peer_byte_budget`, `FNetSessionSettings::peerByteBudgetPerSecond` |
+| Host uplink shared by all clients | 30000 bytes per second | `FNetSessionSettings::hostUplinkBytesPerSecond`; `0` removes the host-wide cap |
+| Incoming bytes per second accepted from one client | 8192 | `net.peer_in_byte_budget` |
+| Snapshot rate | 20 Hz | `FNetSessionSettings::snapshotHz` |
+| Snapshot packet size cap per client | 1200 bytes | `net.max_snapshot_bytes` |
+| Snapshot entries per client per tick | 64 | `net.max_updates_per_tick` |
+
+The session uses the lower of the per-client budget and the host uplink divided among `maxPlayers - 1` clients <Source symbol="FNetSession::ResolvePeerByteBudget" />. The results for the defaults:
+
+| `maxPlayers` | Uplink share per client | Budget used |
+|---|---|---|
+| 5 (the engine default) | 7500 B/s | 6000 B/s |
+| 8 | 4285 B/s | 4285 B/s |
+| 16 | 2000 B/s | 2000 B/s |
+
+So a bigger lobby gives every client a smaller slice. If your game needs 16 players, expect to spend effort on the techniques below, or raise `hostUplinkBytesPerSecond` for a game whose host is a server with real bandwidth. A [dedicated server](/docs/multiplayer/dedicated-server/) runs with no host-wide uplink cap, so only the per-client budget applies.
+
+At 20 Hz, 6000 bytes per second is 300 bytes per snapshot on average. A snapshot is also capped at `net.max_snapshot_bytes` (1200), so the byte cap matters for a burst and the per-second budget matters for a steady stream. Reliable traffic (spawns, discrete state, RPCs) is charged to the budget but never dropped; the unreliable snapshot sweep gets what is left. Voice relayed to a client is charged to the same budget, up to `net.voice_budget_share` (0.5) of it.
+
+<Callout type="note">
+Overflow is deferred, not dropped. An object that does not fit this tick keeps accumulating priority and goes out on a later one. A client under budget pressure sees late updates, not missing ones.
+</Callout>
+
+## Measure first
+
+Open **Window ▸ Debug ▸ Network Debug** during a multiplayer Play in Editor session and watch two rows on the **Actors** tab. **Budget** shows the updates and bytes the last snapshot used against the caps. **Relevancy** shows how many objects were candidates, how many were relevant and how many were culled. The **Bandwidth** tab shows bytes in and out per connection. See [Network debugging](/docs/multiplayer/network-debugging/).
+
+If the Budget row sits at the cap every tick, objects are competing and something will be late. If it sits well under, a missing update is not a budget problem; look at relevancy.
+
+## Make an object cheaper
+
+Select an entity with a **NetworkObject** component and set these in the Details panel. Each is a field of `NetworkObjectComponent` <Source symbol="NetworkObjectComponent" />.
+
+| Field | Default | Use it when |
+|---|---|---|
+| **Relevancy** | `Distance` | `Always` for global state (a game mode's score board), `Never` for a server-only object |
+| **Net Cull Distance** | `0` (use `net.cull_distance`, 100) | An object matters only up close, or must be seen from far away |
+| **Net Priority** | `1` | One object should win over its tier-mates when the budget is tight |
+| **Net Priority Tier** | `Normal` | `Critical` or `High` for what a player must never see late (their own pawn, a boss), `Low` for ambience |
+| **Net Update Frequency** | `0` (every tick) | A slow object: `5` diffs it five times a second instead of at the snapshot rate |
+| **Net Dormant** | off | A prop that changes rarely; its continuous state is skipped until it wakes |
+| **Net Push Model** | off | An object you can mark dirty yourself with `MarkNetDirty`; unmarked changes are not sent |
+| **Net Relevancy Groups** | `0` | Team-only or squad-only objects (a bit mask against the peer's groups) |
+| **Replicate Transform** | on | Turn off for an object whose transform never needs to travel |
+
+Three practical rules fall out of that:
+
+1. **Replicate less per object, not fewer objects.** A field you can recompute on the client from other replicated state should not replicate. A flag that changes once per match should be a discrete field, which ships only when it changes.
+2. **Put the player's own world in a high tier.** A client's own pawn is already boosted: `net.OwnerPriorityBoost` multiplies the priority of objects the peer owns by 4 inside the object's tier. A tier move beats any multiplier, because nothing in a lower tier ships while a higher tier still has changes.
+3. **Starvation is the safety net, not a plan.** An object that has waited `net.starvation_ticks` (32) snapshots is promoted by one tier, so nothing waits forever, and nothing outranks `Critical`. If a `Low` object is constantly promoted, it is not low priority.
+
+## Tune relevancy
+
+Relevancy decides who gets an object at all. The defaults are right for a small co-op map; change them when a larger map or a bigger lobby makes the sweep itself a cost.
+
+- **Radius.** `net.cull_distance` is the default radius in world units. Set a per-object radius with **Net Cull Distance**, or a per-class radius from code with `SetClassCullDistance(prefabPath, distance)` <Source symbol="ReplicationManager::SetClassCullDistance" />: an object's own value wins, then its prefab's entry, then the default.
+- **Viewer.** Distance is measured from the peer's viewer, which you set with `SetPeerViewEntity` (usually the client's pawn) or `SetPeerViewer` (a fixed position). Point it at the camera for a spectator or a camera drone.
+- **Grid.** The sweep files distance objects in a spatial grid so a client only tests objects near it. `net.relevancy_cell_size` sets the cell edge; `0` follows `net.cull_distance`. Any value gives the same result and only changes how much work the host does.
+- **Groups.** A player's team becomes its relevancy group (team `t` gets mask `1 << t`; team 0 sees every group), so a marker with **Net Relevancy Groups** set to 4 reaches only players on team 2.
+- **Off.** `net.relevancy 0` sends every object to every peer, still within the byte caps. Use it to test whether a bug is relevancy, not to ship.
+
+When an object becomes relevant the client gets a full spawn and every field in full; when it leaves, the client gets a destroy. A flickering boundary means a spawn and a destroy every time it is crossed, so prefer a radius a little larger than the longest sight line over one that cuts through the middle of a room.
+
+## Look at the stalled client
+
+A client that stops acknowledging snapshots is not swept every tick: after `net.max_unacked_sends` (64) unacknowledged snapshots the host sends it only an empty probe every `net.ack_probe_interval` (16) ticks, and resynchronizes it when it recovers. A peer that appears frozen and then catches up is usually this, and the cause is on its link, not in your replication.
+
+## Send big things the right way
+
+An RPC with a large argument must not stall the ordered reliable channel that gameplay depends on. Large RPCs go through the blob lane: chunked on a reliable, unordered channel under their own limits.
+
+| Cvar | Default | Meaning |
+|---|---|---|
+| `net.RpcBlobThreshold` | `0` | An RPC packet larger than this many bytes goes through the blob lane. Arguments of 64 KiB or more always do. |
+| `net.BlobBytesPerSecond` | `32768` | Bytes per second the lane sends to one peer. `0` is unlimited. |
+| `net.BlobBytesPerTick` | `0` | Most blob bytes one replication tick sends across all peers. `0` is no cap. |
+| `net.BlobChunkBytes` | `1024` | Payload per chunk, 256 to 16384. Keep chunk plus 40 bytes of headers under the transport MTU. |
+| `net.BlobWindowChunks` | `32` | Chunks a sender may have unacknowledged per peer |
+| `net.BlobZstdLevel` | `3` | zstd level for blobs queued from now on; `0` sends uncompressed |
+| `net.BlobMaxQueuedBytes` | 16 MiB | What the lane queues for one peer before refusing more |
+| `net.MaxBlobBytes` | 4 MiB | Largest RPC the lane sends, and the largest a client accepts from the host |
+| `net.MaxClientBlobBytes` | 256 KiB | Largest blob the host reassembles from one client |
+
+A blob is no longer ordered against the rest of the reliable stream, so do not rely on a large RPC arriving before the RPC you sent after it. See [RPCs and events](/docs/multiplayer/rpcs/#large-rpcs).
+
+## Per-session overrides
+
+Everything above is a console variable with a session setting beside it. Set the session value in code before hosting for a game-wide choice:
+
+```cpp title="HostWithBudget.cpp"
+#include "Networking/Session/FNetSession.h"
+#include "Networking/Session/NetSessionTypes.h"
+
+static bool HostEightPlayers(Mowo::MWorld* world) {
+	Mowo::FNetSessionSettings settings;
+	settings.maxPlayers = 8;
+	settings.hostUplinkBytesPerSecond = 60000;
+	settings.maxSnapshotBytes = 1200;
+
+	return Mowo::FNetSession::Get().HostSession(world, settings);
+}
+```
+
+<Callout type="warning">
+The `net.*` limits are security policy: in a build where cheats are off they cannot be changed from the console or the command line. A shipped game sets them from code or its project config. See [RPCs and events](/docs/multiplayer/rpcs/).
+</Callout>
+
+## Related
+
+- [Replication](/docs/multiplayer/replication/) for the full mechanism and the console variable table.
+- [Network debugging](/docs/multiplayer/network-debugging/) to see the budget in use.
+- [Spatial streams](/docs/multiplayer/spatial-streams/) for data keyed by world cell rather than by object.
+- [Voice chat](/docs/multiplayer/voice-chat/) for the voice share of the budget.

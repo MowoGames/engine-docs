@@ -1,11 +1,12 @@
 ---
 title: Loading assets
 description: How game code loads assets at runtime - the asset manager, hard and soft references, two-phase loading, upload budgets and memory eviction.
-order: 12
+order: 19
 sources:
   - Engine/Source/Gameplay/AssetSystem/Api/AssetSystem/AssetManager.h
   - Engine/Source/Gameplay/AssetSystem/Api/AssetSystem/RuntimeAssetManager.h
   - Engine/Source/Gameplay/AssetSystem/Api/AssetSystem/AssetLoadHandle.h
+  - Engine/Source/Gameplay/Game/Api/Scene/SceneManager.h
   - Engine/Source/Gameplay/AssetSystem/Api/AssetSystem/AssetHandle.h
   - Engine/Source/Gameplay/AssetSystem/Api/AssetSystem/Asset.h
   - Engine/Source/Gameplay/AssetSystem/Api/AssetSystem/AssetRegistry.h
@@ -15,7 +16,9 @@ sources:
   - Engine/Source/Gameplay/AssetSystem/Api/AssetSystem/Assets/DataTableAsset.h
   - Engine/Source/Gameplay/AssetSystem/Api/AssetSystem/Assets/DataAsset.h
   - Engine/Source/Core/Core/Api/Core/TObjectPtr.h
-verifiedAt: 6967790a0
+  - Engine/Source/Gameplay/Game/Api/Streaming/TextureStreamer.h
+  - Engine/Source/RHI/RHI/Api/RHI/GpuUploadQueue.h
+verifiedAt: 747c734ac3
 ---
 
 The asset system loads, caches and tracks every asset a game uses: levels, prefabs, materials, meshes, textures, audio, UI and data. Assets are identified by id and addressed by project-relative path, they load in two phases (CPU, then GPU), and the asset manager evicts what nothing uses when memory runs short.
@@ -71,9 +74,15 @@ static void PrefetchLootTable(Mowo::TSoftObjectPtr<Mowo::DataTableAsset>& table)
 }
 ```
 
+In a packaged game `LoadAsync` goes through the same load handle as `RequestAsyncLoad` below, so its callback runs only when the asset and the assets it depends on (a material's textures, a mesh's materials) are resident. In the editor it goes through the editor's background import instead.
+
 A soft reference returns null when its path is empty, when no resolver is installed for the type (a headless tool that never started the asset module), or when the load fails. A pointer built from an `FName` loads by the path that name spells.
 
 In the editor, `LoadSynchronous()` goes through the editor's asset cache: the first load imports the file, registers it and keeps it resident, and every later reference to the same path (a second Play, another character spawned from the same class) gets that asset instead of reading and converting the source again. A file the editor is already importing in the background is waited for, not read a second time. The editor also imports the default pawn's assets (its mesh and animation graph) in the background whenever a level opens or the game mode changes, so pressing Play does not stall on a character model. A packaged game loads from its cooked archives and has no import step to share.
+
+## Texture residency
+
+Texture mip streaming (`r.TextureStreaming`) works the same way in the editor, Play in Editor and the packaged player. A streamed texture never draws a placeholder: reading its header also makes its three smallest mips resident, and larger mips follow as the camera needs them. The streamer hands each texture its resident mip window in place, so the materials that use the texture are never re-set and nothing the level serializes changes. Every swap bumps the texture's residency epoch, which the material's texture version folds in, so cached descriptor sets rebuild against the new image. Code that holds a texture and wants to refine it (a progressive upload landing later) compares the epoch it saw with the texture's current one and drops its result when another owner swapped in between.
 
 ## Async loads and handles
 
@@ -98,7 +107,22 @@ static void WarmLevelAssets(Mowo::RuntimeAssetManager& assets, const std::vector
 - With `LoadDependencies` (the default) the registry's hard dependencies load with the request, and the handle completes when all of them have landed. Soft references are not followed.
 - Every callback, `onComplete` and `OnComplete` included, runs from `Update()` on the main thread and never inside the call that requested it, even when everything is already cached or the list is empty.
 - `IsComplete()`, `HasFailed()`, `GetProgress()`, `GetAsset(id)` and `GetFailedIds()` report the state; `Cancel()` completes the handle at once with `WasCancelled()` set.
+- `AssetManager::RequestAsyncLoadByPath(path, options, onComplete)` is the same request by path. It is what soft references' `LoadAsync`, Visual Scripting's **Async Load Asset** node and the packaged player's level preload use, so they share one priority, one cancel and one dependency rule. A manager without handles (the editor's) and a path the registry does not list answer null, and the caller falls back to the sync path. **Async Load Asset** cancels its ticket when the graph is torn down before the load lands.
+- `SetPriority(priority)` moves every read the handle still waits for, so a loading screen can pull a level's assets ahead of a prefetch that asked first. A load two handles share runs at the more urgent of their priorities: lowering one handle never slows an asset somebody else needs sooner.
+- `FAssetLoadHandle::Combine(handles)` makes one handle over several, complete when every part is, with their assets and failures together; cancelling it cancels the parts. A part that is cancelled on its own fails only the ids no other part waits for.
+- A request's reads go to the IO queue as one batch, so assets packed next to each other in an archive are read together.
 - A path poll (`RequestAssetAsync`) that failed is not retried every frame, but mounting an archive or a DLC clears that, so content that arrives after the first request loads on the next poll.
+
+## Loading a level in the background
+
+`SceneManager::LoadSceneAdditive(path, target)` merges a level into a loaded one in a single frame. `LoadSceneAdditiveAsync(path, target, onComplete, priority)` does the same work without the hitch: it reads and parses the file on a background thread, loads the assets the level references through one batched handle, and then creates its actors a few at a time from the target scene's tick. The returned `FAdditiveSceneLoad` reports `GetState()` (Reading, LoadingAssets, Spawning, then Complete, Failed or Cancelled), `GetProgress()` and `GetMergedCount()`; `SetPriority()` moves its asset reads and `Cancel()` stops it and removes the actors it had already created. Unloading the target scene cancels its loads.
+
+| Cvar | Default | Meaning |
+|---|---|---|
+| `scene.AdditiveSpawnBudgetMs` | `2` | Milliseconds per frame a background level load may spend creating actors. At least one actor is created every frame; below `0` the rest arrive in one frame. |
+| `asset.LevelLoadPriority` | `1` (High) | Read priority of the level's assets when the call names none: `0` Critical to `4` Background. |
+
+Both are in **Project Settings > Engine > Content & Import** under **LEVEL STREAMING**. In the editor the asset manager imports from source and has no load handles, so a background load in the editor goes straight from reading to creating actors.
 
 ## Two-phase loading
 
@@ -112,7 +136,22 @@ Every asset loads in two phases <Source symbol="Asset" />:
 | `asset.UploadsPerFrame` | `8` | GPU uploads drained per frame. `0` or less is unbounded. |
 | `asset.UploadMBPerFrame` | `32` | Megabytes of GPU uploads per frame. The first upload of a frame always goes, so an asset larger than the budget is never starved. |
 
+### One upload budget per frame
+
+Four streams write to the GPU every frame: the asset manager's uploads, texture mips, virtual texture pages and Virtualized Geometry pages. Each keeps its own limit, and all of them also draw from one shared per-frame budget <Source path="Engine/Source/RHI/RHI/Api/RHI/GpuUploadQueue.h" />. Before, each budget was sized as if it were alone, so a camera cut that woke all four uploaded their sum in one frame. Now, once the shared budget is spent, whatever is left waits for the next frame.
+
+No stream is starved by the others. The first upload of each kind in a frame always goes, and every kind may use a small floor even when the others have already spent the budget.
+
+| Cvar | Default | Meaning |
+|---|---|---|
+| `r.GpuUpload.BudgetMBPerFrame` | `64` | Megabytes all four streams may upload together in one frame. `0` is unbounded, which leaves only each stream's own limit. |
+| `r.GpuUpload.ClassFloorKB` | `2048` | Kilobytes each kind may still upload in a frame after the shared budget is spent. |
+
+The shared budget only applies while the renderer runs frames. Tools and headless runs that never begin a frame are not throttled. The editor shows both settings under **Rendering › GPU Scene › Pools and Uploads**.
+
 A level loaded in a packaged game loads its assets in parallel and waits for all of them once.
+
+In the editor's background import an upload may leave an asset ready at reduced quality: a large texture goes up as its smallest mips and draws at once, and `RefineGPU()` brings the full chain on later frames, in the order of what the viewport sees. See [Large projects](/docs/content-pipeline/importing/#large-projects).
 
 ## Memory and eviction
 

@@ -6,10 +6,19 @@ sources:
   - Engine/Source/Core/Core/Api/Core/FRandomStream.h
   - Engine/Source/Simulation/ECS/Api/ECS/World.h
   - Engine/Source/World/LevelGen/Api/LevelGen/LevelGenerator.h
-verifiedAt: 6967790a0
+  - Engine/Source/Simulation/Physics/Api/Physics/PhysicsSystem.h
+verifiedAt: 37c95f4067
 ---
 
 A replay, a rollback session and a generated level all depend on the same thing: given the same seed and inputs, the simulation produces the same result on every run, build and machine. Entity handles are random 64-bit ids, so the engine does not get that for free. This page lists what it fixes for you and what you must not do.
+
+## What "the same" means
+
+<Callout type="info">
+The guarantee is a replay on the same binary and the same CPU. `p.Deterministic` says so itself: physics replays bit-identically only there. Across different builds or machines the engine pins what it can (container order, random streams, fused multiply-add) and tests the rest, but do not promise a bit-exact physics replay between a Windows and a Linux build.
+</Callout>
+
+There are three sources of difference between two runs of one simulation: the order things are visited in, the random numbers they draw, and the floating point they compute. The sections below take them in turn.
 
 ## Never let entity id order reach behavior
 
@@ -31,9 +40,53 @@ An entity id is random per run. A container keyed by it, such as an `unordered_m
 
 Randomness that cannot change game state, such as audio variation and particle jitter, may stay on the standard library.
 
+### Rolling in practice
+
+```cpp title="Loot.cpp" wrap
+#include "Core/FRandomStream.h"
+
+using namespace Mowo;
+
+// One stream per system, seeded from a name: it replays under --seed=N and
+// never shares a draw order with another system.
+FRandomStream lootRolls(FRandomStream::SeedFor("Loot"));
+
+// Each chest gets its own child, so opening chests in a different order
+// does not change what any one chest holds.
+FRandomStream chestRolls = lootRolls.Fork("chest_17");
+int32_t count = chestRolls.RandRange(1, 4);
+float quality = chestRolls.FRand();
+```
+
+| Call | Use it for |
+| --- | --- |
+| `SeedFor(salt)` | One stream per system |
+| `SeedForInstance(salt)` | Objects that each own a stream and must not all roll the same sequence; replays exactly when construction order does |
+| `DeriveSeed(base, salt)` | A seed you carry yourself, such as a match seed the host hands to every player |
+| `Fork(salt)` | A child stream for a sub-task |
+| `GetState()`, `GetInc()`, `RestoreState()` | Saving a stream in a save game or snapshot |
+
+`--seed=N` on the command line pins the process seed; `IsGlobalSeedPinned()` tells you whether it did. Without it the seed comes from entropy once per process, so ordinary play differs from run to run.
+
+A default-constructed `FRandomStream` uses a fixed seed, which is right for a test and wrong for a gameplay roll: seed those explicitly.
+
 ## Floating point
 
 Modules whose results must match across machines set `bDeterministicFloat` in their build rules, which adds `-ffp-contract=off` so a fused multiply-add never changes a result. Math sets it. Physics is not run in lockstep across machines; the server is authoritative, and `p.Deterministic` forces a single thread for replay.
+
+## Replaying physics
+
+Turn on `p.Deterministic` (default off) for a replay or a test: Jolt's jobs run single-threaded in a fixed order and contact events are dispatched sorted by body pair. It costs the physics threads, so leave it off in normal play. Replay on the same binary and CPU, as above.
+
+A save game that must resume a simulation exactly stores each stream's state with `GetState`, `GetInc` and `RestoreState`, along with the entities. See [Save games](/docs/gameplay/save-games/) and [Time rewind](/docs/gameplay/time-rewind/), which restores the world and physics from a captured moment.
+
+## Checklist for new simulation code
+
+- Iterate with `World::ForEach` or your own ordered container, never an `unordered_map` keyed by entity id.
+- Draw from a named `FRandomStream`, never `std::rand` or `<random>` distributions.
+- Do not read the wall clock, thread timing or an address as input to a decision.
+- Destroy sets of entities through `World::SortForStructuralBatch`.
+- Keep ids for identity (`FGuid`) out of the seed, and seeds out of ids.
 
 ## Level generation
 

@@ -1,0 +1,58 @@
+---
+title: "How-to: package for Linux"
+sidebarTitle: Package for Linux
+description: Package a game for Linux x64 with mbt package --platform linux, what lands in the folder, how symbols are split, and how to hand it to Steam or itch.io.
+order: 16
+status: in-development
+sources:
+  - Engine/Config/Toolchains.ini
+verifiedAt: 92db450c96
+---
+
+A Linux package is the same folder layout as the desktop one, built for `linux-x64` and Vulkan. This page lists what is different from [Package a game](/docs/shipping/package-a-game/): the platform option, the toolchain, the symbol files and the store hand-off.
+
+<Callout type="warning" title="Linux is not proven yet">
+Linux is not an available platform of the installed build. The engine's targets link in a Linux container, but no editor or game window has run on Linux, and the installed build ships no Linux binaries. The steps below describe what the `mbt` verbs do. Nothing here has been shown to produce a game that starts on a Linux machine, so test each step on your own hardware. [Platforms and graphics APIs](/docs/reference/platforms/) holds the current state.
+</Callout>
+
+## Package
+
+```powershell
+./mbt.cmd package --project MyGame/MyGame.mproject --platform linux
+```
+
+`--platform` takes `win64`, `linux` or `macos-arm64` (the ids `win-x64`, `linux-x64` and `osx-arm64` also work). Everything else, the six pipeline steps, the output folder and the `release` default, is the same as on Windows.
+
+Building for Linux needs a Linux toolchain. On a Linux host that is the system clang. From another host the build cross-compiles and needs a glibc sysroot: `mbt thirdparty sysroot` fetches the one pinned in `Engine/Config/Toolchains.ini`, or set `MOWO_LINUX_SYSROOT` to your own. Without a sysroot the build stops with a message saying so. A Windows or macOS host can therefore produce a Linux package, with two limits found in the packaging code: the compiled root launcher of a modular package is built only on a non-Windows host (a monolithic package has none), so a modular Linux package made on Windows has no launcher at its root, and splitting symbols needs `objcopy` on the machine. `mbt doctor` reports what it found. The editor's packaging window packages only for the machine it runs on, so use the command line for another platform.
+
+## What the folder holds
+
+A monolithic game package (the `release` default) has the same shape as on Windows: the game executable `<Product>` at the root and every shared library it loads (Steam, Discord, the other vendor runtimes) and the crash reporter in `<Product>.Data/Binaries/`. The executable finds those libraries because the packager writes `$ORIGIN:$ORIGIN/<Product>.Data/Binaries` into its library search path, relative to wherever the executable sits, so the folder runs from any location without `LD_LIBRARY_PATH` or a wrapper script. The search path also covers the libraries those libraries need. An executable built before this was added has no room for the path, and the package stops and asks you to rebuild without `--skip-build`. A product name longer than about 200 characters does not fit and is refused too.
+
+A modular Linux package (and a server package) keeps a thin launcher at the root and puts the real host and the `libMowoEngine.*.so` modules in `<Product>.Data/Binaries/`, the same shape as a modular or server package ([Packaging and shipping](/docs/shipping/#where-the-output-goes)). Packs, `Config.meaf`, the PSO cache and the signed `Manifest.json` sit in the Data folder as on Windows.
+
+- **No installer, no Authenticode.** `--sign` and `--installer` are Windows-host steps. A Linux package is a folder or a zip you hand to a store.
+- **Icons.** The engine's `.desktop` entries and icon sets under its branding folder are build inputs and never ship.
+- **Inference on the GPU.** If the project uses auto-subtitles, the WebGPU provider adds 15.7 MiB on Linux and needs the system's Vulkan loader, `libvulkan.so.1`, at run time; without it inference stays on the CPU.
+
+## Symbols
+
+A POSIX package does not ship debug information. After the build, the packager moves the DWARF out of each binary into `<binary>.debug` next to the build output, links it back with `.gnu_debuglink` and strips the copy in the package. It uses `objcopy` for this; when the tool is missing the packager warns and the package keeps its debug information. Upload the `.debug` files to your crash server rather than shipping them; see [Crash reporting](/docs/shipping/crash-reporting/). Steam depots exclude `*.debug` for Linux automatically.
+
+## Hand it to a store
+
+| Store | How |
+|---|---|
+| Steam | Add `linux-x64` to `platform.steamDepots`, or leave it out and the depot is the app id plus 3. See [Uploading to Steam](/docs/shipping/steam/) |
+| itch.io | `--platform-dir linux=<package folder>` pushes it on the `linux` channel. See [Publish on itch.io](/docs/shipping/how-to-publish-on-itch/) |
+| Steam Deck | Same Linux build; see [Ship on Steam Deck](/docs/shipping/how-to-ship-on-steam-deck/) |
+
+## Run it on a test machine
+
+`mbt deploy ssh --host <user@host> --dir <folder> --source <package folder>` copies only the changed files with `scp` and, with `--run`, starts the executable; `--exe` names it (default `MowoServer`, so pass your product's launcher). Use `--dry-run` to see what would be uploaded first. `mbt run ssh` attaches to a deployed executable and streams its console. The editor's **Tools** menu has the same through saved devices ([Productivity tools](/docs/editor/productivity-tools/#devices-and-launch)).
+
+## Related
+
+- [Linux dedicated server](/docs/multiplayer/how-to-linux-dedicated-server/)
+- [Targets and link modes](/docs/shipping/targets-and-modes/)
+- [Shipping checklist](/docs/shipping/shipping-checklist/)

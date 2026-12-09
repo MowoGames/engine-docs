@@ -9,7 +9,7 @@ sources:
   - Engine/Source/World/LevelGen/Api/LevelGen/LevelSpawner.h
   - Engine/Source/World/LevelGen/Api/LevelGen/LevelGenerationComponent.h
   - Engine/Source/World/LevelGen/Api/LevelGen/LevelSeedReplication.h
-verifiedAt: 6967790a0
+verifiedAt: 37c95f4067
 ---
 
 Level generation builds a level from rooms, roguelike style. It works graph first: a room graph is rewritten from a grammar, then placed room by room on a 4 m module grid, checked, and spawned. A seed always produces the same level on every machine.
@@ -32,7 +32,67 @@ A rule only applies where the room's modules have enough doorways for the result
 
 `FLevelGenerator::Generate(grammar, seed)` applies rules picked by weight from a seeded stream until none applies, then places rooms breadth-first from the start, each rotated so its doorway faces its parent's and never overlapping. A room with no fit fails the attempt and the next attempt re-seeds. `HashLayout` fingerprints the result. <Source symbol="FLevelGenerator" />
 
-`FLevelValidator::Validate` then checks the layout: every room placed, no overlaps, sockets that meet, one shared wall between touching rooms, every open doorway capped, every room reachable, the critical path wide enough, and the path length in range. <Source symbol="FLevelValidator" />
+`FLevelValidator::Validate` then runs nine passes over the layout and reports each one by name with a detail line. <Source symbol="FLevelValidator" />
+
+| Pass | Checks |
+| --- | --- |
+| Embedded | Every room of the graph has a module on the grid |
+| NoOverlap | No grid cell holds two modules |
+| SocketsMeet | Every linked doorway meets its partner face to face |
+| SharedWalls | Touching rooms without a doorway get one shared wall |
+| CapsPlaced | Every open doorway is capped, so no doorway opens onto void |
+| Reachable | Every room is reachable from the start through doorways |
+| CarryClearance | The critical path is wide enough for a two-person carry, using **min door width** |
+| ScanBudget | Total and per-room scan cost are within budget |
+| PathAndAcoustic | The critical path length is in range and every room is within the portal depth of the path |
+
+## The grammar file in detail
+
+A `.levelgrammar` is an MDF document with a `LevelGrammar` root. It opens in the Asset Browser's generic data editor, where every field below is a property; `Rule`, `Module` (with its `Socket` children) and `Limit` entries are child nodes. The default values are:
+
+| Field | Default | Meaning |
+| --- | --- | --- |
+| `start_chain` | `Start,Goal` | Room types the graph starts as |
+| `max_rewrite_steps` | 48 | Most rule applications in one attempt |
+| `max_nodes` | 32 | Most rooms in the graph |
+| `max_attempts` | 24 | Attempts before generation gives up; each re-seeds |
+| `cell_size` | 4 | Grid cell edge in metres |
+| `min_door_width` | 1.6 | Narrowest doorway the critical path may use, metres |
+| `min_critical_path` / `max_critical_path` | 4 / 16 | Rooms on the way from start to goal |
+| `max_portal_depth` | 3 | Most doorways between any room and the path |
+| `max_scan_cost` / `max_room_scan_cost` | 40000 / 4000 | Budgets the validator checks against each module's `scan_cost` |
+| `cap_prefab` | none | Placed on every doorway nothing connects to |
+| `shared_wall_prefab` | none | Placed on every edge where two rooms touch without a doorway |
+
+A **rule** has a `kind` (`Replace`, `Attach` or `Insert`), the room type it `match`es, a `match_other` for the far end of an `Insert`, the room types it `produce`s, a `weight` (default 1) and a `max_applications` (-1 is unlimited). A **module** has a `room_type`, a `width` and `height` in cells, a `prefab` or `level`, a `weight` (default 1), a `scan_cost` (default 100) and `no_carry`, which marks a room two people cannot carry a heavy object through. A **socket** is a doorway: the module-local cell (`x`, `y`), the side as the node's name (`North`, `East`, `South`, `West`) and the `width` in metres (default 1.6). North is +Y on the grid and the engine's forward (-Z) in the world; East is +X.
+
+A **limit** (`min` 0, `max` 1000 by default) bounds how many rooms of one type a layout may have.
+
+## Make your own level generator
+
+<Steps>
+<Step title="Create the grammar">
+In the Asset Browser choose **New > Level Grammar**. It creates `NewLevelGrammar` in the current folder, filled with the built-in facility grammar of fifteen rules, so you start from something that generates.
+</Step>
+<Step title="Build the room modules">
+For each module in the grammar make a prefab (or a small level) whose size is a whole number of 4 m cells and whose walls have a gap at each socket. The default modules point at `Assets/Level/Modules/<Name>`, so either create prefabs with those names or change the module's `prefab` field.
+</Step>
+<Step title="Fix the doorways">
+Open the grammar and for each module check that its sockets match its prefab's openings: the cell, the side and the width. A socket narrower than `min_door_width` on the critical path fails the CarryClearance pass.
+</Step>
+<Step title="Add the cap and shared wall">
+Make a cap prefab that closes one doorway and a shared wall prefab, and set `cap_prefab` and `shared_wall_prefab`. Without them open doorways and double walls are not covered.
+</Step>
+<Step title="Place the generator">
+In a level, add a **LevelGeneration** component to an empty entity at the grid origin and set **Grammar**. Leave **Generate On Play**, **Require Valid** and **Replicate Seed** on.
+</Step>
+<Step title="Play and read the log">
+Press Play. The log prints one line, for example `[LevelGen] seed 1: 12 rooms in 1 attempt(s), hash ..., valid`. The component also records what happened at run time: whether it generated, the seed used, the room count, the spawned prefabs, the layout hash and whether the layout is valid.
+</Step>
+<Step title="Vary it">
+Set **Random Seed** to try a new level each play (the seed is logged so you can reproduce a run), or fix **Seed** to debug one layout. Use the hash to check that two machines built the same level.
+</Step>
+</Steps>
 
 ## Spawn a level
 
@@ -61,6 +121,16 @@ Module "Lab" {
 ## Multiplayer
 
 With `replicateSeed` on, the host picks the seed, generates, and sends the seed and a hash of its grammar to every client, including late joiners. A client builds nothing until the seed arrives, then builds the same level. A grammar whose hash differs from the host's is logged as an error. <Source symbol="FLevelSeedReplication" />
+
+## Troubleshooting
+
+| Symptom | Likely cause |
+| --- | --- |
+| Nothing spawns and the log says INVALID | **Require Valid** is on and a validation pass failed; the failing pass is named in the report |
+| Generation fails after many attempts | A rule cannot be placed: a module lacks enough sockets, or the limits and **max nodes** cannot be met |
+| Rooms look the same every play | **Random Seed** is off; the seed is a fixed 1 |
+| A client sees an empty level | **Replicate Seed** is on and the seed from the host has not arrived; clients build nothing until it does |
+| Two machines build different levels | Their grammars differ; a differing grammar hash is logged as an error |
 
 ## Related
 

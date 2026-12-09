@@ -12,9 +12,11 @@ sources:
   - Engine/Source/Gameplay/AssetSystem/Api/AssetSystem/TextureImportSidecar.h
   - Engine/Source/Gameplay/AssetSystem/Api/AssetSystem/TextureArrayBuilder.h
   - Engine/Source/Gameplay/AssetSystem/Api/AssetSystem/AssetPackageMigration.h
+  - Engine/Source/Gameplay/AssetSystem/Api/AssetSystem/AssetLoadPriority.h
+  - Engine/Source/Gameplay/AssetSystem/Api/AssetSystem/ProgressiveTexture.h
   - Engine/Source/Core/Core/Api/Core/ProjectLayout.h
   - Engine/Source/Simulation/ML/Api/ML/OnnxSession.h
-verifiedAt: 1c61d8908
+verifiedAt: 0497d67b1c
 ---
 
 Importing turns a file from a content tool into a project asset. The editor builds the file, from where it lies, into [asset packages](/docs/content-pipeline/asset-formats/) in the `Assets/` folder you import into: a model into mesh, skeleton, animation, texture and material packages, a texture into a `.tex`, a sound into a `.sound`. Each package records its source and the options you chose, so a reimport replays them.
@@ -32,7 +34,7 @@ Keep source files outside `Assets/`, in a `SourceArt/` folder beside it at the s
 | Scene (Feature or Kit) | `.usd`, `.usda`, `.usdc`, `.usdz`, `.abc` | Same packages as a model; enable the USD Importer or Alembic Importer Feature or Kit. See [USD](/docs/content-pipeline/importing-usd/) and [Alembic](/docs/content-pipeline/importing-alembic/) |
 | Audio | `.wav`, `.ogg`, `.mp3`, `.flac` | Sound Wave (`.sound`) |
 
-The model list comes from the file-type table. An `.exr` is decoded by the engine's own reader and treated like `.hdr`: linear, HDR group, BC6H. Deep and multi-part EXR files are refused with a message asking for a single-part export.
+The model list comes from the file-type table. An `.exr` is decoded by the engine's own reader and treated like `.hdr`: linear, HDR group, BC6H. An `.exr` or `.hdr` whose texture group is Normal or Linear (set in its import settings, or named like `rock_normal.exr` or `rock_rough.exr`) holds data rather than light, so it is compressed like the same map saved as a PNG: BC5 for a normal map, BC7 for a mask. A normal map stored in the signed -1 to 1 range is converted to the usual 0 to 1 encoding first. Deep and multi-part EXR files are refused with a message asking for a single-part export.
 
 ## Import a file
 
@@ -138,17 +140,21 @@ A `.gltf` or `.obj` names other files: buffers, images and `.mtl` libraries. Kee
 
 The settings are stored in the `.tex` package, and the cook honors them when it builds the mip chain. **Auto** compression picks by group: BC6H for HDR, BC5 for normal maps, BC7 for everything else. Normal maps, masks and HDR textures always sample linear.
 
-**Alpha coverage** keeps alpha-tested foliage, fences and hair cards from thinning out with distance: each mip's alpha is rescaled so the same share of texels passes the alpha test as in mip 0. Match it to your material's cutoff.
+BC7 and BC6H are the slow encoders, so the editor encodes them in a fast mode when it imports a texture or builds one for the cache: a reduced mode and partition search that takes seconds on a 4K map, for a little more error than the full search. The cook (`MowoGame --cook-deps`, `--cook-packages`, `--import-asset`, and so `mbt cook` and `mbt package`) always runs the full search, so a shipped texture never carries the fast encode. The speed is part of the cache key, so the two never share an entry. Set `tex.ForceFinalEncode 1` to make the editor encode at cook quality too, for judging a texture's final look; a 4K map then takes minutes. BC1, BC3, BC4 and BC5 encode the same either way.
+
+**Alpha coverage** keeps alpha-tested foliage, fences and hair cards from thinning out with distance: each mip's alpha is rescaled so the same share of texels passes the alpha test as in mip 0. Match it to your material's cutoff. A model import sets it for you on the base color texture of every alpha-masked material, at that material's cutoff; a model's textures loaded straight from its source file get it at 0.5 whenever their alpha is a cutout (clear and solid texels both present). Textures imported before this behaviour keep what their settings say: set **Alpha coverage** on them in the texture editor.
 
 ### Mip filtering, resizing and tiling
 
-The cook builds every mip in floating point and rounds once per level, in light for colour (sRGB) textures, so neither the average brightness nor a normal map's tilt drifts down the chain. Normal-map mips are renormalised level by level. Odd sizes keep their last row and column (each mip texel averages the whole span it covers). A **Max size** clamp is a Lanczos downscale, not a texel pick, and each side lands on a multiple of 4 so a block-compressed texture stays legal.
+The cook builds every mip in floating point and rounds once per level, in light for colour (sRGB) textures, so neither the average brightness nor a normal map's tilt drifts down the chain. Normal-map mips are renormalised level by level, both in the cook and when a model's loose textures are compressed as it loads. Odd sizes keep their last row and column (each mip texel averages the whole span it covers). A **Max size** clamp is a Lanczos downscale, not a texel pick, and each side lands on a multiple of 4 so a block-compressed texture stays legal.
+
+A block-compressed DDS keeps its own mips: it uploads, and cooks, as the file holds it. One whose chain stops while its last level is still wider than 4 pixels (an export that kept only the full-size image, common in downloaded scenes) is decoded instead, and the whole chain is built and encoded again (the cook keeps the file's block format; a model's loose textures take BC7, or BC5 for a normal map), so it does not shimmer at a distance. The log names each such file with a warning; re-export it with mips to keep the file's own chain. A BC6H or signed DDS cannot be rebuilt this way and loads as it is, with the same warning.
 
 **Address U / V** set what a UV outside 0 to 1 reads, per axis, for materials sampling the texture. Wrap is the default and what every texture used before. While either axis is Wrap the cook filters the mips across the tile seam, so a tiling texture shows no seam in its distant mips; set both to Clamp, Mirror or Border for a sprite or atlas and the borders stay separate. Changing the address mode recooks the texture. A Texture Sample node can override the mode per use (see [Tiling and address modes](/docs/rendering/materials/#tiling-and-address-modes)).
 
 **LOD bias** drops that many top mips when the texture is uploaded, halving its resolution per step. It adds to `r.Texture.LODBias` and to the quality tier's texture bias (the Low tier drops one mip), which `r.Texture.LODBias.Color`, `.Normal`, `.Linear` and `.Hdr` offset per texture group; a value of -1 on `.Normal` keeps normal maps at full resolution under a tier that drops one. Textures already uploaded keep the mips they were created with, and the bias applies to cooked textures only.
 
-**Normal variance to roughness** keeps a distant tiled normal map from sparkling. A roughness or mask texture can name the normal map that goes with it (`normal_variance_source` in its `.tex` import settings, with `normal_variance_channel`: 0 for R, 1 for G in an ORM pack). The cook then widens each mip's roughness by the variance the normals average away (a Toksvig-style term), so a mirror-smooth floor of fine bumps reads rougher in the distance. Mip 0 is untouched, only the named channel changes, and editing the normal map recooks the roughness texture. It applies to linear (mask) textures only.
+**Normal variance to roughness** keeps a distant tiled normal map from sparkling. A roughness or mask texture can name the normal map that goes with it (`normal_variance_source` in its `.tex` import settings, with `normal_variance_channel`: 0 for R, 1 for G in an ORM pack). The cook then widens each mip's roughness by the variance the normals average away (a Toksvig-style term), so a mirror-smooth floor of fine bumps reads rougher in the distance. Mip 0 is untouched, only the named channel changes, and editing the normal map recooks the roughness texture. It applies to linear (mask) textures only. A model import sets this up for you: each material's roughness texture (glTF metallic-roughness, an FBX or OBJ roughness map) is paired with the same material's normal map, with the green channel as the roughness, so an imported scene gets the term without a sidecar. A texture used by several materials takes the first material's pairing. A model that keeps its textures as loose files, a set of DDS files for example, gets the same term when it loads: each roughness texture whose material has a normal map is decoded, its mips widened by the variance of that normal map's mips (green is read as the roughness), and encoded again to BC7 into the derived data cache, keyed by both files. The first load of a large set pays that encode once. `r.Texture.LooseNormalVariance 0` uploads the roughness files as they are; a file that cannot be decoded also keeps its own mips. A DDS used on its own, or in a texture asset with no pairing, keeps the roughness it came with.
 
 ### Filtering and pixel art
 
@@ -220,6 +226,7 @@ The first GPU model a process loads takes longer, because the GPU device and the
 | **Stream over** | Seconds. Clips at least this long stream. `0` leaves it to the toggle. |
 | **Stream from disk** | Play without holding the decoded clip in memory |
 | **Loop**, **Preload into memory** | Mark the clip as looping; load it at startup instead of on first play |
+| **Ambisonic channel order (AmbiX)** | The clip is an ambisonic bed: keep its channels in the order the file wrote them. Turned on by itself when the file's metadata says it has no speaker positions; never remembered for the next import |
 
 The `.sound` package holds the built clip, which is what plays in the editor and the game, and keeps the source as editor-only data that the cook strips. Loudness normalization does not scale the samples: the build measures the clip and stores a gain. A streaming clip streams straight out of the package, loose or inside an archive.
 
@@ -273,13 +280,20 @@ Opening a project with thousands of models and textures queues a lot of backgrou
 
 - Background builds share one pool of helper threads, half the CPU cores by default, and run below normal priority, so the editor's own threads always get the CPU first.
 - Finished work is applied to the scene a few milliseconds per frame, not all at once, so the viewport and panels keep a steady frame rate while the queue drains.
+- What the viewport sees loads first. While imports are pending, every model, material and texture of the open level is ranked by whether it is in view and how large it is on screen, and the import queue, the GPU uploads and the texture refinements below all follow that order.
+- A large texture appears at once at low resolution. Its smallest mips (256 pixels and below) upload first, so the material draws straight away; the full-resolution chain follows a few frames later on the GPU's transfer queue, without holding the frame. The same applies to textures a model brings with it.
+- Background work stops piling up in memory. When imported data waiting for the GPU passes `asset.MaxPendingUploadMB`, only work for what the viewport needs keeps loading until the GPU catches up. When video memory use passes `asset.VramAdmitPercent` of what the driver allows, uploads slow to one a frame and only visible textures refine.
 - Level thumbnails wait until the import queue is short, and render no faster than one every quarter second.
+- Thumbnails are kept on disk in the project's thumbnail cache, so a reopened project shows them without rendering them again.
 - Built results are kept in the [Derived Data Cache](/docs/content-pipeline/derived-data-cache/), so the next open reads them instead of building them again.
 
 | Console variable | Default | Effect |
 |---|---|---|
 | `asset.BuildHelperThreads` | `0` | Helper threads all background builds share. `0` uses half the CPU cores |
 | `asset.FinishBudgetMs` | `4` | Milliseconds per frame spent applying finished background work. At least one item always applies |
+| `asset.TextureTailFirstSize` | `256` | A texture larger than this on a side uploads its smaller mips first and its full chain afterwards. `0` uploads the whole chain at once |
+| `asset.MaxPendingUploadMB` | `1024` | Imported data waiting for the GPU, in MB, past which only what the viewport needs keeps loading. `0` or less is unbounded |
+| `asset.VramAdmitPercent` | `90` | Percent of the driver's video memory budget past which uploads slow to one a frame. `0` or less never holds back |
 | `editor.AsyncImportThreads` | `0` | Imports that run at once. `0` picks a quarter of the cores, between 2 and 4 |
 | `editor.HydrateIntervalMs` | `250` | Minimum time between viewport refreshes for models that finished loading while more are pending |
 | `editor.Thumbnails.LevelRenderMaxPendingImports` | `8` | Level thumbnails wait while more imports than this are pending. Negative never waits |

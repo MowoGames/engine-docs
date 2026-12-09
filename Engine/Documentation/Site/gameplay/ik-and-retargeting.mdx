@@ -1,13 +1,17 @@
 ---
 title: IK, retargeting and motion matching
 sidebarTitle: IK and retargeting
-description: Foot and hand IK, full-body IK, look-at and spring bones, control rigs, retargeting between skeletons, motion matching, morph targets and lip-sync.
+description: Foot placement and hand IK, full-body IK, look-at and spring bones, control rigs, retargeting between skeletons, motion matching, morph targets and lip-sync.
 order: 14
 sources:
   - Engine/Source/Gameplay/Game/Api/Game/Components/IKComponent.h
   - Engine/Source/Simulation/Animation/Api/Animation/IK/TwoBoneIK.h
   - Engine/Source/Simulation/Animation/Api/Animation/IK/FABRIK.h
   - Engine/Source/Simulation/Animation/Api/Animation/IK/FullBodyIK.h
+  - Engine/Source/Simulation/Animation/Api/Animation/IK/FootPlacement.h
+  - Engine/Source/Simulation/Animation/Api/Animation/IK/HandIK.h
+  - Engine/Source/Simulation/Animation/Api/Animation/Components/FootPlacementComponent.h
+  - Engine/Source/Simulation/Animation/Api/Animation/Components/HandIKComponent.h
   - Engine/Source/Gameplay/Game/Api/Game/Components/ProceduralAnimComponent.h
   - Engine/Source/Simulation/Animation/Api/Animation/Procedural/ProceduralBones.h
   - Engine/Source/Simulation/Animation/Api/Animation/ControlRig.h
@@ -19,13 +23,14 @@ sources:
   - Engine/Source/Gameplay/Game/Api/Game/Components/RetargetComponent.h
   - Engine/Source/Simulation/Animation/Api/Animation/MotionMatching.h
   - Engine/Source/Simulation/Animation/Api/Animation/Components/MotionMatchingComponent.h
+  - Engine/Source/Gameplay/Game/Api/Game/MMotionMatchingStatics.h
   - Engine/Source/Gameplay/Game/Api/Game/Components/MorphComponent.h
   - Engine/Source/Gameplay/Game/Api/Game/Components/LipSyncComponent.h
   - Engine/Source/Gameplay/Game/Api/Gameplay/LipSyncSystem.h
-verifiedAt: c9e34f2dd
+verifiedAt: b7928c36b
 ---
 
-These features adjust or replace the pose that the [animation graph](/docs/gameplay/animation/) produces. Each is a reflected component placed next to the character's Animator, and the animation system runs them in a fixed order after blending: full-body IK, two-bone and chain IK, look-at and spring bones, then the control rig.
+These features adjust or replace the pose that the [animation graph](/docs/gameplay/animation/) produces. Each is a reflected component placed next to the character's Animator, and the animation system runs them in a fixed order after blending: full-body IK, foot placement, two-bone goals, hand IK, chain IK, look-at and spring bones, then the control rig.
 
 ## IK
 
@@ -51,6 +56,33 @@ A two-bone goal with `autoFootRaycast` traces down from the foot each frame and 
 | `lockPlantedFoot`, `plantSpeed`, `unlockDistance`, `unlockBlendTime` | Pins a planted foot so it does not slide, and releases it smoothly |
 
 The component also drops the pelvis when one foot stands lower than the other, so a character on a step does not lock one leg straight.
+
+## Foot placement
+
+The `Foot Placement` component adapts a walking character to uneven ground without authoring an IK goal per foot. Name the foot (ankle) bones, optionally the toe bones and the pelvis; the knee and hip are found as each ankle's parent and grandparent. <Source symbol="FootPlacementComponent" />
+
+Each frame, for each foot:
+
+1. Two traces go straight down, one under the heel (the ankle) and one under the toe. A hit steeper than **Max Slope** is a wall, not ground.
+2. When heel and toe land more than **Step Height** apart, the foot is over a stair edge and stands flat on the higher tread. Otherwise it follows the ground under the heel and tilts to the averaged normal, at most **Max Foot Tilt**.
+3. The pelvis follows the foot that has to go furthest down, up to **Max Pelvis Drop**, so neither leg is asked to reach further than the animation had it reaching. With every foot above the floor (going up stairs) the pelvis rises, up to **Max Pelvis Lift**.
+4. A two-bone solve moves the animated ankle by the ground offset, so a foot the clip lifts mid-stride keeps its lift above whatever it is over. The knee never folds backwards or locks straight.
+
+The adaptation blends out while the character is airborne (its Character Controller reports no ground) or ragdolled, and back in on landing, over **Blend In** and **Blend Out**. It is full at standing speed and falls to **Moving Weight** between **Speed Fade Start** and **Speed Fade End**, because a sprint is authored for flat ground and is in the air most of the time. The capsule the character stands in is ignored by the traces, and the controller or ragdoll may sit on the animator's parent entity. <Source symbol="FFootPlacement" />
+
+The Details panel shows how many legs resolved, the feet on the ground, the pelvis offset and the trace count, and a button that shows the overlay in the viewport. The `IK` component's `autoFootRaycast` goals still work and run under the same LOD and cap rules.
+
+## Hand IK
+
+The `Hand IK` component puts a hand on a target: a steering wheel, a weapon's foregrip, a ledge. Name the wrist bones; the elbow and shoulder are their parent and grandparent, and **Elbow Poles** optionally say which way each elbow points. <Source symbol="HandIKComponent" />
+
+Gameplay code asks for a grip with `SetTarget(hand, target)` and drops it with `ClearTarget(hand, name)`. A target has a name (setting the same name again replaces it), a priority, a world position and rotation or an entity to follow (optionally one of its animator's bones, plus a local offset), a weight and its own blend-in and blend-out times. Several systems can ask at once: the highest priority holds the hand, and among equals the one set last. When the winner changes, the hand travels from the old grip to the new one over the new target's blend-in time instead of jumping, and with no target left it blends back to the animation. A target that follows an entity is re-read every frame, so a hand on a turning wheel turns with it. <Source symbol="FHandIK" />
+
+Hand IK runs after foot placement and the other limb goals, because those move the shoulders the arms hang from.
+
+### Debug overlays
+
+The viewport's **Show** menu has an **Animation** section with Foot Placement (trace hits, ankle targets, pelvis offset), Hand IK (grips and the wrist-to-grip line) and Animation LOD (the level, interval and features over each character). The same switches are `a.Debug.FootPlacement`, `a.Debug.HandIK` and `a.Debug.LOD`, the Animation Graph editor's asset menu, and the Viewport Overlay button on each component's Details.
 
 ## Look-at and spring bones
 
@@ -113,6 +145,24 @@ The clips must carry root motion; an in-place clip has no trajectory. Build the 
 | `blendTime` | 0.2 s | Inertialization window |
 | `velocityHalfLife`, `facingHalfLife` | 0.15 s, 0.1 s | Trajectory responsiveness; lower is snappier |
 | `usePoseHistory` | on | Searches from last frame's final pose, including IK and montages |
+
+### Feature channels
+
+Each part of the feature vector can be switched on or off in the schema, so a set matches on what matters to it. The trajectory has two channels, `trajectoryPosition` and `trajectoryFacing`, each with its own weight. Each key bone has three: `position`, `velocity` and `heading`, each with a weight. A bone's heading is its forward axis flattened onto the ground in character space; turn it on for a pelvis or chest when twisting matters, for example in strafing sets. Position and velocity are on by default and heading is off. Changing a channel or a weight changes the cache key, so a cached database is rebuilt. <Source symbol="FMotionFeatureSchema" />
+
+### Choosing the database
+
+A character can carry several databases, for example stand, crouch and carry, in the component's database set. Gameplay can name the active one directly. Alternatively, it can fill a chooser table, which is a list of rows tried from top to bottom. Each row lists conditions on named numbers (such as `Speed` from 4 up) and optionally the tags it needs (such as `Armed`), and names a database. The first row that matches wins; if none matches, the fallback is used. Gameplay sets the inputs with `SetChooserInput("Speed", speed)` and the tags in `chooserTags`, and the chooser is evaluated on every update. Switching databases keeps the current clip playing and searches the new set on the next update. An input that was never set reads as 0. <Source symbol="FMotionDatabaseChooser" />
+
+### From Visual Scripting
+
+The Motion Matching nodes take the actor that carries the component:
+
+- **Trajectory**: `SetMotionDesiredVelocity` and `SetMotionDesiredFacing` (set them every tick from movement input), and `GetMotionPredictedOffset`, which returns where the predicted trajectory puts the character after a given number of seconds.
+- **Database**: `SetActiveMotionDatabase`, or a chooser table built with `AddMotionChooserRow`, `AddMotionChooserCondition` and `SetMotionChooserFallback`, then fed with `SetMotionChooserInput` and `SetMotionChooserTag`. `ChooseMotionDatabase` evaluates the table immediately.
+- **Search filter**: `AddMotionSearchTag` requires or excludes a frame tag in every search.
+- **Pose search**: `SearchMotionDatabase` runs a search immediately from the current trajectory and pose without switching to the result. Read the result with `GetLastMotionSearchCost`, `GetMotionFrameClipIndex` and `GetMotionFrameTime`.
+- **Playback**: `GetMotionMatchFrame`, `GetMotionMatchClipIndex`, `GetMotionMatchClipTime` and `IsMotionMatchMirrored` report what is playing. <Source path="Engine/Source/Gameplay/Game/Api/Game/MMotionMatchingStatics.h" />
 
 <Callout type="note">
 There is no editor asset for a motion matching database yet. You build it in C++ with `FMotionMatchingDatabase::Build` or `BuildCached`, which caches the result in the derived data cache.

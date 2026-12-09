@@ -14,7 +14,11 @@ sources:
   - Engine/Source/Core/Reflection/Api/Reflection/PropertyInfo.h
   - Engine/Source/Core/Reflection/Api/Reflection/NetBitStream.h
   - Engine/Source/Simulation/Components/Api/Components/TransformComponent.h
-verifiedAt: 39264d73a
+  - Engine/Source/Gameplay/Game/Api/Game/MActorComponent.h
+  - Engine/Source/Network/Networking/Api/Networking/Replication/ReplicatedComponentRegistry.h
+  - Engine/Source/Gameplay/Game/Api/Game/MHealthComponent.h
+  - Engine/Source/Gameplay/Game/Api/Game/AActor.h
+verifiedAt: 001f330f57
 ---
 
 Replication is how the host keeps each client's copy of the world in sync. Every networked entity has an authoritative version on the host and a **ghost** on each client. The host sends only the fields that changed, and the client applies them to its ghost. Which fields travel is decided by reflection: you mark a field, and it replicates.
@@ -42,6 +46,8 @@ An entity joins replication by carrying a `NetworkObjectComponent` <Source symbo
 | `netState` | `0` | A replicated 32-bit word for small discrete state. Ships reliably. |
 
 Scene-placed networked objects also carry a hidden `placedGuid`, stamped when the scene is saved. Both peers load the same scene, so when the host's spawn message arrives the client adopts the local entity with the same id instead of creating a duplicate.
+
+An actor that carries a [replicated actor component](#replicate-an-actor-components-properties), or runs a Visual Scripting class with a Replicated variable, does not need the component added by hand. In a session the host gives such an actor a `NetworkObjectComponent` when it begins play, and when the session starts or travel finishes for actors already standing. A client does the same only for actors placed in the level: their id is their scene identity, the same on every machine, so the host's spawn message is matched to the client's own copy. Add the component yourself when you want to change its settings (owner, relevancy, priority).
 
 ## Replicate a component field
 
@@ -136,9 +142,87 @@ Owner-only fields follow ownership. The host checks every networked object's `ow
 Both machines must run the same build. The replication header carries a protocol version and a schema id computed from every replicated type, field, quantizer and condition. A peer on a different build is refused at the header and the client fails with `ProtocolMismatch`, so adding or changing a replicated field means shipping the new binary to everyone.
 </Callout>
 
+## Replicate an actor component's properties
+
+Actor components (`MActorComponent` subclasses) replicate through the same path, with the same relevancy, priority, budgets and conditions. There is no second system: the host sends a component's changed properties in the actor's delta, and each client writes them into the matching component on its copy of the actor.
+
+Opt a component class in with `MCLASS(Replicated)` and mark each property that should travel with `MPROPERTY(Replicated)`. `ReplicatedUsing = OnRepX` names a member `MFUNCTION` with no parameters that a client runs after a change to that property lands, once per delta even when several of its properties changed together. `RepCondition = OwnerOnly` (or `SkipOwner`, `InitialOnly`, `InitialOrOwner`) works as `MNET_CONDITION` does above. <Source path="Engine/Source/Gameplay/Game/Api/Game/MActorComponent.h" />
+
+```cpp
+#pragma once
+
+#include "Game/MActorComponent.h"
+
+#include <cstdint>
+
+#include "MShieldComponent.generated.h"
+
+namespace Mowo {
+
+MCLASS(Replicated)
+class MShieldComponent : public MActorComponent {
+public:
+	MGENERATED_BODY()
+
+	// Host only; a client asks the host through a Server function.
+	void Recharge(float amount) {
+		if (!HasAuthority()) {
+			return;
+		}
+
+		m_charge += amount;
+		MarkReplicatedStateDirty();
+	}
+
+	MFUNCTION()
+	void OnRepCharge() {
+		// Update the shield effect from m_charge.
+	}
+
+	MFUNCTION(Server, Reliable)
+	void ServerRaise() {
+		m_raised = true;
+		MarkReplicatedStateDirty();
+	}
+
+private:
+	MPROPERTY(Replicated, ReplicatedUsing = OnRepCharge)
+	float m_charge = 0.0f;
+
+	MPROPERTY(Replicated, RepCondition = OwnerOnly)
+	bool m_raised = false;
+};
+
+} // namespace Mowo
+```
+
+- **Types.** A replicated property is a `bool`, a 32- or 64-bit integer, a smaller unsigned integer, a `float`, a vector, a quaternion, an enum or a `std::string`. Any other type logs an error at startup and is left out. Floats and vectors ride the unreliable continuous stream; the rest ride the reliable discrete stream, like component fields.
+- **Authority.** The host owns the state. Change a replicated property only where `HasAuthority()` is true. A client that needs a change calls a `Server` function on the component with `CallServerFunction("ServerRaise")` (or the Visual Scripting node for that function); it travels over the owning actor's RPC channel, so only the actor's owner may call it. Authority follows the world the actor stands in, not the process: a copy in a replay, kill-cam or spectator world beside a hosting session is a client's copy and has no authority.
+- **Which component.** The actor's first component of each replicated class is the one that replicates.
+- **Events on clients.** Drive client-side presentation (sounds, montages, hiding an actor) from the `ReplicatedUsing` functions, not from code that runs only on the host. A late joiner gets the current values and runs each notify once. A notify for an event counter (hits, shots) should skip that first state, which counts events from before the client saw the actor: `ReplicationManager::IsApplyingInitialObjectState()` is true while it runs.
+- **Late actors.** Properties that reach a client before its actor exists are kept and written into the components when the actor binds, so the first frame shows the host's values.
+
+The gameplay component library replicates this way out of the box:
+
+| Component | What replicates | What clients see |
+|---|---|---|
+| Health | Health, maximum health, dead, a hit counter, the killing blow | `On Health Changed`, `On Death` with the killer and the death montage or ragdoll, the hit-react montage, `On Revived`; `Get Killer`, `Get Killer Name` and `Get Killing Damage Type` for a kill feed |
+| Damage Dealer | Ammo, reloading, an attack counter | The attack montage and `On Attack`; `Attack` and `Reload` on a client are sent to the host |
+| Pickup | Available | The pickup hides for everyone when one player takes it; `On Collected` and `On Respawned` |
+| Team | Team id (`SetTeamId` on the host) | The team every client compares against |
+| Game Rules | Score, lives, elapsed time, timer running, the match state | `On Score Changed`, `On Lives Changed`, `On Won`, `On Lost`; the clock keeps running locally between updates |
+| Objective | Progress, complete | `On Progress`, `On Completed`, and the tracker's completion |
+| Inventory | Item counts | `On Item Changed` per item that changed |
+
+The actor these components sit on gets its `NetworkObjectComponent` automatically, as [above](#networked-objects); a placed rules actor needs nothing added either.
+
+On a client, `Get Killer` returns the client's copy of the killer when the killer is a networked actor that reached it. `Get Killer Name` is set even when it did not, so a kill feed can always name the killer.
+
 ## Object references
 
 A field that points at another networked object holds its `NetworkId`. The id can reach a client before the object it names (a reliable delta overtaking a spawn, or an object not yet relevant), so resolve it with `WhenNetworkIdResolves(nid, fn)` <Source symbol="ReplicationManager::WhenNetworkIdResolves" />. The callback runs at once when the id is already mapped, otherwise when the spawn that maps it arrives. `FindEntityByNetworkId` is the synchronous lookup.
+
+For a component field, use the reflected `FNetEntityRef` <Source symbol="FNetEntityRef" />: a struct holding the target's network id that replicates member by member like any other field. `FNetEntityRefResolver::FromEntity` makes one from an entity (unset when the entity has no network id), `Resolve` returns the entity or `INVALID_ENTITY` when the target has not arrived, and `WhenResolved` runs a callback now or when the spawn lands. An unset reference never resolves and is never waited on.
 
 Never replicate an `EntityID` in place of a `NetworkId`. Entity IDs are minted separately on each machine, so a crate spawned at runtime has one ID on the server and a different one on every client. The carry system's `CarryStateComponent` shows the pattern: it replicates `carriedNetworkId`, and each client maps it to its own entity. <Source path="Engine/Kits/Combat/Api/Combat/CarryStateComponent.h" />
 
@@ -185,6 +269,8 @@ static void UseItem(size_t index) {
 
 On the host, `AddItem` adds and marks an item, `MarkItemDirty` marks an item you changed in place, and `RemoveItems` (or an erase from `Items` followed by `MarkArrayDirty`) removes. The client binds the same entity and array id; `OnAdded`, `OnChanged` and `OnRemoving` run on the receiver only. The last argument of `RegisterFastArray` limits the list to the owning peer.
 
+Names in an item (an effect id, an attribute name) should go through `WriteNetName` and `ReadNetName` instead of being written as raw strings. Each connection keeps a name table per array: a name travels with its characters the first time that peer is sent it and as a small index afterwards, so an item that repeats a long path pays for it once. A stream with no table writes the string inline, so the same item code works either way.
+
 ## What the wire carries
 
 The replication protocol is version 9 <Source symbol="ReplicationPacketType" />. The host sends:
@@ -211,6 +297,8 @@ Continuous deltas are built per client against the last state that client **ackn
 <Step title="The baseline advances">Pending state at or below the acknowledged id becomes the new baseline. Until then, the host keeps diffing against the old one, so a dropped snapshot is repaired on the next send.</Step>
 </Steps>
 
+Quantizing and encoding an object is done **once per snapshot tick, not once per client**. A shared poll stage encodes each object that moved into one shared state (quantized fields and a per-field change mask, spread across the job pool when there are many objects); every client then compares that state with its own acknowledged baseline and copies the changed fields into its packet. With 64 clients and 2000 objects of which 100 moved, 100 objects are encoded, not 6400. The baselines stay per client, so the dropped-snapshot repair above is unchanged, and a push-model object that nothing marked dirty keeps its previous shared state without being touched.
+
 A client that stops acknowledging for `net.max_unacked_sends` snapshots is treated as stalled. The host then sends it only an empty probe every `net.ack_probe_interval` ticks, and resynchronizes it when it recovers.
 
 ## Doing less work per object
@@ -218,6 +306,7 @@ A client that stops acknowledging for `net.max_unacked_sends` snapshots is treat
 Three per-object switches cut the host's diffing cost:
 
 - **Update frequency.** `netUpdateFrequency` (Hz) makes a slow object be considered only that often. A 5 Hz prop under a 20 Hz snapshot rate is diffed every fourth tick.
+- **Significance.** An actor that calls `SetSignificanceTickScaling(true)` and carries a `SignificanceComponent` has its update frequency scaled by how significant it is to the camera: `ai.SignificanceNetMidScale` for a mid score and `ai.SignificanceNetLowScale` for a low one, applied to `netUpdateFrequency` (or to the snapshot rate when none is set). A distant or unseen actor is diffed less often, and returns to full rate when it matters again. The same opt-in slows its tick interval.
 - **Dormancy.** A `netDormant` object's continuous state is skipped until it wakes. `FlushNetDormancy(entityId)` sends one update without waking it <Source symbol="ReplicationManager::FlushNetDormancy" />. A dormant object still spawns on clients it becomes relevant to, and its discrete state still ships on change.
 - **Push model.** A `netPushModel` object is diffed only after it calls `MarkNetDirty` <Source symbol="ReplicationManager::MarkNetDirty" />. An unmarked change is **not sent**: opting in is a promise to mark every change. `FNetPush::Set(world, entity, &Component::field, value)` writes a field and marks the entity only when the value changed; `FNetPush::Touch(world, entity)` marks after a write you made yourself <Source symbol="FNetPush" />.
 
@@ -272,6 +361,7 @@ You can read decoded server state on a client with `TryGetAuthoritativeTransform
 | `net.peer_byte_budget` | `6000` | Outgoing bytes per second per client. `0` is unlimited. |
 | `net.peer_in_byte_budget` | `8192` | Incoming bytes per second accepted from one client. `0` is unlimited. |
 | `net.voice_budget_share` | `0.5` | Largest share of the outgoing budget that relayed voice may use. |
+| `net.LagComp.MaxRewindSeconds` | `0.25` | Most the host rewinds the world for one client's shot. |
 
 See the [console variable reference](/docs/reference/console-variables/) for the full list.
 

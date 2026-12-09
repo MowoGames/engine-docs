@@ -53,10 +53,51 @@
 		{
 			"name": "asset",
 			"path": "mbt asset",
-			"description": "Inspect asset packages (any asset or level file), migrate text assets into them and import source models",
+			"description": "Inspect asset packages (any asset or level file), list what uses an asset, migrate text assets into packages and import source models",
 			"arguments": [],
 			"options": [],
 			"subcommands": [
+				{
+					"name": "dependencies",
+					"path": "mbt asset dependencies",
+					"description": "List what an asset uses (its dependencies), from the project's asset registry: what a cook or a migrate takes along",
+					"arguments": [
+						{
+							"name": "asset",
+							"description": "The asset: project-relative (Assets/Textures/T_Rock.tex), absolute under the project, or a file name",
+							"type": "string"
+						}
+					],
+					"options": [
+						{
+							"name": "--project",
+							"description": "The project's .mproject (default: the one in the working directory or above)",
+							"type": "string"
+						},
+						{
+							"name": "--depth",
+							"description": "How many steps to follow; 1 lists direct edges only",
+							"type": "int",
+							"default": "1"
+						},
+						{
+							"name": "--hard-only",
+							"description": "Leave out soft references (paths a component resolves at run time) and what only they reach",
+							"type": "bool"
+						},
+						{
+							"name": "--json",
+							"description": "Print the JSON run report {schema, verb, status, exit, counts, failures, ..., references} on stdout and the table on stderr",
+							"type": "bool"
+						},
+						{
+							"name": "--result-json",
+							"description": "Also write the JSON run report to this file",
+							"type": "string"
+						}
+					],
+					"subcommands": []
+				},
 				{
 					"name": "diff",
 					"path": "mbt asset diff",
@@ -191,6 +232,47 @@
 							"name": "--write-chunks",
 							"description": "Regenerate Config/Chunks.ini from the primary asset rules",
 							"type": "bool"
+						}
+					],
+					"subcommands": []
+				},
+				{
+					"name": "referencers",
+					"path": "mbt asset referencers",
+					"description": "List what uses an asset (its referencers), from the project's asset registry: what would break if it were deleted",
+					"arguments": [
+						{
+							"name": "asset",
+							"description": "The asset: project-relative (Assets/Textures/T_Rock.tex), absolute under the project, or a file name",
+							"type": "string"
+						}
+					],
+					"options": [
+						{
+							"name": "--project",
+							"description": "The project's .mproject (default: the one in the working directory or above)",
+							"type": "string"
+						},
+						{
+							"name": "--depth",
+							"description": "How many steps to follow; 1 lists direct edges only",
+							"type": "int",
+							"default": "1"
+						},
+						{
+							"name": "--hard-only",
+							"description": "Leave out soft references (paths a component resolves at run time) and what only they reach",
+							"type": "bool"
+						},
+						{
+							"name": "--json",
+							"description": "Print the JSON run report {schema, verb, status, exit, counts, failures, ..., references} on stdout and the table on stderr",
+							"type": "bool"
+						},
+						{
+							"name": "--result-json",
+							"description": "Also write the JSON run report to this file",
+							"type": "string"
 						}
 					],
 					"subcommands": []
@@ -355,9 +437,9 @@
 					"aliases": [
 						"-j"
 					],
-					"description": "Max parallel compile jobs",
+					"description": "Max parallel compile jobs (default: physical cores x 1.25, no more than the free memory holds at about 1.5 GB per compile; MOWO_BUILD_MB_PER_JOB sets that estimate)",
 					"type": "int",
-					"default": "logical CPU count"
+					"default": "physical cores x 1.25, capped by free memory"
 				},
 				{
 					"name": "--shared-cache",
@@ -385,13 +467,19 @@
 					"type": "bool"
 				},
 				{
-					"name": "--no-tests",
-					"description": "Leave the Test targets out: a target-less build skips them and the Developer modules only they link, and the rebuild of targets a relinked library made stale skips the test hosts (mbt test builds what it needs itself)",
+					"name": "--tests",
+					"description": "Also build the Test targets: a target-less build leaves them and the Developer modules only they link out by default, and the rebuild of targets a relinked library made stale skips the test hosts (mbt test builds what it needs itself; -t <TestTarget> always builds that host)",
 					"type": "bool"
 				},
 				{
+					"name": "--no-tests",
+					"description": "Leave the Test targets out (the default)",
+					"type": "bool",
+					"hidden": true
+				},
+				{
 					"name": "--no-plan-cache",
-					"description": "Hash every source and header on every build instead of reusing the persisted plan (Output/Cache/plan; also MOWO_PLAN_CACHE=0)",
+					"description": "Resolve the modules from the rules and hash every source and header on every build instead of reusing the persisted plan (Output/Cache/plan; also MOWO_PLAN_CACHE=0)",
 					"type": "bool"
 				},
 				{
@@ -429,8 +517,13 @@
 				},
 				{
 					"name": "--json",
-					"description": "For build, test, cook, package, docs, doctor and deck-check: print one JSON object {exit, durationMs, diagnostics, artifacts, skipped} on stdout and send the human output to stderr",
+					"description": "For build, test, cook, package, docs, doctor and deck-check: print one JSON object {schema, verb, status, exit, durationMs, phases, counts, failures, diagnostics, artifacts, skipped} on stdout and send the human output to stderr",
 					"type": "bool"
+				},
+				{
+					"name": "--result-json",
+					"description": "Write the same JSON report as --json to this file when the command ends; the console output is left as it is",
+					"type": "string"
 				}
 			],
 			"subcommands": []
@@ -558,9 +651,29 @@
 					"type": "bool"
 				},
 				{
+					"name": "--cook-workers",
+					"description": "Split the texture/mesh transcode across this many MowoGame processes sharing one derived-data cache; 0 picks from physical cores, free memory and the source count (at most 16), 1 cooks in one process. Default: cookWorkers in Config/Packaging.ini, else 0",
+					"type": "int"
+				},
+				{
+					"name": "--cook-worker-retries",
+					"description": "Times a crashed or failed cook worker is run again before the cook fails (0-5). Default: cookWorkerRetries in Config/Packaging.ini, else 1",
+					"type": "int"
+				},
+				{
 					"name": "--no-validate",
 					"description": "Skip the asset-validation gate (MowoGame --validate-assets)",
 					"type": "bool"
+				},
+				{
+					"name": "--verify-deterministic",
+					"description": "Cook every asset twice from scratch into two stages and compare them; exits 1 naming the first asset and field that differ (CookDeterminism)",
+					"type": "bool"
+				},
+				{
+					"name": "--determinism-report",
+					"description": "With --verify-deterministic, write the result as JSON to this path (the editor's Verify Cook Determinism view reads it)",
+					"type": "string"
 				},
 				{
 					"name": "--config",
@@ -569,8 +682,13 @@
 				},
 				{
 					"name": "--json",
-					"description": "For build, test, cook, package, docs, doctor and deck-check: print one JSON object {exit, durationMs, diagnostics, artifacts, skipped} on stdout and send the human output to stderr",
+					"description": "For build, test, cook, package, docs, doctor and deck-check: print one JSON object {schema, verb, status, exit, durationMs, phases, counts, failures, diagnostics, artifacts, skipped} on stdout and send the human output to stderr",
 					"type": "bool"
+				},
+				{
+					"name": "--result-json",
+					"description": "Write the same JSON report as --json to this file when the command ends; the console output is left as it is",
+					"type": "string"
 				}
 			],
 			"subcommands": []
@@ -807,8 +925,13 @@
 				},
 				{
 					"name": "--json",
-					"description": "For build, test, cook, package, docs, doctor and deck-check: print one JSON object {exit, durationMs, diagnostics, artifacts, skipped} on stdout and send the human output to stderr",
+					"description": "For build, test, cook, package, docs, doctor and deck-check: print one JSON object {schema, verb, status, exit, durationMs, phases, counts, failures, diagnostics, artifacts, skipped} on stdout and send the human output to stderr",
 					"type": "bool"
+				},
+				{
+					"name": "--result-json",
+					"description": "Write the same JSON report as --json to this file when the command ends; the console output is left as it is",
+					"type": "string"
 				}
 			],
 			"subcommands": []
@@ -816,7 +939,7 @@
 		{
 			"name": "deploy",
 			"path": "mbt deploy",
-			"description": "Install a package on a device or copy it to a server (android: adb; ios: devicectl; ssh: scp + ssh)",
+			"description": "Install a package on a device or copy it to a server or folder (android: adb; ios: devicectl; ssh: scp + ssh; folder: changed files only)",
 			"arguments": [],
 			"options": [],
 			"subcommands": [
@@ -910,6 +1033,42 @@
 						}
 					],
 					"options": [],
+					"subcommands": []
+				},
+				{
+					"name": "folder",
+					"path": "mbt deploy folder",
+					"description": "Bring a folder (a share, a mounted device, a USB drive) up to date with a package, copying only the files whose hash changed",
+					"arguments": [],
+					"options": [
+						{
+							"name": "--source",
+							"description": "The package folder to copy (its contents land in --dir)",
+							"type": "string",
+							"required": true
+						},
+						{
+							"name": "--dir",
+							"description": "The folder to deploy into; a .mowo-deploy.manifest beside the build records what was deployed",
+							"type": "string",
+							"required": true
+						},
+						{
+							"name": "--dry-run",
+							"description": "Print what would be copied and deleted and change nothing",
+							"type": "bool"
+						},
+						{
+							"name": "--full",
+							"description": "Ignore the folder's deploy manifest and copy every file",
+							"type": "bool"
+						},
+						{
+							"name": "--verify",
+							"description": "Hash the files already in the folder instead of trusting its manifest (catches files edited in place; also skips identical files on a first deploy)",
+							"type": "bool"
+						}
+					],
 					"subcommands": []
 				},
 				{
@@ -1032,6 +1191,20 @@
 			]
 		},
 		{
+			"name": "devices",
+			"path": "mbt devices",
+			"description": "List the devices a package can be deployed to: Android devices adb reports and, on a Mac, iPhones and iPads devicectl reports",
+			"arguments": [],
+			"options": [
+				{
+					"name": "--json",
+					"description": "Print one JSON line ({\"devices\":[…],\"notes\":[…]}) for the editor's Device Manager instead of a table",
+					"type": "bool"
+				}
+			],
+			"subcommands": []
+		},
+		{
 			"name": "doctor",
 			"path": "mbt doctor",
 			"description": "Check build environment and dependencies",
@@ -1045,8 +1218,13 @@
 				},
 				{
 					"name": "--json",
-					"description": "For build, test, cook, package, docs, doctor and deck-check: print one JSON object {exit, durationMs, diagnostics, artifacts, skipped} on stdout and send the human output to stderr",
+					"description": "For build, test, cook, package, docs, doctor and deck-check: print one JSON object {schema, verb, status, exit, durationMs, phases, counts, failures, diagnostics, artifacts, skipped} on stdout and send the human output to stderr",
 					"type": "bool"
+				},
+				{
+					"name": "--result-json",
+					"description": "Write the same JSON report as --json to this file when the command ends; the console output is left as it is",
+					"type": "string"
 				}
 			],
 			"subcommands": []
@@ -1812,6 +1990,16 @@
 					"type": "bool"
 				},
 				{
+					"name": "--cook-workers",
+					"description": "Split the texture/mesh transcode across this many MowoGame processes sharing one derived-data cache; 0 picks from physical cores, free memory and the source count (at most 16), 1 cooks in one process. Default: cookWorkers in Config/Packaging.ini, else 0",
+					"type": "int"
+				},
+				{
+					"name": "--cook-worker-retries",
+					"description": "Times a crashed or failed cook worker is run again before the cook fails (0-5). Default: cookWorkerRetries in Config/Packaging.ini, else 1",
+					"type": "int"
+				},
+				{
 					"name": "--strict-refs",
 					"description": "Fail the package on an unresolvable asset reference or a failed texture/mesh cook",
 					"type": "bool"
@@ -1984,8 +2172,13 @@
 				},
 				{
 					"name": "--json",
-					"description": "For build, test, cook, package, docs, doctor and deck-check: print one JSON object {exit, durationMs, diagnostics, artifacts, skipped} on stdout and send the human output to stderr",
+					"description": "For build, test, cook, package, docs, doctor and deck-check: print one JSON object {schema, verb, status, exit, durationMs, phases, counts, failures, diagnostics, artifacts, skipped} on stdout and send the human output to stderr",
 					"type": "bool"
+				},
+				{
+					"name": "--result-json",
+					"description": "Write the same JSON report as --json to this file when the command ends; the console output is left as it is",
+					"type": "string"
 				}
 			],
 			"subcommands": []
@@ -2025,7 +2218,7 @@
 					"aliases": [
 						"-o"
 					],
-					"description": "Output directory (default: Saved/Packaged/<Product>-Android)",
+					"description": "Output directory (default: .Mowo/Saved/Packaged/<Product>-Android)",
 					"type": "string"
 				},
 				{
@@ -2107,7 +2300,7 @@
 					"aliases": [
 						"-o"
 					],
-					"description": "Output directory (default: Saved/Packaged/<Product>-iOS)",
+					"description": "Output directory (default: .Mowo/Saved/Packaged/<Product>-iOS)",
 					"type": "string"
 				},
 				{
@@ -2174,6 +2367,11 @@
 				{
 					"name": "--validate",
 					"description": "Validate the .ipa with App Store Connect without uploading (implies --ipa)",
+					"type": "bool"
+				},
+				{
+					"name": "--unprotected",
+					"description": "Ship plaintext, unsigned content even when Config/DefaultCrypto.ini has keys. Release otherwise refuses to package without them.",
 					"type": "bool"
 				}
 			],
@@ -2562,6 +2760,16 @@
 					"type": "string"
 				},
 				{
+					"name": "--serve",
+					"description": "The editor's persistent material compiler: stay alive and answer compile requests (JSON lines on stdin, '@serve {...}' replies on stdout) so a material edit does not pay process start each time; see MaterialServeProtocol",
+					"type": "bool"
+				},
+				{
+					"name": "--serve-requests",
+					"description": "With --serve: read the request lines appended to this file instead of stdin (what the editor uses; it has no pipe into a child's stdin)",
+					"type": "string"
+				},
+				{
 					"name": "--watch",
 					"aliases": [
 						"-w"
@@ -2628,7 +2836,7 @@
 			"options": [
 				{
 					"name": "--package",
-					"description": "Packaged game directory to upload (default: Saved/Packaged/<Product>)",
+					"description": "Packaged game directory to upload (default: .Mowo/Saved/Packaged/<Product>)",
 					"type": "string"
 				},
 				{
@@ -2818,8 +3026,13 @@
 			"options": [
 				{
 					"name": "--json",
-					"description": "For build, test, cook, package, docs, doctor and deck-check: print one JSON object {exit, durationMs, diagnostics, artifacts, skipped} on stdout and send the human output to stderr",
+					"description": "For build, test, cook, package, docs, doctor and deck-check: print one JSON object {schema, verb, status, exit, durationMs, phases, counts, failures, diagnostics, artifacts, skipped} on stdout and send the human output to stderr",
 					"type": "bool"
+				},
+				{
+					"name": "--result-json",
+					"description": "Write the same JSON report as --json to this file when the command ends; the console output is left as it is",
+					"type": "string"
 				}
 			],
 			"subcommands": [

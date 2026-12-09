@@ -5,18 +5,24 @@ order: 16
 status: in-development
 sources:
   - Engine/Source/Render/Renderer/Api/Renderer/VirtualTexture.h
-verifiedAt: 1c61d8908
+verifiedAt: 747c734ac3
 ---
 
 Virtual texturing streams texture **pages** on demand instead of keeping a whole large texture resident. Today it drives two things: the terrain's runtime virtual texture, which is on from High up, and a virtual-textured ground surface that streams pages from a cooked tile file. General materials cannot mark a texture slot as virtual yet.
 
 ## How it works
 
-<Flow steps={["Surface samples the page table", "Feedback records wanted pages", "Host reads feedback a few frames later", "Missing pages stream in, a budget per frame", "Least recently used slot is evicted when full"]} caption="The virtual texturing loop." />
+<Flow steps={["Surface samples the page table", "Feedback records wanted pages", "Host reads feedback a few frames later", "Missing pages stream in, a byte budget per frame", "Least recently used slot is evicted when full"]} caption="The virtual texturing loop." />
 
-A GPU page table maps every virtual page to a slot in a fixed physical atlas. Each page is 128 texels with a border ring, so filtering never bleeds between neighbours. While a surface samples the texture, it also writes the page it wanted into a feedback buffer. The renderer reads that feedback back after the frames in flight have finished, decodes the unique pages, and streams the missing ones a few per frame, evicting the least recently used slot when the atlas is full. Near surfaces ask for detailed pages and far ones for coarse mips, so the resident set follows the view.
+A GPU page table maps every virtual page to a slot in a fixed physical atlas. Each page is 128 texels with a border ring, so filtering never bleeds between neighbours. While a surface samples the texture, it also writes the page it wanted into a feedback buffer. The renderer reads that feedback back after the frames in flight have finished, decodes the unique pages, and streams the missing ones within a byte budget per frame, evicting the least recently used slot when the atlas is full. Near surfaces ask for detailed pages and far ones for coarse mips, so the resident set follows the view.
 
 The resources are allocated on first use, so the feature costs no memory while it is off.
+
+Pages stream under a byte budget per frame, not a page count. A block-compressed terrain page is about 9 KB and an uncompressed one about 74 KB, so a fixed count let an RGBA8 cache upload eight times the bytes of a BC1 one in the same frame. The first page of a frame always goes, so a page larger than the budget still arrives. The pages also draw from the frame's shared upload budget (`r.GpuUpload.BudgetMBPerFrame`, see [Loading assets](/docs/content-pipeline/loading-assets/)); a page that does not fit stays queued for the next frame.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `r.VirtualTexture.UploadKBPerFrame` | 1024 | Kilobytes of virtual-texture pages each cache streams in per frame (about 113 BC1 terrain pages or 14 RGBA8 ones). 0 is unbounded. |
 
 ## Terrain runtime virtual texture
 
@@ -51,6 +57,38 @@ The virtual-textured ground surface then streams pages straight from the file in
 <Callout type="warning">
 The ground surface is a single large plane at height 0, used to exercise the streaming loop end to end. Reading a page is synchronous inside the per-frame budget, and only that one surface samples through it. Use the terrain runtime virtual texture for production terrain.
 </Callout>
+
+## Texture mip streaming: the other system
+
+Virtual texturing is not how ordinary textures stream. Every texture in a scene already streams its **mip levels** with the camera: it keeps a small resident tail of coarse mips and loads the finer ones as the view gets close (`r.TextureStreaming`, on by default; 0 keeps every scene texture fully resident). The two systems solve different problems. Mip streaming decides how detailed each whole texture is, and virtual texturing decides which pieces of one huge texture exist at all.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `r.TextureStreaming` | 1 | Camera-driven mip streaming |
+| `r.TextureStreaming.PoolSizeMB` | 0 | Residency budget in MB; 0 is unlimited. When the wanted set exceeds it, the farthest textures coarsen first. |
+| `r.TextureStreaming.MaxUploadBytesPerFrame` | 16 MiB | Bytes of mip uploads submitted per frame. Uploads are asynchronous, so this bounds transfer bandwidth and does not stall the frame. Mip uploads also draw from the frame's shared upload budget (`r.GpuUpload.BudgetMBPerFrame`); one that does not fit waits for the next frame. |
+| `r.TextureStreaming.VramPressure` | 1 | Shrink the texture and mesh streaming pools while the driver reports device-local use over 95% of the budget the OS grants, and relax them under 85%. 0 uses the configured pool only. |
+| `r.TextureStreaming.ForceBudgetMB` | 0 | Pretend the OS's VRAM budget is this many MB, to test the pressure path on a card that has room. 0 is the driver's real budget. |
+| `r.Texture.LODBias` | 0 | Top mips dropped from every texture at upload: 1 is half resolution, 2 is quarter. A memory tier, not a sharpness knob; it applies to textures uploaded afterwards. |
+| `r.Texture.LODBias.Color`, `.Normal`, `.Linear`, `.Hdr` | 0 | Extra mips added to (or, negative, taken off) the tier's bias for one texture group. `-1` on Normal keeps normal maps at full resolution under a tier that drops one mip. |
+
+The quality tier sizes the streaming pools from the device (see [Streaming pools](/docs/rendering/quality-tiers/#streaming-pools)). To see what is resident, open **Window**, then **Streaming & Residency**: it compares the texture pool and device memory with their budgets and ranks textures by how far their resident mip is below the one the view wants. The **Texture Mip Level** and **Texel Density** view modes in [Debug views](/docs/rendering/debug-views/) show the same thing in the viewport.
+
+## Which one do I want?
+
+| You have | Use |
+|---|---|
+| Props, characters and buildings with ordinary textures | Mip streaming, which is already on |
+| A very large terrain | The terrain runtime virtual texture, on from High up |
+| A single texture too large to keep resident, for example a huge ground or map image | The streamed tile file path above, as an experiment: the surface that samples it is still a test plane |
+| A scene that runs out of video memory | Lower `r.Texture.LODBias`, set a texture's **Max Size**, or set `r.TextureStreaming.PoolSizeMB`; see [How to optimize a scene](/docs/rendering/how-to-optimize-a-scene/#6-memory) |
+
+## Troubleshooting
+
+- **Terrain is blurry for a moment after a teleport or a fast turn.** Pages are requested from feedback that the renderer reads back a few frames late, then streamed a few per frame. A blur that clears is the loop working. One that stays means the atlas is too small for the view.
+- **Faint 4x4 blocks on a smooth terrain gradient close up.** The compressed atlas uses a fast encoder. Set `r.Terrain.RVT.Compress` to 0 to compare against RGBA8, which costs eight times the memory.
+- **`r.VirtualTexture.Source` does nothing.** The file must be a cooked `.mvtiles` path in the virtual file system. If it does not open, the surface falls back to procedural test pages and the log warns.
+- **Changing `r.Terrain.RVTVirtualPages` or `r.Terrain.RVT.Compress` has no effect.** Both apply to caches created after the change, so reload the level.
 
 ## API reference
 

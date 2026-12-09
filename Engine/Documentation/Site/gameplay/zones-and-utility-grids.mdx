@@ -1,13 +1,23 @@
 ---
 title: Zones and utility grids
-description: The Combat Kit's gameplay zones with membership events and rules, and power or water networks of utility nodes.
+description: Gameplay zones with membership events and rules, and power or water networks of utility nodes from the Combat Kit, with step-by-step setups.
 order: 35
 sources:
   - Engine/Kits/Combat/Combat.mkit
-verifiedAt: 6967790a0
+  - Engine/Kits/Combat/Api/Combat/ZoneComponent.h
+  - Engine/Kits/Combat/Api/Combat/ZoneMemberComponent.h
+  - Engine/Kits/Combat/Api/Combat/ZoneSystem.h
+  - Engine/Kits/Combat/Api/Combat/AZoneActor.h
+  - Engine/Kits/Combat/Api/Combat/MZoneStatics.h
+  - Engine/Kits/Combat/Api/Combat/UtilityNodeComponent.h
+  - Engine/Kits/Combat/Api/Combat/UtilityGridSystem.h
+  - Engine/Kits/Combat/Api/Combat/AUtilityNodeActor.h
+  - Engine/Kits/Combat/Api/Combat/MUtilityStatics.h
+  - Engine/Kits/Combat/Api/Combat/CraftingStationComponent.h
+verifiedAt: 37c95f4067
 ---
 
-Both systems come with the **Combat, Interaction & RPG** Feature or Kit (off by default; enable it in the Features & Kits window). <Source path="Engine/Kits/Combat/Combat.mkit" />
+Both systems come with the **Combat, Interaction & RPG** Kit. It is off by default and depends on the AI Navigation and Narrative modules. Enable it on the **Kits** tab of **Window > Features & Kits** and restart the editor; the **Zone** and **Utility Node** actors then work as described here. <Source path="Engine/Kits/Combat/Combat.mkit" />
 
 ## Zones
 
@@ -23,6 +33,8 @@ A zone is a named region of the level made of one or more box or sphere volumes.
 | `noBuild` | Building placement is refused inside |
 | `ambienceId` | Selects the music score's ambience bed; see [Music and mixing](/docs/gameplay/music-and-mixing/) |
 | `statusEffectId` | A `.statuseffect` applied while inside and removed on leaving |
+
+Defaults: a new volume is a box with half extents (5, 3, 5) and a sphere radius of 5, priority 0 in the range -100 to 100, and no rules set.
 
 Characters join zones automatically. When an entity's zone changes, the zone system fires `OnZoneLeft` and `OnZoneEntered`, and the `ZoneLeft` and `ZoneEntered` events on the entity's Visual Scripting graph.
 
@@ -43,11 +55,67 @@ Utility grids are power or water networks of placed nodes, for base-building and
 
 Connected nodes form networks. In each network, supply is shared among consumers smallest demand first, and a consumer is powered only when its whole demand fits. Networks rebuild when nodes move, appear or disappear. The system fires `OnNetworkPowered`, `OnNetworkUnpowered` and `OnNodePowerChanged`, with matching Visual Scripting events on the nodes.
 
-A crafting station with `requiresPower` only crafts while a powered node is nearby. See [Interaction and inventory](/docs/gameplay/interaction-and-inventory/).
+A crafting station with `requiresPower` only crafts while its own utility node, on the same entity, is powered. See [Interaction and inventory](/docs/gameplay/interaction-and-inventory/).
 
 `MUtilityStatics` offers `IsNodePowered`, `GetNetworkSupply`, `GetNetworkDemand` and `GetNetworkCount`.
 
 In a session the host works the grid out, burning fuel from its own inventories, and each node's `powered` flag replicates to every client, so a lamp or a machine on a client shows the host's answer. A client does not run the grid itself, which also means the power events fire on the host only.
+
+## Set up a safe town
+
+<Steps>
+<Step title="Place the zone">
+In the Place Actors panel, **Volumes** category, place **Zone**.
+</Step>
+<Step title="Size it">
+Move it to the town centre and set **Half Extents** in the Details panel to cover the walls. Use the **Shape** selector for a sphere and set **Radius** instead.
+</Step>
+<Step title="Name and type it">
+Set **Zone Id** to `town` (the id the zone statics and the events use), **Display Name** to the label your HUD shows and **Zone Type** to `safe`.
+</Step>
+<Step title="Add the rules">
+Tick **No Combat** so weapons and melee refuse to fire or attack inside, and **No Build** if the town must not be built in. Set **Status Effect Id** to a `.statuseffect` such as a slow healing effect; it applies on entering and ends on leaving.
+</Step>
+<Step title="React in a graph">
+In the player's graph handle `ZoneEntered` and `ZoneLeft`; the event carries the zone id as a string, so one graph can show "Entering Town" and "Leaving Town". From code bind `FZoneSystem::OnZoneEntered()` and `OnZoneLeft()`, which pass the entity and the zone id.
+</Step>
+</Steps>
+
+Overlapping zones resolve by priority, then the smaller volume. That is how a shop zone with `No Combat` inside a larger hostile wilderness zone works: give the shop the higher priority.
+
+<Callout type="note">
+A character joins zones when it has a character controller; the zone system adds the membership itself, and only once the level has at least one zone.
+</Callout>
+
+## Build a power grid
+
+<Steps>
+<Step title="Place a generator">
+In the Place Actors panel, **Gameplay** category, place **Utility Node**. It comes with a cube mesh you replace later. Leave **Grid Type** on Power and **Role** on Producer. **Capacity** is 10 by default.
+</Step>
+<Step title="Place a consumer">
+Place a second node, set **Role** to Consumer and **Demand** to the power it draws (default 1). Put it within **Connection Radius** (default 8 m) of the generator.
+</Step>
+<Step title="Bridge distance with a conduit">
+For a longer run place nodes with **Role** set to Conduit between them. Two nodes connect when their distance is within the larger of their two connection radii, so a node with a big radius reaches far.
+</Step>
+<Step title="Add fuel">
+On the generator set **Fuel Item Id** to an item id and **Fuel Burn Time** (default 10 seconds, 0.1 to 3600). Give the generator actor an inventory component holding that item. The grid removes one unit each time the burn time runs out, only while its network has demand; an empty inventory means no output. Leave **Fuel Item Id** empty for a producer that never needs fuel.
+</Step>
+<Step title="Show it">
+Handle the `NetworkPowered` and `NetworkUnpowered` events on a node's graph, or bind `OnNodePowerChanged()` in C++, to switch a lamp or a machine. Press Play and move a node out of range to watch the network split.
+</Step>
+</Steps>
+
+Supply is shared among a network's consumers smallest demand first, and a consumer is powered only when its whole demand fits. Two consumers of demand 4 and 8 on a generator of capacity 10: the first is powered, the second is not. Different grid types, and Custom grids with different **Custom Grid Tag**, never connect.
+
+### Power a crafting station
+
+On a crafting station tick **Requires Power**. It then crafts only while the `UtilityNode` component on the same entity is powered (give the station actor one; see [Interaction and inventory](/docs/gameplay/interaction-and-inventory/)).
+
+## In multiplayer
+
+The host works the grid out, burning fuel from its own inventories. Each node's power state replicates to clients as a read-only **Powered** flag (`UtilityPowerState`), so a client lamp shows the host's answer. A client does not run the grid itself and the power events fire on the host only: drive client visuals from the replicated flag, not from the events.
 
 ## Related
 

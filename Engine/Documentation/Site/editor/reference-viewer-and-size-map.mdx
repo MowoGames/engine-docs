@@ -1,0 +1,127 @@
+---
+title: Reference Viewer and Size Map
+sidebarTitle: Reference Viewer and Size Map
+description: Trace what uses an asset and what it pulls in with the Reference Viewer, and see where the bytes of an asset or folder go with the Size Map treemap.
+order: 34
+sources:
+  - Engine/Source/Gameplay/AssetSystem/Api/AssetSystem/AssetDependencyGraph.h
+  - Engine/Source/Gameplay/AssetSystem/Api/AssetSystem/AssetDependencySizes.h
+  - Engine/Source/Gameplay/AssetSystem/Api/AssetSystem/AssetReferenceQuery.h
+verifiedAt: 93b94ab8fc
+---
+
+Two tools answer the questions you ask before you move, rename or delete an asset, and before you ship: **what uses this?** and **what does it cost?** The Reference Viewer draws an asset's neighbourhood as a graph. The Size Map draws the bytes of an asset or a folder as a treemap. Both open as tool documents in the document well and both start from the Asset Browser.
+
+## Reference Viewer
+
+### Open it
+
+<Steps>
+<Step title="Right-click an asset">
+In the [Asset Browser](/docs/editor/asset-browser/), right-click an asset and choose **Reference Viewer…**.
+</Step>
+<Step title="Or open the panel first">
+**Window ▸ Content ▸ Reference Viewer** opens the same tab. With nothing chosen it shows "No asset selected: right-click an asset in the Asset Browser and choose Reference Viewer."
+</Step>
+</Steps>
+
+The asset you chose is in the middle. Assets that reference it are in columns on the left and the assets it depends on are in columns on the right, one column per step of distance. Each node shows the asset's name and type, and a caption: `selected`, `referencer` or `dependency`, with `· soft` when a soft reference reached it.
+
+<Screenshot id="editor-reference-viewer-graph" alt="The Reference Viewer tool document rooted on a material: the selected node in the centre, two referencer columns on the left, one dependency column of textures on the right, coloured hard wires and one grey soft wire, and a '+N more' node at the bottom of a column; the toolbar shows Search depth, Hard, Soft, Show management, Filter by type and Re-centre." caption="The Reference Viewer around one material." />
+
+### Hard and soft references
+
+| Wire | Meaning |
+| --- | --- |
+| Coloured | A **hard** reference. Loading the referencing asset always loads the target |
+| Grey | A **soft** reference: a path-valued slot that is resolved when the referencing object spawns. A miss degrades at runtime instead of failing the load |
+
+The graph reads the same edges whether the editor has loaded an asset or only scanned it. An asset depends on every asset its file names, by path or by id, so a material instance depends on its parent material before you open it, and rescanning the project keeps that edge. A path to a file that is not in the project draws no edge; the editor log names it as `imports '…', which is not in the project`.
+
+### Toolbar
+
+| Control | What it does |
+| --- | --- |
+| **Search depth R · D** | A menu with **Referencers · 1** to **6** and **Dependencies · 1** to **6**: how many steps to walk on each side, set separately |
+| **Hard**, **Soft** | Show or hide that kind of reference. Turning one off also drops the nodes only it reached |
+| **Show management** | **Only this level's assets**, **Filter by name…** (shows a name box in the toolbar) and **Find in Asset Browser** (reveals the root) |
+| **Filter by type** | Keep one asset type, or **All types** |
+| **Re-centre** | Frame the whole graph |
+
+A column shows at most 24 nodes. The last node of a full column reads `+N more` and says "This column hit its node budget: narrow the filter or step the depth down to see the rest."
+
+Scroll to zoom and drag to pan. Double-click a node to open the asset. Right-click a node for **Open Asset**, **Find in Asset Browser** and **Make This the Root**.
+
+### Check that an asset is safe to delete
+
+1. Open the asset in the Reference Viewer with the default depth.
+2. Look at the left side. No referencer nodes means nothing in the project names it. Nodes there are what would break.
+3. Turn **Soft** on and read the grey wires too: a soft reference does not fail a load, but the feature using it stops working.
+4. Make the surprising referencer the root (right-click, **Make This the Root**) to see who uses it in turn.
+
+### From the command line
+
+`mbt asset referencers` and `mbt asset dependencies` list the same neighbourhood without opening the editor, which is what a review script or a check before a delete wants:
+
+```bash
+./mbt.cmd asset referencers Assets/Textures/T_Rock.tex --project MyGame.mproject
+./mbt.cmd asset dependencies Assets/Maps/Quarry.mmap --depth 3 --hard-only
+./mbt.cmd asset referencers T_Rock.tex --json > rock-users.json
+```
+
+Each row gives the number of steps from the asset, `hard` or `soft`, the asset type and its path. Name the asset by its project path, by an absolute path inside the project or by its file name. The listing has no column budget, so an asset with 40 users lists all 40 where the graph shows an overflow chip. `--json` prints the standard JSON run report with the rows in its `references` member and the counts `rows`, `direct` and `soft`. An asset that is not in the registry exits 1.
+
+The command reads the registry the editor last saved for the project. A project the editor never opened has no saved registry: the command then reads the asset packages under `Assets/` and says so, and references from levels and text assets the editor has not scanned yet are missing until you open the project once.
+
+## Size Map
+
+### Open it
+
+In the Asset Browser, right-click an asset or a folder and choose **Size Map…**, or choose **Window ▸ Content ▸ Size Map**, which shows "Nothing to measure" until you pick a subject. The tab is titled `Size Map · <name>`.
+
+The map is a treemap: area is bytes. Cells are grouped by type: **Textures**, **Meshes**, **Audio**, **Visual Scripts**, **Materials**, **Prefabs**, **Levels**, **Animation** and **Other**. Tiles too small to read are left out. The banner reads `<name> · 412 MB total · 87 dependencies · 3 estimated · 1 unmeasured · source sizes, no cook · click a cell to drill in`.
+
+<Screenshot id="editor-size-map-treemap" alt="The Size Map tool document for a level: banner with total size and dependency count, type groups as large cells with labels, the biggest texture and mesh tiles drawn inside them, and a tooltip naming one tile's size and provenance; the toolbar shows Disk size, Memory, Dependencies and Up one level." caption="The Size Map of a level." />
+
+### Disk and memory
+
+| Toggle | Meaning |
+| --- | --- |
+| **Disk size** | Bytes on disk. Measured from the cooked archive when one exists, otherwise from the source file. Without a cook the banner says *source sizes, no cook*, and sources ship smaller once recompressed |
+| **Memory** | Resident bytes. Exact for a cooked texture, an estimate for an asset that is currently loaded, and otherwise reported as unmeasured. The map never guesses a number it cannot establish |
+
+After you cook, choose **Re-read the cooked archive** from the right-click menu on empty space to refresh the disk figures.
+
+### Asset or folder
+
+- On an **asset**, the map includes the dependency closure and counts shared assets once, the way a cook packs them. Turn **Dependencies** off to size the asset alone, or **Follow soft references** off (right-click menu) to see only what loading it costs now.
+- On a **folder**, the map lists what is in the folder without following dependencies. It answers "what is this directory costing me".
+
+### Navigate
+
+- Click a cell to drill into that asset: its own map opens, and **Up one level** goes back.
+- Right-click a cell for **Open Asset**, **Find in Asset Browser** and **Size Map From Here**. The right-click menu on empty space has **Follow soft references**, **Filter by name…**, **Re-read the cooked archive** and **Reset Zoom**. The wheel zooms and drag pans.
+- Hover a cell for its size and where the figure came from.
+
+### Find what makes a level big
+
+<Steps>
+<Step title="Open the level in the Size Map">
+Right-click the level in the Asset Browser and choose **Size Map…**. Read the banner total, and whether it says *source sizes, no cook*.
+</Step>
+<Step title="Find the dominant type">
+The largest group cell is the cost. If **Textures** dominates, drill into the biggest texture tile.
+</Step>
+<Step title="Check shared assets">
+A tile under a type group is counted once however many assets use it. Use the [Reference Viewer](#reference-viewer) on it to see who pulls it in.
+</Step>
+<Step title="Cross-check in the Asset Audit">
+For the same assets as a sortable table with limits and notes, see [Asset Audit and Data Validation](/docs/editor/asset-audit-and-validation/).
+</Step>
+</Steps>
+
+## Related
+
+- [Asset tools](/docs/editor/asset-tools/) for the whole family.
+- [Asset Browser](/docs/editor/asset-browser/) for the right-click entry points.
+- [Memory Viewer](/docs/editor/memory-viewer/) for video memory at run time.

@@ -1,0 +1,167 @@
+---
+title: Network debugging
+description: Find out why a multiplayer session feels wrong - the Network Debug panel, the in-game netgraph, stat net, the network simulation and the net rewind recorder.
+order: 18
+sources:
+  - Engine/Source/Network/Networking/Api/Networking/NetSimulation.h
+  - Engine/Source/Network/Networking/Api/Networking/Debug/NetRewindRecording.h
+  - Engine/Source/Network/Networking/Api/Networking/Replication/ReplicationManager.h
+  - Engine/Documentation/Generated/console.json
+verifiedAt: 38383f8f57
+---
+
+A networked game fails in ways a single-player game does not: a pawn rubber-bands, an RPC does nothing, a client sees a door the server never opened. This page is the toolbox for finding out which side is at fault. It covers what the editor's **Network Debug** panel shows, the overlays you can turn on in a running game, how to make a bad network on purpose, and the recorder that lets you scrub a session after the fact.
+
+Start by reproducing the problem in a [multiplayer Play in Editor session](/docs/multiplayer/testing-multiplayer/), because that is the one place where the server, every client and the panel are on one screen.
+
+## Open the Network Debug panel
+
+Choose **Window ▸ Debug ▸ Network Debug**. The panel has five tabs, switched with the mouse or with the left and right arrow keys once the tab strip has focus: **Overview**, **Actors**, **RPCs**, **Bandwidth** and **Rewind**.
+
+<Screenshot id="multiplayer-network-debug-overview" alt="The Network Debug panel docked in the editor during a Play As Client session with two clients, the Overview tab selected, showing the SESSION and TRANSPORT sections." caption="The Overview tab during a two-client session." />
+
+The panel reads the editor's own play world. It shows what the viewport's process sees: in **Dedicated Server** net mode that is a client, in **Listen Server** net mode it is the host. With no session running, each tab says so instead of showing numbers.
+
+### Overview
+
+| Section | Row | What it tells you |
+|---|---|---|
+| Session | Summary line | `Server 127.0.0.1:<port>` and each child process the editor started, `running` or `exited (<code>)`. A client that exited with a code died; read its log. |
+| Transport | Role | `Host`, `Client`, `None` or `Offline` |
+| Transport | State | `Connecting…`, `Connected`, `Disconnecting…` or `Disconnected` |
+| Transport | Peers | How many peers this process sees, and its own local peer id |
+
+Without a session the summary line reads "No multiplayer session — Play As Client starts one."
+
+### Actors
+
+The replication tab. It answers "is the object even being sent?".
+
+| Row | Meaning |
+|---|---|
+| Objects | Networked objects in the world and the snapshot rate in Hz |
+| Ticks | The server tick, this client's tick, the last input tick the server acknowledged and how many inputs are still pending. Pending inputs that keep growing mean the server has stopped acknowledging you. |
+| Relevancy | Candidates, how many are relevant to this peer, how many were culled, and `+entered / -left` since the last snapshot. `Off` appears when `net.relevancy` is 0. |
+| Budget | Updates used out of `net.max_updates_per_tick` and bytes used out of `net.max_snapshot_bytes` for the last snapshot |
+
+If an object you expect on a client is missing, check Relevancy first: a culled object is not a bug in your replication, it is outside the radius. [Bandwidth and relevancy](/docs/multiplayer/bandwidth-and-relevancy/) explains how to tune that.
+
+### RPCs
+
+Counters for what the host did with calls from clients, since the session began.
+
+- **Client to server RPCs**: Accepted, No policy, Not owner, Unknown object, Unknown peer and Rate limited.
+- **Input**: Accepted and Rejected (rate limited or from an unknown peer).
+
+These are the gate described in [RPCs and events](/docs/multiplayer/rpcs/). A rising **No policy** count means a client called a method the host has no authority policy for: `Client` and `Multicast` methods are denied from clients, and a component added by a game module that loaded later needs `InstallAnnotatedRpcPolicies` called again. **Not owner** means the calling client does not own the object. **Rate limited** means the client exceeded `net.rpc_rate_limit` (32 per second) or the high-rate bucket `net.rpc_rate_limit_high` (200 per second); input packets have their own limit, `net.input_rate_limit` (120 per second).
+
+### Bandwidth
+
+One row per connection with ping, bytes in and out, packet loss and a status pill:
+
+| Pill | Meaning |
+|---|---|
+| good | Under 0.5% loss and under 80 ms round trip |
+| fair | 0.5% loss or more, or 80 ms or more |
+| degraded | 2% loss or more, or 150 ms or more |
+| no stats | The transport reports no statistics for that peer |
+
+Rows refresh four times a second. On the host each row is `Client <id> · <address>:<port>`; on a client the single row is `Server · <address>:<port>`.
+
+Under the connections is the **Simulation** strip: sliders for the five network simulation cvars and a Counters row, described below.
+
+### Rewind
+
+Lays recorded sessions on a timeline; see [Record and scrub a session](#record-and-scrub-a-session).
+
+## The in-game netgraph and stat net
+
+The editor panel is not available in a packaged game. Two overlays are.
+
+`net.graph` draws the netgraph overlay in the corner of the screen. It is off by default in a packaged game; a project sets it in its INI and a player can set it in an options menu.
+
+| Value | Shows |
+|---|---|
+| `0` | Off |
+| `1` | Frame rate, ping and jitter, loss in and out, bandwidth in and out, and the server tick rate |
+| `2` | Adds graphs of frame time and ping |
+| `3` | Adds CPU and GPU temperature and load, GPU power and VRAM, and a graph of GPU temperature |
+
+When no session is connected the network rows read "not connected". A banner reading "Performance warning:" appears over the top of the screen whenever the telemetry reports an active alert.
+
+`stat net` turns on the network panel of the stat overlay, the same one the viewport's stat menu has. `stat none` clears it. See [Profiling](/docs/programming/profiling/) for how the stat panels are laid out.
+
+## Make a bad network on purpose
+
+Loopback has no loss and almost no delay, so interpolation, acknowledgements and prediction never get exercised. Five cvars inject conditions into both the ENet and the Steam transports. They apply immediately, to frames on send and on receive.
+
+| Cvar | Default | Slider range in the panel | What it does |
+|---|---|---|---|
+| `net.sim.latency` | `0` | 0 to 500 ms | One-way delay added to every frame, so round trip is roughly double |
+| `net.sim.jitter` | `0` | 0 to 250 ms | Uniform noise on top of the latency |
+| `net.sim.loss` | `0` | 0 to 100 % | Percent of frames dropped |
+| `net.sim.dup` | `0` | 0 to 100 % | Percent of frames delivered twice |
+| `net.sim.reorder` | `0` | 0 to 100 % | Percent of frames held back so a later frame overtakes them |
+
+<Steps>
+<Step title="Start a session">
+Choose **Play As Client** with at least two clients.
+</Step>
+<Step title="Open Bandwidth">
+In **Network Debug**, switch to **Bandwidth**.
+</Step>
+<Step title="Drag a slider">
+Set Latency to 100 ms and Loss to 3 %. The connection rows move to `fair` or `degraded` within a second, and the Counters row shows how many frames were dropped, duplicated, reordered and are still delayed.
+</Step>
+<Step title="Judge the feel">
+Move the player. A pawn that snaps back constantly points at [prediction settings](/docs/multiplayer/prediction-and-lag-compensation/); a remote pawn that stutters points at snapshot rate and interpolation.
+</Step>
+</Steps>
+
+The Counters row reads "not injected on this transport" when the active transport does not support injection. To run the same test in a standalone game, pass the values on the command line:
+
+```powershell
+MowoGame.exe --cvar=net.sim.latency=90 --cvar=net.sim.jitter=25 --cvar=net.sim.loss=2
+```
+
+<Callout type="warning">
+Sliders set the cvars of the editor process only. The server and extra clients that **Play As Client** starts are separate processes and keep their own values. Pass `--cvar` to a standalone process to shape its link.
+</Callout>
+
+## Record and scrub a session
+
+The net rewind recorder keeps the last frames of every peer in a ring and writes them when the session ends, so you can look at the exact moment a client disagreed with the server.
+
+<Steps>
+<Step title="Turn recording on">
+Set `net.rewind.record` to 1, or open the recording dropdown on the **Rewind** tab and choose **Record sessions (net.rewind.record)**. When the option is on, the editor passes it to the server and every extra client it starts. The same dropdown lists earlier recordings, has **Load the play session's rings now**, and has **Show the frame in the viewport**.
+</Step>
+<Step title="Reproduce the problem">
+Play the session until the problem happens, then stop. Each peer writes its ring to `Saved/NetRecordings` under the project. `net.rewind.frames` sets how many frames a ring keeps; the default of 1800 is a minute at 30 Hz.
+</Step>
+<Step title="Open Rewind">
+In **Network Debug**, switch to **Rewind**. One lane per peer shows the bytes it moved each frame. A client lane marks frames where the client diverged from the server (a desync) and frames where it corrected its own prediction.
+</Step>
+<Step title="Compare at the cursor">
+Move the cursor to a marked frame. A table compares entities between the server and one client, and the viewport draws them. While Play is paused, the frame is put back onto the play world so you can inspect it with the normal tools.
+</Step>
+</Steps>
+
+The recording format and loading it from code are described on [Rollback and net rewind](/docs/multiplayer/rollback/).
+
+## Quick diagnosis
+
+| Symptom | Look at | Likely cause |
+|---|---|---|
+| An object is missing on one client | Actors ▸ Relevancy | The object is culled by distance or group; raise its cull distance or mark it `Always` |
+| A replicated field never changes on a client | Actors ▸ Budget | The per-tick cap is full; objects are being deferred. Raise `net.max_updates_per_tick` or lower the object's priority tier |
+| A server RPC does nothing | RPCs counters | **No policy** or **Not owner** is rising |
+| Movement rubber-bands | Bandwidth ▸ Loss, ▸ Ping; Actors ▸ Ticks | Loss or latency, or pending inputs growing |
+| Everything stops for a second, then catches up | Bandwidth | A degraded link, or a stalled peer that stopped acknowledging snapshots (`net.max_unacked_sends`) |
+| A client leaves the session after 15 seconds | Overview | It never authenticated; see [Dedicated server](/docs/multiplayer/dedicated-server/#authenticate-players) |
+
+## Related
+
+- [Testing multiplayer](/docs/multiplayer/testing-multiplayer/) for the whole test workflow.
+- [Bandwidth and relevancy](/docs/multiplayer/bandwidth-and-relevancy/) for the budgets the panel's Budget row reports.
+- [Play in Editor](/docs/editor/play-in-editor/#multiplayer-sessions) for the Play menu.

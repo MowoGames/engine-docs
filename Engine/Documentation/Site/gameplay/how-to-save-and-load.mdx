@@ -1,0 +1,163 @@
+---
+title: "How-to: save and load a game"
+sidebarTitle: "How-to: save and load"
+description: Save player progress to a profile slot, save and load a level's world state in numbered slots, add checkpoints and autosave, and build a load screen.
+order: 45
+sources:
+  - Engine/Source/Gameplay/Game/Api/SaveGame/SaveGame.h
+  - Engine/Source/Gameplay/Game/Api/Game/MSaveGame.h
+  - Engine/Source/Gameplay/Game/Api/Game/MSaveStatics.h
+  - Engine/Source/Gameplay/Game/Api/Game/ACheckpointActor.h
+  - Engine/Source/Gameplay/Game/Api/Game/Components/PersistentStateComponent.h
+verifiedAt: 37c95f4067
+---
+
+A game saves two different things, and the engine keeps them apart on purpose. **Progress** is what follows the player: coins, unlocks, a chosen character, settings tied to a profile. **World state** is what happened in a level: which doors are open, which crates are broken, where things were moved. Progress survives a patch that rewrites the level; world state is stored as a change against the level as it ships, so a patched level still loads with the update. This guide saves both, adds checkpoints and autosave, and builds the data a load screen needs. The reference for every function is [Save games](/docs/gameplay/save-games/).
+
+<Flow steps={["Progress object (named slot)", "World state (numbered slot)", "Checkpoint and autosave", "Load screen", "Versioning"]} highlight={0} caption="The pieces. A game usually needs the first two; the rest are small additions." />
+
+## Part 1: save the player's progress
+
+A progress object is an `MSaveGame` written to a **named** slot such as `Profile`. It never contains the level.
+
+### With Visual Scripting
+
+<Steps>
+<Step title="Get the object">
+In an event graph, call `GetSaveGame` on the save library (`MSaveStatics`) with the slot name `Profile`. It reads the slot from disk the first time and returns a fresh object if the slot has never been saved. The object stays alive across frames and scene loads, so you can keep it in a variable.
+</Step>
+<Step title="Read values with a default">
+Call `GetInt("Coins", 0)` on it. A name that was never set, or holds another type, returns the default you pass. There are matching `GetFloat`, `GetBool` and `GetString`, and `HasValue` to test a name.
+</Step>
+<Step title="Write values">
+Call `SetInt("Coins", 12)`. The same works for `SetFloat`, `SetBool` and `SetString`. For a slot browser you can also call `SetDisplayName` and `SetPlayTimeSeconds`.
+</Step>
+<Step title="Save">
+Call `SaveGameToSlot("Profile")`. It returns false when the slot has no object yet or the write failed. Nothing reaches the disk until you call it.
+</Step>
+</Steps>
+
+`LoadGameFromSlot("Profile")` rereads the slot into the object and drops unsaved changes, `DoesSaveGameExist` tells a first launch from a returning player, and `DeleteGameInSlot` removes the slot and its backup. `CreateSaveGame(slot, className)` starts a slot over with a fresh object of a save-game class; an empty class name means plain `MSaveGame`.
+
+### With C++
+
+Derive from `MSaveGame` and declare reflected fields. Every supported field (bool, the integer widths, float and double, `Vec2` to `Vec4`, `Quat`, strings, string arrays and enums by name) is written in full and read back by name. A field you add later keeps its default on an older save, and a field you remove is ignored.
+
+```cpp title="MProfileSave.h" nocompile
+#pragma once
+
+#include "Game/MSaveGame.h"
+
+#include "MProfileSave.generated.h"
+
+namespace Mowo {
+
+MCLASS()
+class MProfileSave : public MSaveGame {
+public:
+	MGENERATED_BODY()
+
+	MPROPERTY(EditAnywhere)
+	int32_t Coins = 0;
+
+	MPROPERTY(EditAnywhere)
+	std::vector<std::string> UnlockedLevels;
+};
+
+}
+```
+
+Save and load it through `SaveGameManager`:
+
+```cpp title="SaveProfile.cpp" wrap
+#include "Core/NewObject.h"
+#include "Game/MSaveGame.h"
+#include "SaveGame/SaveGame.h"
+
+using namespace Mowo;
+
+SaveGameManager& saves = SaveGameManager::Get();
+
+MSaveGame* profile = FObjectFactory::NewObject<MSaveGame>(nullptr, "Profile");
+if (saves.HasGameObject("Profile")) {
+	saves.LoadGameObjectInto("Profile", *profile);
+}
+
+profile->SetInt("Coins", profile->GetInt("Coins", 0) + 1);
+saves.SaveGameObject("Profile", *profile);
+```
+
+For nested data such as an inventory list, `GetData()` returns the object's named store as a data node you can add child nodes to. <Source symbol="MSaveGame" />
+
+### Names and players
+
+A slot name keeps letters, digits, `-` and `_`; anything else becomes `_`, and a name is cut at 64 characters, so `Profile 1` and `Profile_1` are the same slot. Progress objects are per player: they live under the player's own folder, keyed by the platform user id, or by a key you set with `SetLocalUserKey` for your own profiles. With no user (offline) they sit in the save folder itself. Files are `<name>.msavegame` with a `.bak` backup beside them.
+
+## Part 2: save the world
+
+World state is written to **numbered** slots as `.mwsave` files. Only entities that changed are recorded.
+
+<Steps>
+<Step title="Mark what should persist">
+Select an entity and add a `PersistentState` component (in the **Gameplay** category of **Add Component**). Its fields:
+
+| Field | Default | Meaning |
+| --- | --- | --- |
+| `category` | `CellBound` | `Always` is global and never evicted; `CellBound` is grouped with its streaming cell; `Session` survives streaming and travel but is never written to a save; `Never` records nothing |
+| `persistTransform` | on | Save where it is |
+| `persistComponents` | on | Save its component values |
+| `useProviders` | on | Also save state reflection cannot see, such as a door's open state or an actor's health |
+
+</Step>
+<Step title="Save">
+Call `SaveToSlot(1)` on the save library from a graph, or `SaveGameManager::Get().SaveWorldState(slot, scene)` from C++. It returns false off the authority.
+</Step>
+<Step title="Load">
+Call `LoadFromSlot(1)`, or in C++ `LoadWorldState(slot, scene)`. Reading, parsing and migrating happen on a worker thread while a loading screen shows; applying the state happens on the game thread.
+</Step>
+<Step title="Check">
+`HasSave(1)` says whether a slot exists. Play, move a crate, save, quit, play again, load slot 1: the crate is where you left it.
+</Step>
+</Steps>
+
+<Callout type="note">
+In a multiplayer session only the authority writes and loads world state. A client that saved its replicated copy would diverge from the host, so the calls refuse on a client. Keep a client's personal progress in a progress object, which every player keeps.
+</Callout>
+
+### Quest state and other systems
+
+Quest state, scanned point clouds and other system state ride in the same slot. A quest started before you saved is still started after you load; see [Quests, dialogue and subtitles](/docs/gameplay/narrative/).
+
+## Part 3: checkpoints and autosave
+
+- **Checkpoints.** Place an `ACheckpointActor` where the player should be saved. It is a trigger: when the player reaches it, it saves into the checkpoint slot (slot 91). `singleUse` (on by default) lets it save once; `ResetCheckpoint()` rearms it and `HasActivated()` asks. From a graph, `SaveCheckpoint()` and `LoadCheckpoint()` do the same by hand, for example to restart at the last checkpoint after the player dies.
+- **Autosave.** Console variable `save.AutosaveInterval` (default 300) is the number of seconds between autosaves into the autosave slot (slot 90); set it to 0 to turn autosave off. `save.AutosaveOnTravel` (default 1) saves the outgoing level before a level change, so coming back finds it as you left it.
+## Part 4: build a load screen
+
+A load screen needs a list of saves with a label and an age. All of it is cheap, because slot metadata is read without loading the save.
+
+| Call on the save library | Gives you |
+| --- | --- |
+| `GetSlotCount()` | How many numbered world saves exist |
+| `GetSlotIndexAt(i)` | The slot number of the i-th save in ascending order, or -1 past the end |
+| `GetSlotSceneName(n)` | The scene the slot was taken in, or empty if unreadable |
+| `GetSlotAgeSeconds(n)` | Seconds since it was written, or -1 if unreadable |
+
+Each slot also records a player name, timestamp, scene title, play time and an optional screenshot thumbnail; the manager's `EnumerateSlots()` returns them as `SaveSlotMetadata`. Loop `GetSlotCount()` times, call `GetSlotIndexAt`, and add a button to your list for each. The button calls `LoadFromSlot(n)`. See [UI](/docs/ui/) for building the screen.
+
+## Part 5: keep old saves working
+
+Set your schema with `SaveGameManager::Get().SetCurrentSchema(2)` once the format changes, and register a migration for each step: `RegisterMigration(1, 2, fn)`. An older save is migrated when it loads. A migration receives the document root and must only edit it, because loading runs on a worker thread. The engine's own parts of a save are versioned separately, so an engine update and a game update cannot be confused. A damaged save falls back to its backup.
+
+## Cloud saves
+
+When an online platform with cloud storage is active, `UploadSlotToCloud(slot)` and `DownloadSlotFromCloud(slot)` sync a slot, and `IsCloudAvailable()` says whether that is possible. A download refuses when the local slot is newer than the cloud copy unless you pass `overwriteNewerLocal`. See [Multiplayer](/docs/multiplayer/).
+
+## Common problems
+
+- **A value comes back as the default.** The name is spelled differently, or it holds another type. Names are exact and case-sensitive.
+- **Progress is gone after a restart.** `SaveGameToSlot` was never called, or it returned false. Check the return value.
+- **A broken crate is whole after loading.** The entity has no `PersistentState` component, or its category is `Never` or `Session`.
+- **Load does nothing in multiplayer.** You are a client. World state belongs to the host.
+- **An old save will not load.** Register a migration for each schema step. A progress object written by a newer build than the game is not read at all.
+- **Autosave is too frequent or too rare.** `save.AutosaveInterval` is in seconds.

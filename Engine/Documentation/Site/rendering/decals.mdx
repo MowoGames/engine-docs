@@ -1,0 +1,99 @@
+---
+title: Decals
+description: Project a material onto surfaces inside a box (bullet holes, grime, posters) with the Decal actor, and control what it changes and how it fades.
+order: 19
+sources:
+  - Engine/Source/Gameplay/Game/Api/Game/Components/DecalProjectorComponent.h
+  - Engine/Source/Gameplay/Game/Api/Game/MDecalComponent.h
+  - Engine/Source/Gameplay/Game/Api/Game/ADecalActor.h
+  - Engine/Source/Gameplay/Game/Api/Renderer/DecalSystem.h
+  - Engine/Source/Gameplay/SceneTypes/Api/SceneTypes/Components/MeshRendererComponent.h
+  - Engine/Source/Simulation/Particles/Api/Particles/Components/ParticleEmitterComponent.h
+verifiedAt: 37c95f4067
+---
+
+A decal is a box that paints a material onto whatever surfaces fall inside it. The box does not add geometry: the renderer reads the depth and normals already in the G-Buffer, finds which pixels lie inside the box, and rewrites their base color, normal, metallic and roughness. Because the result lands in the G-Buffer, decals are lit, shadowed and reflected like the surface under them, and they follow any mesh, terrain or skinned character the box touches.
+
+## Place a decal
+
+<Steps>
+<Step title="Make a decal material">
+Create a material and set its **Domain** to **Decal** (see [Materials](/docs/rendering/materials/#the-material-output-node)). A material with no graph uses its base color, opacity, normal map and metallic-roughness map; a graph material writes the decal outputs listed there.
+</Step>
+<Step title="Add the actor">
+In the Place Actors panel, under **Basic**, drag in **Decal**. It appears as a wireframe box in the viewport.
+</Step>
+<Step title="Set the material">
+In the Details panel, under **Decal**, set **Material Path** to your material. Nothing is drawn until a material is set.
+</Step>
+<Step title="Size and aim it">
+Move and rotate the actor, and set **Size**. The default projection is **Y Negative**, straight down the actor's local Y axis; change **Projection** for walls and ceilings.
+</Step>
+</Steps>
+
+<Screenshot id="rendering-decal-actor-details" alt="Viewport with a Decal actor selected over a concrete floor, its wireframe box visible and a cracked-concrete decal drawn inside it; Details panel open on the Decal category showing Material Path, Size, Fade Factor and Projection" caption="A Decal actor and its Details panel." />
+
+## Properties
+
+The actor's component exposes **Material Path**, **Size**, **Fade Factor** and **Projection**. The rest are fields of the `DecalProjector` entity component (category Rendering), which a game module or a prefab can add to any entity.
+
+| Property | Default | Meaning |
+|---|---|---|
+| Material Path | none | The decal material. No material, no decal. |
+| Size | 1, 1, 1 | The box's full extent in metres along each local axis. The axis the decal projects along is the depth it reaches into geometry, half on each side of the origin. |
+| Projection | Y Negative | The local axis the decal projects along: Y Negative (down), Y Positive (up), Z Negative, Z Positive, X Negative, X Positive. |
+| Fade Factor | 1 | Overall opacity multiplier, 0 to 1. |
+| Angle Fade Start | 0.7 | Cosine of the surface angle where fading begins (1 means the surface faces the projector head on). |
+| Angle Fade End | 0.3 | Cosine of the angle where the decal is fully transparent. Surfaces at a grazing angle to the projection stay clean instead of smearing. |
+| Draw Order | 0 | Lower values draw first; a higher one lands on top. |
+| Affects Base Color, Normal, Roughness, Metallic | on | Which G-Buffer channels the decal writes. A roughness-only decal can darken a wet patch without touching the color. A decal with every channel off is skipped. |
+| Layer Mask | all layers | Which camera layers see the decal: a view whose culling mask shares no bit with it skips the decal. Use it to show a decal in the gameplay view but not in a security-camera view. |
+| Lifetime | 0 | Seconds until the decal is destroyed; 0 means never. Range 0 to 600. |
+| Fade Out Time | 0.5 | Seconds at the end of the lifetime over which opacity ramps to zero. Range 0 to 60. |
+
+<Callout type="note">
+Anything spawned at runtime (bullet holes, scorch marks, blood) needs a finite lifetime, or a long match piles up draw work without bound.
+</Callout>
+
+## Keep a mesh clean
+
+Every mesh renderer has a **Receive Decals** option, on by default. Turn it off for a mesh that decals must not land on, such as a weapon model, a pickup or a held item. A decal box that crosses such a mesh leaves it untouched and still paints the surface behind it. The renderer builds a one-channel receiver mask from the meshes that opt out, so it only costs a pass when at least one mesh does.
+
+## Decals from particles
+
+An emitter whose **Render Mode** is **Decal** projects one decal per live particle. Set **Decal Material** and **Decal Depth** (default 0.5 m) on the emitter. Each particle's size is the box width, it projects down the emitter's local -Y, and its alpha is the fade, so an alpha-over-life module fades its decal. These decals write base color and normal only, and each emitter submits at most its 256 newest particles. See [Particles](/docs/gameplay/particles/).
+
+## Runtime decals and impacts
+
+Bullet impacts spawn decals through an impact table, which maps a surface type to a decal, an effect and a sound (see [Weapons and melee](/docs/gameplay/weapons-and-melee/#impacts)). Those decals come from a ring of fixed capacity: `weapon.DecalPoolCapacity` (default 64) is the most live at once, and past it the oldest is recycled, so the cost stays flat however fast the player fires. Decals you place in the level are not part of the ring and are never recycled.
+
+From C++, `FDecalPool::Spawn(position, normal, size, materialPath, lifetime)` places one that projects along `-normal`; `SetCapacity` sets the ring size, and 0 leaves it unbounded, which is what the editor uses so authoring is never truncated.
+
+## How the pass works
+
+<Flow steps={["G-Buffer", "Copy depth, normals, albedo", "Receiver mask", "Cull and sort boxes", "Draw boxes into G-Buffer", "AO and lighting"]} highlight={4} caption="Decals sit between the G-Buffer and lighting." />
+
+Each decal is a cube drawn over the G-Buffer. The shader rebuilds the world position from the depth copy, rejects pixels outside the box, applies the angle fade, and blends the material over the pre-decal values.
+
+- **Culling.** A box is skipped when its bounding sphere is outside the camera frustum or covers less than 0.2 % of the screen.
+- **Order.** Boxes sort by **Draw Order**, then by material to keep state changes low.
+- **Overlap.** Each decal blends against a copy of the G-Buffer taken before it, so a decal drawn over another would erase it. The renderer therefore groups decals into batches whose screen rectangles do not overlap, and refreshes the copy between batches. Decals that do not overlap on screen, the common case, share one batch and one copy. Stacked decals cost one extra copy each time the overlap chain breaks.
+
+<Callout type="engine">
+The renderer logs `[Decals] N drawn, M frustum-culled, K screen-area-culled` whenever those counts change, which is the quickest way to see whether a decal is being dropped.
+</Callout>
+
+## Tiers and platforms
+
+Decals run at every quality tier on desktop. On mobile they need the High tier and a device that can read the depth the render pass is still holding on chip; elsewhere they are off. See [Mobile rendering](/docs/rendering/mobile-rendering/).
+
+## Limits
+
+- A decal paints the visible surface only. It does not wrap around a corner, and two surfaces at different depths inside the box both take it.
+- Emissive and ambient occlusion outputs of a decal graph are written only when the decal's affect mask carries the Emissive and AO channels. The Decal actor and the particle path set base color, normal, metallic and roughness only.
+- Translucent surfaces are drawn after the decal pass and are not decaled.
+
+## API reference
+
+- [Game module](/docs/api/game/): `DecalProjectorComponent`, `ADecalActor`, `FDecalPool`
+- [Renderer module](/docs/api/renderer/): `DecalDrawCommand`

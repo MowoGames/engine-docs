@@ -1,0 +1,203 @@
+---
+title: Animations and data binding
+sidebarTitle: Animations and binding
+description: Where a bound value lives, how pushed and polled bindings differ, view models, converters, two-way bindings, animation timelines and state transitions.
+order: 11
+sources:
+  - Engine/Source/Gameplay/MiriGraphics/Api/MiriGraphics/FMiriGraphicsViewModel.h
+  - Engine/Source/Gameplay/MiriGraphics/Api/MiriGraphics/FMiriGraphicsConverterRegistry.h
+  - Engine/Source/Gameplay/MiriGraphics/Api/MiriGraphics/FMiriGraphicsBindingLibrary.h
+  - Engine/Source/Gameplay/MiriGraphics/Api/MiriGraphics/FMiriGraphicsAnimPlayer.h
+  - Engine/Source/Gameplay/MiriGraphics/Api/MiriGraphics/FMiriGraphicsWidgetFactory.h
+  - Engine/Source/Gameplay/MiriGraphics/Api/MiriGraphics/CMiriGraphicsScreenStack.h
+  - Engine/Source/Gameplay/MiriGraphics/Api/MiriGraphics/Statics/MUIStatics.h
+verifiedAt: 37c95f4067
+---
+
+A screen should not poll the game and the game should not reach into widgets. Mowo splits the job: gameplay writes **values** (a health number, a player name), the screen **binds** widget properties to those values, and **animations** make the result move. This page is the guide to that loop. [Game screens](/docs/ui/game-screens/) is the reference for every key; here you see how the pieces fit and which one to pick.
+
+<Flow steps={["Gameplay writes a value", "View model or published name", "Binding resolves", "Widget property changes", "Animation or transition plays"]} highlight={2} caption="Data flows one way unless a binding is marked two-way." />
+
+## Three places a value can live
+
+A `Bind` entry names a **source**. Pick the source by who owns the value and how long it lives.
+
+| Source | Spelled | Lives for | Use it for |
+| --- | --- | --- | --- |
+| Published name | `ui.title` (any name you choose) | The process | One-off values a graph pushes: a status line, a counter. |
+| Registered view model | `vm.Player.health` | Until removed | State many screens read: the player's stats, a settings model. |
+| Screen view model | `self.hp` | The screen instance | Per-screen state, so two copies of one asset hold separate values. |
+
+All three **announce their own changes**, so the screen stack applies a bound property once on the next tick instead of polling it. Anything else (`controller.<name>`, `visualscript.<Class>.<Function>`, `prompt.<Action>`, a reflection path such as `Player.Health.value`) cannot say when it changed and is read every tick. A screen with only pushed bindings does no binding work while nothing changes. See [When a binding updates](/docs/ui/game-screens/#when-a-binding-updates).
+
+### Publish a value from Visual Scripting
+
+`Set Binding Value` (text) and `Set Binding Number` (number) on the UI Library publish a name; any binding whose `source` is that exact name picks it up <Source symbol="MUIStatics::SetBindingNumber" />. They need no screen to exist yet, so a graph can write the value before the screen is pushed.
+
+For a model with several fields, use `Set View Model Text` and `Set View Model Number`. They take the model name, the field and the value, and create the model the first time a name is used <Source symbol="MUIStatics::SetViewModelNumber" />. A binding reads the same model as `vm.<Model>.<field>`.
+
+For state that belongs to one screen instance, `Push Screen On Layer` returns a handle, and `Set Screen Field Text` and `Set Screen Field Number` write that screen's own model, read in the asset as `self.<field>`. Pushing the same asset twice gives two independent sets of `self` values.
+
+### Write a view model from C++
+
+```cpp title="PlayerViewModel.cpp" wrap
+#include <MiriGraphics/FMiriGraphicsViewModel.h>
+
+std::shared_ptr<Mowo::FMiriGraphicsViewModel> player = Mowo::FMiriGraphicsViewModelRegistry::Get().Create("Player");
+
+player->BeginBatch();
+player->SetNumber("health", 72.0);
+player->SetNumber("max_health", 100.0);
+player->SetText("name", "Ada");
+player->EndBatch();
+```
+
+`Create` returns the existing model when the name is taken. A batch holds the change notifications until `EndBatch`, so a bound widget updates once for all three writes. A write that does not change the value raises nothing. `Find` and `Remove` look a model up and drop it <Source symbol="FMiriGraphicsViewModelRegistry" />.
+
+## Bind a widget
+
+A `Bindings` block on a node lists the properties to drive. The properties each class accepts are in the [Widget reference](/docs/ui/widget-reference/); the bindable names are `text`, `percent`, `value`, `checked`, `selected`, `visible`, `image`, `image_async`, `active_index`, `spinning`, `opacity`, `render_translation`, `render_scale`, `render_angle`, `color`, `progress`, `tint`, `background_color` and `fill_color`.
+
+```mdf title="HealthPanel.ui (excerpt)"
+Widget "HealthBar" {
+    class: "ProgressBar"
+    Bindings {
+        Bind {
+            property: "percent"
+            source: "vm.Player.health_ratio"
+        }
+        Bind {
+            property: "fill_color"
+            source: "vm.Player.health_ratio"
+            converter: "ramp:Danger,Warning,Success"
+        }
+    }
+}
+Widget "HealthText" {
+    class: "Text"
+    Bindings {
+        Bind {
+            property: "text"
+            format: "{vm.Player.health}/{vm.Player.max_health}"
+        }
+    }
+}
+Widget "LowHealth" {
+    class: "Image"
+    Bindings {
+        Bind {
+            property: "visible"
+            source: "vm.Player.low"
+            converter: "bool_to_visibility"
+        }
+    }
+}
+```
+
+- `format` builds one text from several sources, so a text that shows two numbers needs one binding, not two.
+- `converter` shapes the value on its way in. The built-ins are `bool_to_visibility`, `invert`, `percent` (`percent:1` keeps a decimal) and `ramp:a,b,c`, which maps a 0 to 1 value onto a colour gradient from the stops you list.
+- `mode: "tick"` reads a pushable source every tick anyway, for a value you write without going through a view model.
+
+### Add a converter
+
+A converter is a function from a value (plus the arguments after the colon) to a value. Register it once, from your game module, and every screen can name it:
+
+```cpp title="MetersConverter.cpp" wrap
+#include <MiriGraphics/FMiriGraphicsConverterRegistry.h>
+
+Mowo::FMiriGraphicsConverterRegistry::Get().Register("meters", [](const Mowo::FMiriGraphicsBindingValue& input, const std::vector<std::string>&) {
+	Mowo::FMiriGraphicsBindingValue out;
+	out.Valid = input.Valid;
+	out.Number = input.Number;
+	out.Text = std::to_string(static_cast<int>(input.Number)) + " m";
+	return out;
+});
+```
+
+A binding written `converter: "meters"` then shows `42 m`. An unknown converter name is reported when the screen builds and the value passes through unchanged <Source symbol="FMiriGraphicsConverterRegistry" />.
+
+### Two-way bindings
+
+A binding with `mode: "two_way"` on a Slider (`value`), CheckBox or ToggleSwitch (`checked`), ComboBox (`selected`) or EditableTextBox (`text`) writes the widget's change back to the source. Only a `self.` field, a registered `vm.` field and an already published name accept the write. This is how a settings slider writes straight into a view model without an event handler. A two-way binding that also has a `format` or a `converter` is read-only, and the build says so.
+
+## Animations
+
+An **animation** is a named timeline stored in the `.ui` file. Each track drives one property of one named widget: you place keys at times, give each key a value and an easing, and the stack interpolates between them. You author them in the [UI Designer's animation strip](/docs/ui/ui-designer/#animations).
+
+```mdf title="HealthPanel.ui (excerpt)"
+Animations {
+    Anim "Hit" {
+        Track {
+            target: "DamageFlash"
+            property: opacity
+            Key {
+                t: 0.0
+                v: 0.6
+            }
+            Key {
+                t: 0.4
+                v: 0.0
+                easing: cubic_out
+            }
+        }
+    }
+}
+```
+
+Three things can start a timeline:
+
+| Trigger | How |
+| --- | --- |
+| The screen mounting | `auto_play: true` on the `Anim`. |
+| A widget event | An `On` entry whose action is `PlayAnim:Hit`; `PlayAnimReverse:Hit` and `StopAnim:Hit` also exist. |
+| Gameplay | `Play Widget Anim` and `Stop Widget Anim` in Visual Scripting take the screen's asset path and the animation name; C++ calls `PlayAnimation` with `FMiriGraphicsAnimPlayParams` (`Loop`, `Reverse`, `Resume`, `OnFinished`) <Source symbol="FMiriGraphicsAnimPlayParams" />. |
+
+Every finished run reports `anim_finished` to the event sink, and an `Event` key inside a timeline reports `anim_event` with its name when the playhead crosses it. A timeline can loop (`loop: true` or `loops: N`), play back and forth (`ping_pong`), speed up (`rate`) and stagger its tracks (`stagger`). The easing names and every attribute are in [Game screens](/docs/ui/game-screens/#animations).
+
+### Animate a bound property
+
+A track writes through the same setter a binding does, so any property marked animatable can be keyed: `opacity`, `translation_x`, `translation_y`, `scale`, `rotation`, `tint` on an Image, `fill_color` on a ProgressBar, `background_color` on a Border and `material.<Parameter>` on a Border with a material brush. Avoid binding and animating the **same** property of the same widget, because both write it. Bind the data, animate a different property, or put the animation on a wrapper widget around the bound one.
+
+### State transitions
+
+A `Transitions` block plays an animation when a widget enters a state, with no event wiring and no code:
+
+```mdf
+Widget "PlayButton" {
+    class: "Button"
+    Transitions {
+        On "hover" {
+            anim: "Glow"
+            reverse_on_exit: true
+        }
+        On "focus" {
+            anim: "FocusRing"
+            reverse_on_exit: true
+        }
+    }
+}
+```
+
+`hover`, `pressed` (Button only) and `focus` are the states. A hover or pressed transition needs a named widget. With `reverse_on_exit` the animation runs backwards from where it stands, so leaving a half-played hover does not jump. See [Focus and gamepad navigation](/docs/ui/focus-and-gamepad-navigation/) for why a mouse player never sees the focus transition.
+
+### Screen transitions
+
+A `Transition` block on the root animates the whole screen in when it is pushed and out when it is popped (`push` and `pop` are `fade`, `slide_left`, `slide_up`, `scale` or one of the screen's own animations, with a `duration` and an `easing`). With **Reduced motion** on (`ui.ReducedMotion`), neither the push nor the pop animates. A screen that is leaving ignores the pointer and gamepad.
+
+<Callout type="tip">
+
+Respect reduced motion in your own animations: keep them decorative. A screen that only works because something slides in is a screen a player with motion sensitivity cannot use. See [Settings and accessibility](/docs/ui/settings-and-accessibility/).
+
+</Callout>
+
+## Check it
+
+- The Designer's **Play** mode runs bindings against sample values and starts `auto_play` animations, so you see a bar fill and a panel fade without launching the game.
+- In Play-In-Editor, the Game UI Inspector (**Tools > Debug**, <Kbd>Ctrl+Shift+U</Kbd>) prints how many bindings are pushed and polled and how many resolves and writes the last tick made. A pushed-only screen at rest should show zero resolves.
+- If a bound value never shows, check the source name for a typo first, then that the writer ran and wrote to the same name or model.
+
+## Related
+
+- [How-to: a HUD](/docs/ui/how-to-hud/) uses a view model, a bar, a text and a hit animation together.
+- [UI performance](/docs/ui/ui-performance/) for what pushed and polled bindings cost.
+- [Node reference: UI and input](/docs/visual-scripting/node-reference-ui-and-input/) for every node on `MUIStatics`.

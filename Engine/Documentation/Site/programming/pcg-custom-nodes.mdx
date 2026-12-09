@@ -1,0 +1,85 @@
+---
+title: Custom PCG nodes
+description: Add your own node types to PCG graphs from C++, or edit points from Visual Scripting with the Script Function node.
+order: 60
+sources:
+  - Engine/Source/World/PCG/Api/PCG/PcgElement.h
+  - Engine/Source/World/PCG/Api/PCG/PcgData.h
+  - Engine/Source/World/PCG/Api/PCG/PcgGraph.h
+  - Engine/Source/World/PCG/Api/PCG/MPcgPointSet.h
+verifiedAt: 044af2949
+---
+
+Every node of a [PCG graph](/docs/gameplay/pcg/) is an element in one registry. A game module adds a node type by registering an element at startup; it then appears in the graph editor's palette under its category, with its typed pins, tooltips and settings in Details, exactly like a built-in node. <Source symbol="FPcgElementRegistry" />
+
+## A node from C++
+
+Describe the node, then give the function that runs it. `FPcgFunctionElement` covers most nodes:
+
+```cpp
+#include <PCG/PcgElement.h>
+
+using namespace Mowo;
+
+static void RegisterLiftNode() {
+	FPcgNodeDef def;
+	def.type = "MyGame.Lift";          // saved in .pcg files: never rename it
+	def.label = "Lift";
+	def.category = "Point";
+	def.description = "Raises every point by Height metres";
+
+	FPcgPinDef in;
+	in.id = "in";
+	in.label = "In";
+	def.inputPins.push_back(in);       // no outputs given: the node gets one Points output, "out"
+
+	FPcgParamDef height;
+	height.id = "height";
+	height.label = "Height";
+	height.kind = EPcgParamKind::Float;
+	height.defaultValue = "1";
+	def.params.push_back(height);
+
+	FPcgElementRegistry::Get().Register(std::make_shared<FPcgFunctionElement>(def, [](FPcgElementContext& context) {
+		const FPcgPointDataPtr in = context.InputPoints("in");
+		const float lift = context.ParamFloat("height", 1.0f);
+
+		TSharedPtr<FPcgPointData> out = std::make_shared<FPcgPointData>(*in);  // shares every column
+		std::vector<Vec3>& positions = out->MutablePositions();               // copies this one only
+		context.ForChunks(out->Num(), [&](size_t, size_t begin, size_t end) {
+			for (size_t i = begin; i < end; ++i) {
+				positions[i].y += lift;
+			}
+		});
+
+		context.SetOutput("out", out);
+		return true;
+	}));
+}
+```
+
+Call `FPcgElementRegistry::Get().Unregister("MyGame.Lift")` when the module unloads.
+
+What the node can rely on and must respect:
+
+- **Data on wires is shared and read-only.** A copy of an `FPcgPointData` shares every column; the first write to a column (`MutablePositions`, `MutableDensity`, an attribute's `MutableColumn`) copies that column only. Never cast away `const` on an input.
+- **Settings** come from the context's `ParamFloat`, `ParamInt`, `ParamBool` and `ResolveParam`, with any `@name` already resolved to the graph parameter or loop variable; a value that is not a number reads as the fallback you pass.
+- **Attributes** have one type each: `Metadata().FindOrAdd(name, type, rows)` returns -1 when the name holds another type. Report that with `context.Fail("why")` and return true; the node then warns and passes its inputs through, and the rest of the graph runs. Returning false stops the whole run.
+- **Randomness** comes from `context.NodeSeed()` mixed with each point's own seed, never from the cell or the thread, so a partitioned run places the same points as a whole one.
+- **`ForChunks`** cuts the work into chunks that depend only on the point count, so per-chunk results joined in chunk order are the same on any number of threads. Write through pointers taken before the loop; do not add or remove rows inside it (use `Filter`, `Split` or `Gather`).
+- **A node that looks at neighbours** gives the distance it reads as its halo (the third argument of `FPcgFunctionElement`, or `IPcgElement::Halo`). A partitioned run feeds it points from that far past its cell.
+- **A node whose result depends on something outside its inputs and settings** (a file, the world) is not cacheable: pass `false` as the fourth argument, or override `IPcgElement::IsCacheable` and `AppendKey` to add that input to the cache key.
+
+For full control (several outputs, a sampler that makes points from its region, extra cache-key inputs) derive from `IPcgElement` directly. <Source symbol="IPcgElement" />
+
+## Editing points from Visual Scripting
+
+The **Script Function** node calls a function that takes a PCG point set and returns nothing. Set its Class to the class that declares the function and Function to its name. The function must take exactly one object (the point set) and return nothing; a static function is called as is, any other on the class default object. It is found by name on the class and its parents, so it must be a reflected `MFUNCTION`: a function that exists only inside a Visual Scripting graph is not reachable. To write the body in Visual Scripting, declare the function in C++ as a [script event](/docs/programming/script-events/), fill it in from a Visual Scripting class parented to that class, and set Class to the Visual Scripting class: its default object carries the script, so the event runs the override. The declaring class can be any `MCLASS`; a plain object class is the usual choice, since the default object is never placed in a level. In either language `MPcgPointSet` exposes `Num`, `GetPosition`/`SetPosition`, `GetDensity`/`SetDensity`, `GetScale`/`SetScale`, `GetYaw`/`SetYaw`, `GetFloat`/`SetFloat`, `GetString`/`SetString`, `AddPoint` and `RemovePoint` as ordinary nodes. Whatever the function leaves in the set is the node's output. The set also says whom the run is for: `GetVolumeName` (the volume's entity name), `GetVolumeCenter`, `GetVolumeExtents`, `GetVolumeSeed` and `GetWorld` (the level's world). In the graph editor's preview on test ground the name is empty and the world is null. <Source symbol="MPcgPointSet" />
+
+A graph with a Script Function node runs on the game thread, never on a worker: a partitioned volume runs its cells one after another, and the graph editor's preview and Dry Run wait for it. Its result is recomputed on every run unless **Cacheable** is on; leave it off when the function reads the volume or the world.
+
+## Related
+
+- [PCG nodes](/docs/gameplay/pcg-nodes/)
+- [Procedural content (PCG)](/docs/gameplay/pcg/)
+- [Game modules](/docs/programming/game-module/)

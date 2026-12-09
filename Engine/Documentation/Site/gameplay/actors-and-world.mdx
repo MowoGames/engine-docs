@@ -21,7 +21,7 @@ sources:
   - Engine/Source/Gameplay/Game/Api/Game/PlaceableActorRegistry.h
   - Engine/Source/Gameplay/Game/Api/Game/FActorTemplateRegistry.h
   - Engine/Source/Core/Core/Api/Core/TSubclassOf.h
-verifiedAt: 6967790a0
+verifiedAt: cd1c0e330
 ---
 
 An actor (`AActor`) is a gameplay object you can place in a scene or spawn at runtime. It owns a tree of components, has a transform, and goes through a fixed lifecycle. A world (`MWorld`) holds the actors of one scene, drives that lifecycle and ticks them every frame. <Source symbol="MWorld" />
@@ -30,20 +30,22 @@ An actor (`AActor`) is a gameplay object you can place in a scene or spawn at ru
 
 Registering an actor and starting play are two separate steps. Registration happens when you spawn an actor or when a scene loads. It creates the backing ECS entity and lets components publish their state, so a placed actor is visible and selectable in the editor without playing. `BeginPlay` only runs when the world begins play. <Source symbol="AActor" />
 
-<Flow steps={["SpawnActor or scene load", "Backing entity created", "OnConstruct", "RegisterComponents", "BeginPlay", "Tick (every frame)", "EndPlay"]} highlight={4} caption="Registration makes an actor visible in the editor. BeginPlay, Tick and EndPlay only run while the world is playing." />
+<Flow steps={["SpawnActor or scene load", "Backing entity created", "OnConstruct", "RegisterComponents", "PostInitializeComponents", "BeginPlay", "Tick (every frame)", "EndPlay", "UnregisterComponents"]} highlight={5} caption="Registration makes an actor visible in the editor. BeginPlay, Tick and EndPlay only run while the world is playing." />
 
 | Stage | When it runs | Put here |
 | --- | --- | --- |
 | `OnConstruct()` | After the backing entity exists, before `BeginPlay`. The editor runs it again after an edit to the actor, see [Construction in the editor](#construction-in-the-editor). | State derived from properties. Keep it idempotent. <Source symbol="AActor" /> |
 | `RegisterComponents()` | At registration, including scene load | Nothing gameplay-related. The default calls `OnRegister` on every component. |
+| `PostInitializeComponents()` | Once per registration, after every component's `OnRegister` and before `BeginPlay`; in the editor too | Wiring components to each other: caching the movement component, finding a muzzle socket. Not re-run when an edit re-runs construction. |
 | `BeginPlay()` | Once per play session, when the world begins play, or during registration if the world is already playing | Gameplay startup |
 | `Tick(float)` | Every frame while playing (unless paced or disabled) | Per-frame logic |
 | `EndPlay()` | When the actor leaves the world | Teardown |
+| `UnregisterComponents()` | After `EndPlay` when the actor is destroyed or moved to another world, while its entity still exists | Nothing gameplay-related. The default calls `OnUnregister` on every component, in reverse order. |
 
 Each actor begins play at most once per play session. A Play, Stop, Play cycle in the editor runs `BeginPlay` exactly once per cycle. <Source symbol="MWorld" />
 
 <Callout type="warning">
-When you override `RegisterComponents`, `BeginPlay`, `Tick` or `EndPlay`, call the base class version. The defaults are what forward the call to your components. <Source symbol="AActor" />
+When you override `RegisterComponents`, `UnregisterComponents`, `BeginPlay`, `Tick` or `EndPlay`, call the base class version. The defaults are what forward the call to your components. <Source symbol="AActor" />
 </Callout>
 
 ## Write an actor
@@ -115,6 +117,7 @@ A few things to note:
 - `CreateDefaultSubobject<T>(name)` constructs a component, names it and adds it to the actor. Use it in constructors. <Source symbol="AActor" />
 - The actor's transform is its root scene component's transform. `SetLocation`, `SetRotation` and `GetActorTransform` read and write that root. <Source symbol="AActor" />
 - Attaching a scene component to another makes its transform relative to the parent. <Source symbol="MSceneComponent" />
+- `AttachTo` keeps the child's local transform, so the child moves to that offset from its new parent. `AttachToComponentWithRules(parent, rules, socket)` picks, separately for location, rotation and scale, `KeepRelative`, `KeepWorld` (the child stays where it is) or `SnapToTarget` (the child lands on the parent or socket). `DetachFromComponent(EDetachmentRule::KeepWorld)` leaves a dropped object where it was. In Visual Scripting the same choices are on **Attach Actor With Rules** and **Detach Actor With Rule**. <Source symbol="MSceneComponent" />
 - `m_Panel` is held in a `TObjectPtr` inside an `MPROPERTY`, which keeps the reference visible to the garbage collector. See [Objects and garbage collection](/docs/gameplay/objects-and-gc/).
 - Keep one reflected class per header and name the file after the class. The header tool reports a reflected type whose name does not match the header as an error.
 
@@ -132,7 +135,7 @@ Fields of the engine's own ECS-backed components (lights, meshes, cameras and th
 
 ```cpp title="SpawnLamp.cpp"
 #include "Core/FName.h"
-#include "Core/MClassRegistry.h"
+#include "Core/ReflectionLookup.h"
 #include "Game/APointLightActor.h"
 #include "Game/MWorld.h"
 #include "Math/Vec3.h"
@@ -147,7 +150,7 @@ static void SpawnLamps(Mowo::MWorld* world) {
 	Mowo::FActorSpawnTransform where;
 	where.Location = Mowo::Vec3(4.0f, 3.0f, 0.0f);
 
-	Mowo::MClass* cls = Mowo::MClassRegistry::Get().FindByName(Mowo::FName("APointLightActor"));
+	Mowo::MClass* cls = Mowo::FReflectionLookup::Class(Mowo::FReflectionKey::FromText("APointLightActor"));
 	Mowo::AActor* second = world->SpawnActorByClass(cls, {}, &where);
 
 	if (second) {
@@ -173,7 +176,7 @@ Do not keep a raw `AActor*` across frames. Store the `TWeakObjectPtr` that `Spaw
 
 ### Class defaults
 
-Every reflected class has a class default object (CDO). `SpawnActorByClass` copies the CDO's reflected values onto the new actor, and the scene writer saves only the properties that differ from it. Raising a default in C++ therefore reaches every placed instance that never overrode that field. <Source symbol="MObject" /> Only value properties take part in this; pointers and containers are rebuilt by constructors and `BeginPlay`.
+Every reflected class has a class default object (CDO). `SpawnActor<T>()` with no constructor arguments and `SpawnActorByClass` both copy the CDO's reflected values onto the new actor after its constructor ran, components included, and the scene writer saves only the properties that differ from it. Raising a default in C++ therefore reaches every placed instance that never overrode that field. <Source symbol="MObject" /> The actor keeps the components its constructor made and its `MOWO_RUNTIME_ONLY` fields, references are copied only when they name another placed actor, and `BeginPlay` runs after the copy, so what it sets wins. An actor spawned with constructor arguments keeps what its constructor set.
 
 ## Control ticking
 
@@ -194,8 +197,19 @@ Set these in the constructor:
 | `primaryTickGroup` | Which group the actor ticks in |
 | `canEverTick = false` | The actor never enters the tick schedule. Use it for static scenery. <Source symbol="AActor" /> |
 | `tickInterval` | Seconds between ticks. `Tick` receives the accumulated delta, so integrating code stays correct. <Source symbol="AActor" /> |
+| `SetSignificanceTickScaling(true)` | Opt in to widening the interval by the actor's significance bucket (see below). |
 | `CustomTimeDilation` | Per-actor multiplier on top of the world's time dilation. 0 freezes the actor. |
 | `AddTickPrerequisite(other)` | Tick after `other` within the same group. Cycles fall back to registration order. <Source symbol="AActor" /> |
+
+### When the schedule changes
+
+The world keeps one tick schedule per group and rebuilds it only when something changes it: an actor spawns or is destroyed, a component is added or removed, or one of the tick settings changes through its setter. A world that nobody touches rebuilds nothing, so a level full of idle scenery costs no schedule work per frame. Actors with a `tickInterval` sit in a heap ordered by their next due time and are only visited on the frames they fire; the others are walked in registration order, with the due interval actors merged into their place.
+
+Once an actor is in a world, change its tick settings through the setters, which mark the schedule dirty: `SetCanEverTick`, `SetPrimaryTickGroup`, `SetTickOnAnyThread`, `SetTickInterval` and, on a component, `SetTickGroupOverride`. Plain assignment is fine in a constructor, before the actor is scheduled. A field written directly on a live actor is not seen until something else dirties the schedule. Set the `a.TickListVerify` console variable to 1 to have every group rebuild the schedule and compare it with the live one: a mismatch is logged and repaired, which finds the stray write. `World.TickListRebuilds` in the stats shows how many rebuilds a frame performed; an idle world shows none. <Source symbol="AActor" /> <Source symbol="MWorld" />
+
+### Tick less when the actor matters less
+
+`SetSignificanceTickScaling(true)` lets the AI significance system slow an actor down. An actor with a `SignificanceComponent` is scored by distance and view; at a mid or low score its tick interval widens to `ai.SignificanceTickMidInterval` or `ai.SignificanceTickLowInterval` seconds, never below its own `tickInterval`, and returns to its own pace when the score rises. The score thresholds are the same ones animation, behavior trees and perception use.
 
 ### Tick in the editor
 
@@ -243,7 +257,7 @@ Editing `OnConstruct` to take longer than a few milliseconds shows up as a stutt
 
 ## World time, pause and timers
 
-The world presents the engine's frame clock rather than owning one. Use `GetTimeSeconds()`, `GetDeltaSeconds()`, `SetPaused()` and `SetTimeDilation()` for global time. `SetWorldPaused()` and `SetWorldTimeDilation()` add a second, per-world axis; a paused world fires no timers and ticks no actors. <Source symbol="MWorld" />
+The world presents the engine's frame clock rather than owning one. Use `GetTimeSeconds()`, `GetDeltaSeconds()`, `SetPaused()` and `SetTimeDilation()` for global time. `SetWorldPaused()` and `SetWorldTimeDilation()` add a second, per-world axis; a paused world fires no timers and ticks no actors. An actor with `tickEvenWhenPaused` keeps ticking through the global pause (`SetPaused`) with the real frame delta, for pause-menu actors and cinematics; it does not tick in a world paused with `SetWorldPaused`. <Source symbol="MWorld" />
 
 Timers set through `GetTimerManager()` belong to the world and die with it, so they cannot fire into a torn-down actor. <Source symbol="MWorld" />
 
@@ -274,9 +288,15 @@ Actors carry hierarchical gameplay tags such as `Damage.Physical.Slash`. `HasTag
 
 ## Transforms and hierarchy
 
-On the ECS side, every entity's position lives in a `TransformComponent`. Its rotation is stored in radians and edited in degrees, and there is no dirty flag: the transform system compares against the last values it saw. <Source symbol="TransformComponent" /> The world copies each actor's root transform into its entity every frame, so you normally never touch this component for actor-based code.
+On the ECS side, every entity's position lives in a `TransformComponent`. Its rotation is stored in radians and edited in degrees, and there is no dirty flag: the transform system compares against the last values it saw. <Source symbol="TransformComponent" /> Setting an actor's location, rotation or scale writes the same value into its entity's `TransformComponent` in that call (for a root that is not attached to another component), so ECS code reads the new pose in the same frame; the world still syncs attached roots and picks up physics-written poses once a frame. You normally never touch this component for actor-based code.
 
 Parenting between entities uses a linked-list `RelationshipComponent`. Never edit its links directly. Use the static functions on `HierarchyHelpers`: `SetParent`, `RemoveParent`, `IsAncestorOf`, `GetChildren` and `ForEachDescendant`. <Source symbol="HierarchyHelpers" />
+
+Two more relations sit beside the parent link. `FOwnedByComponent` says who is responsible for an entity (a projectile and its shooter) and `FAttachedToComponent` says what it follows (a marker and the thing it labels); neither moves a transform. `FRelations` sets and reads them and answers "what does this entity own" and "what is attached to this one". A component type can also declare components it needs: `FComponentRequirements::Require<Health, Damageable>()` makes every add of `Health` add a default `Damageable` too, unless the entity already has one.
+
+## Keep far things as entities
+
+A crowd member or a prop does not need an actor while nobody is near it. Give an entity a `TransformComponent` and an `FActorFacadeComponent` that names an actor class, spawn radius and despawn radius. The world's `MActorFacadeSubsystem` watches the viewers: inside the spawn radius a pooled actor is put on the entity, past the despawn radius it goes back to the pool. The entity id and every component on it never change, so references to it stay valid. Use `MWorld::FindActorByEntity`; a null result means the thing is far. <Source symbol="MActorFacadeSubsystem" />
 
 ## Pool short-lived actors
 
@@ -284,14 +304,14 @@ Spawning and destroying hundreds of projectiles or impact markers costs entity c
 
 ```cpp title="ImpactMarkers.cpp" wrap
 #include "Core/FName.h"
-#include "Core/MClassRegistry.h"
+#include "Core/ReflectionLookup.h"
 #include "Game/MWorld.h"
 #include "Gameplay/ActorPool.h"
 #include "Math/Vec3.h"
 
 Mowo::MWorld* world = nullptr;
 Mowo::FActorPool pool;
-pool.Initialize(world, Mowo::MClassRegistry::Get().FindByName(Mowo::FName("ADecalActor")), 32);
+pool.Initialize(world, Mowo::FReflectionLookup::Class(Mowo::FReflectionKey::FromText("ADecalActor")), 32);
 
 Mowo::AActor* marker = pool.Acquire();
 marker->SetLocation(Mowo::Vec3(1.0f, 0.0f, 2.0f));
@@ -344,7 +364,9 @@ Entity "Door" {
 
 ## Change levels
 
-`MGameplayStatics::TravelToScene(path)` loads another scene and tears the current one down. Every actor in the current scene is destroyed, so finish cleanup first. <Source symbol="MGameplayStatics" /> Under it, `FTravelManager::RequestTravel` queues the change for the host to apply at a safe point. `FTravelOptions::CarryPlayerState` carries the player's health and movement mode into the new scene. <Source symbol="FTravelManager" /> To keep data across levels, store it on the game instance; see [Gameplay framework](/docs/gameplay/gameplay-framework/).
+`MGameplayStatics::TravelToScene(path)` loads another scene and tears the current one down. Every actor in the current scene is destroyed, so finish cleanup first. <Source symbol="MGameplayStatics" /> Under it, `FTravelManager::RequestTravel` queues the change for the host to apply at a safe point. `FTravelOptions::CarryPlayerState` carries the player's health and movement mode into the new scene, and `CarryActorTags` / `CarryActorClasses` name further actors that are respawned in the destination from their saved property values (`AGameMode::GetSeamlessTravelActors` adds more). <Source symbol="FTravelManager" />
+
+The destination loads before the old scene is unloaded, so a level that fails to load leaves the player where they were; the runtime host then tries the start scene and logs the fallback. For a level too big to hold beside the old one, use **seamless travel**: `MGameplayStatics::SeamlessTravelToScene(path, transitionScene)` (or `travel.Seamless` 1 with `travel.TransitionScene` for every travel). The old scene unloads first, the small transition scene runs for a frame while the destination loads, and the player controller, the player state and the listed actors come through with their saved values. In a session the host tells each client to travel and every machine runs the same two steps; connections stay up and rebind to the new world when the second step finishes. Seamless travel carries property values, not object identity: the destination's own controller and player state receive the old ones' plain values, and object references (the controller's pawn) are made by the destination's game mode. To keep data across levels, store it on the game instance; see [Gameplay framework](/docs/gameplay/gameplay-framework/).
 
 ## Related
 

@@ -1,0 +1,81 @@
+---
+title: Versioning and upgrading content
+sidebarTitle: Versioning and upgrade
+description: How asset files and projects carry versions, what the engine migrates on open, and which mbt commands upgrade or check a project after an engine update.
+order: 21
+sources:
+  - Engine/Source/Core/Core/Api/Core/AssetFormatVersions.h
+  - Engine/Source/Gameplay/AssetSystem/Api/AssetSystem/AssetPackageMigration.h
+  - Engine/Source/Assets/Project/Api/Project/EngineRegistry.h
+  - Engine/Config/ProjectMigrations.json
+verifiedAt: f3752fb553
+---
+
+Content outlives engine versions. A project made last year has to open on this year's engine, and a file saved by a newer engine must not be silently damaged by an older one. This page explains where versions live, what happens to old files when you open a project, and the commands you run after updating the engine.
+
+## Where versions live
+
+Three different versions are in play, and they move independently.
+
+| Version | Where | What it says |
+|---|---|---|
+| Engine version | `project.engineVersion` in the `.mproject` | The engine the project was last saved with. `mbt upgrade-project` compares it with the engine you run. |
+| Asset format | `project.assetFormat` in the `.mproject` | Whether the project keeps its text assets in [packages](/docs/content-pipeline/asset-formats/). At format 2 every open migrates legacy files that arrived since (a merge, a copy from another project). |
+| File version | Inside each asset | A binary package lists per-subsystem versions in its summary; a text package keeps `schema_version` in its payload root and mirrors it into the summary. |
+
+File versions are **additive**. A reader accepts every version from 1 up to its own and never rejects a file for being older. A newer file than the engine understands is reported, not guessed at: `mbt asset verify` lists "versions newer than this engine", and a baked probe volume or lightmap from a newer engine fails to load with a message saying so. The one list of the version each text asset type is written at is `Core/AssetFormatVersions.h`.
+
+<Callout type="warning">
+Do not open a project with an older engine than the one that last saved it. Files may carry data the older engine does not read, and saving from there drops it. `mbt upgrade-project` refuses to run when the project's `engineVersion` is newer than the engine and tells you to open it with that engine or newer.
+</Callout>
+
+## What happens on open
+
+When you open a project the editor checks `Assets/` for files an older engine wrote and fixes them in place, without a command:
+
+- **Legacy extensions are renamed.** Each file spelled the way an older engine wrote it moves to its type's own extension: `.mdfmat` becomes `.mat` (or `.matinst` when it has a parent), `.mtheme` becomes `.theme`, a generic `.masset` or `.mdf` package takes the extension of the class in its summary, and a level becomes `.mmap`. The content is untouched. The sidecar moves with the file and keeps its UUID, a material's generated shader sidecars follow it, quoted references under `Assets/` are rewritten, and every old path gets a redirect in `Config/Redirects.ini`. See [Redirectors](/docs/content-pipeline/redirectors/).
+- **Text assets are wrapped into packages** (projects at asset format 2). Materials, prefabs, Visual Scripting graphs, UI files and every other text asset type that does not start with a summary are wrapped in place under their own extension. A level becomes a World package plus one `.actor` file per actor under `__ExternalActors__/<Level>/`.
+
+Each file keeps the UUID its `.mdfmeta` sidecar held, so references by id survive, and path references survive through the redirects. A file a conversion replaces is moved, never deleted, to `.Mowo/Saved/MigratedSources/` at the same relative path. A rename that would land on an existing file is skipped and reported.
+
+The check is cheap on later opens: a clean walk records every `Assets/` directory's modification time, and the next open that finds each unchanged answers from that record without reading a file. A legacy file that arrives later (a merge, a copy, a checkout) changes its directory's time, so it still migrates on the next open.
+
+<Callout type="note">
+Commit the redirects and the migrated files together. A teammate who opens the project on an older checkout would otherwise see the new names without the redirect that explains them.
+</Callout>
+
+## After an engine update
+
+<Steps>
+<Step title="Upgrade the project settings">
+From a terminal run `mbt upgrade-project --project <Game>.mproject`. It applies the engine's per-version migration list for every version between the one the project was saved with and this engine, in order, so a project that skips several versions gets every intermediate step. Each file a step touches, and the `.mproject`, is copied first to `.Mowo/Saved/UpgradeBackups/<yyyyMMdd-HHmmss>/`. The last line names that folder. When nothing is pending it prints that the project is already on this engine.
+</Step>
+<Step title="Preview first when unsure">
+Add `--dry-run` to print every change and write nothing. Each migration prints as `<version>: <description>` followed by one line per step, for example "rename a to b in a JSON file", "add a key when absent", "remove a key", "rename an ini key", "delete a file" or "rename a file". A step whose file does not exist is listed as skipped.
+</Step>
+<Step title="Convert the content">
+If the project predates asset packages, run `mbt asset migrate <project>`. Add `--report-only` to see the plan, and `--source-art` to also move texture, model and sound sources from `Assets/` to `SourceArt/` and import each into a package where it was. Sources keep their ids, the old path redirects to the package, and a `.gltf` or `.obj` moves together with the buffers and images it names (one that names a file outside `Assets/` stays and is listed as skipped). Mesh and clip settings sidecars (`.mmeshmeta`, `.manimmeta`) become part of their package and move to `.Mowo/Saved/MigratedSources/`.
+</Step>
+<Step title="Resave and verify">
+`mbt asset resave <project>` rewrites text assets and levels in the current formats, refreshing import tables and version mirrors, and `mbt asset verify <project>` parses every asset and reports corrupt files, unresolved references, versions newer than this engine and orphan actor files. `--strict` also fails on warnings and stale assets, so it can gate a build. Both are described in [Content verbs](/docs/build-tool/verb-reference-content/).
+</Step>
+<Step title="Commit">
+Review the diff, then commit the changed files with the redirects. `upgrade-project` stamps the new `project.engineVersion` into the `.mproject`.
+</Step>
+</Steps>
+
+<Callout type="tip">
+The migration list ships with the engine in `Engine/Config/ProjectMigrations.json`. It is empty in a release that changed nothing a project must follow, in which case `mbt upgrade-project` only stamps the new version.
+</Callout>
+
+## Reimporting after a format change
+
+Packages record the source file and the options they were imported with. When a cooked or imported format gains a field (a new mesh version, for example), older packages still load; the renderer or loader fills what the old file lacks. To pick up the new data, reimport: right-click the package in the Asset Browser and choose **Reimport**. See [Importing assets](/docs/content-pipeline/importing/).
+
+Cooked archives are different: they are rebuilt, not upgraded. After an engine update, cook and package again. See [Cooking](/docs/content-pipeline/cooking/).
+
+## Related
+
+- [Updating the engine](/docs/getting-started/updating-the-engine/) for installing a new version, and the 1.4 to 1.5 signing change.
+- [Asset formats](/docs/content-pipeline/asset-formats/) for what a package holds.
+- [Sidecars and UUIDs](/docs/content-pipeline/sidecars-and-uuids/) and [Redirectors](/docs/content-pipeline/redirectors/) for how ids and paths survive a move.

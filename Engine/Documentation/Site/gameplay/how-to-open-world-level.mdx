@@ -1,0 +1,114 @@
+---
+title: How to build an open-world level
+description: "Step by step: a large terrain, streamable actors, a generated sector manifest, streaming sources, radii and budgets, and how to test that the world streams."
+order: 59
+sources:
+  - Engine/Source/Gameplay/Game/Api/Game/Components/StreamableComponent.h
+  - Engine/Source/Gameplay/Game/Api/Game/Components/StreamingSourceComponent.h
+  - Engine/Source/Gameplay/Game/Api/Streaming/StreamingManager.h
+verifiedAt: 37c95f4067
+---
+
+An open-world level is one that is too big to keep loaded: you split it into grid cells, and the game loads the cells near the player and releases the rest. This page walks the whole path in the editor, from an empty level to a level you can fly across while cells load and unload. The concepts are in [Mowo World Cells (MWC)](/docs/technology/world-cells/) and [Large scenes](/docs/rendering/large-scenes/); the tools are listed in [World building](/docs/editor/world-building/).
+
+<Flow steps={["Terrain and props", "Mark Streamable", "Generate streaming", "Preview", "Tune radii", "Play"]} highlight={2} caption="From an empty level to a streaming one." />
+
+## 1. Block out the ground
+
+<Steps>
+<Step title="Create the level">
+Choose **File > New Scene** and save it. Streaming writes a manifest next to the level file, so the level must be saved before the next steps.
+</Step>
+<Step title="Add a landscape">
+Switch to **Land** on the mode rail. With no terrain in the level the Sculpt tab offers **New landscape...**. In the dialog choose the layout (section size, sections per component and component count), set **Location** and the X/Y and Z scale, then press **Create**. **Fill world** picks the component count that spans every actor already in the level. See [Landscape](/docs/editor/landscape/) for sculpting and layers.
+</Step>
+<Step title="Fill it">
+Place buildings, rocks and props from **Place actors**, paint [foliage](/docs/editor/procedural-foliage/) with the Foliage mode and add [water bodies](/docs/editor/water-bodies/) where you need them. Bake [navigation](/docs/gameplay/navigation/) last, once the geometry stops moving.
+</Step>
+</Steps>
+
+## 2. Mark what streams
+
+Only actors that carry the **Streamable** component are bucketed into cells. Everything else (the sun, the sky, managers, the player start) has no such component and always stays loaded.
+
+<Steps>
+<Step title="Add the component">
+Select a top-level actor, choose **Add Component** and add **Streamable** (category Gameplay). Do this for every top-level actor that should stream; the build counts these roots.
+</Step>
+<Step title="Optional: Layer and Grid">
+The component has three fields. **Enabled** (default on) takes the actor out of the build when off. **Layer** names a [data layer](/docs/editor/world-building/#data-layers): empty is the base layer, always spawned with its cell; a named layer spawns only while the game has switched it on. **Grid** names a runtime grid declared in the manifest, with its own cell size and radii; empty is the default grid.
+</Step>
+</Steps>
+
+## 3. Generate the manifest
+
+<Steps>
+<Step title="Open World Partition">
+Choose **Window > Level > World Partition**. A level with no manifest shows "No sector manifest" and counts the streamable root actors it found, for example "412 streamable root entities in this level".
+</Step>
+<Step title="Generate streaming">
+Press **Generate streaming**. It buckets every streamable actor into grid cells and writes a `.sectors` file beside the level. The cook can be cancelled; when it is, the previous manifest is kept. The panel then shows the cell map.
+</Step>
+<Step title="Read the map">
+Select a cell on the map or in the **Cells** list below it: the detail shows its actors, memory estimate, data layers, size, state and whether it is always loaded. The same selection appears in the level viewport's **World Builder** mode.
+</Step>
+</Steps>
+
+<Screenshot id="gameplay-open-world-partition-panel" alt="The World Partition document tab for an open-world level after Generate streaming: the cell map with the grid, loaded cells highlighted around the camera marker, one cell selected, and the Cells list with state, memory and size columns." caption="The cell map after generating streaming." />
+
+After editing streamable actors press **Rebuild dirty**: it rebuilds only the cells your edits touched.
+
+## 4. Preview streaming in the editor
+
+Press **Start streaming preview**. The preview drives the real cell state machine from the editor camera: fly the viewport across the level and watch cells turn from unloaded to loaded around it. The preview only changes cell states; it does not spawn or unload anything in the editor. **Load cell** and **Unload** act on the selected cell, and **Simulate from here** walks the preview's source to the selected cell.
+
+Pin cells that must always be there (a spawn town, a boss arena) by marking them **Always loaded**; the setting persists in the manifest.
+
+## 5. Choose streaming sources
+
+A cell loads when any streaming source is near it and unloads only when every source is far from it. The sources are:
+
+- the main camera and every split-screen player's camera;
+- every enabled **Streaming Source** component. A player's pawn gets one automatically, on a dedicated server too;
+- any source that Visual Scripting adds with `Add Streaming Source` (or `StreamingManager` in C++), for a point with no actor such as a cutscene's next camera position.
+
+The **Streaming Source** component has **Enabled** (on), **Radius Scale** (1.0, range 0.05 to 4), **Priority** (0) and **Predictive** (on). Use Radius Scale to give a fast vehicle or a flying camera a larger or smaller footprint than a walking player. Priority orders loading when the budget is short and never changes what ends up loaded. Predictive (on) lets [Mowo Predictive Streaming](/docs/technology/predictive-streaming/) request the world ahead of a moving source early and give up cells behind it sooner; turn it off for a camera that cuts rather than travels.
+
+## 6. Tune radii and budgets
+
+Open **Project Settings** and go to **Engine > World Partition**. The **Sector streaming** group holds the values the manifest streams with (distances in world units):
+
+| Setting | Variable | Default | Meaning |
+|---|---|---|---|
+| Load Radius | `streaming.load_radius` | 512 | A cell within this distance of any source queues its load |
+| Keep-Alive Radius | `streaming.keep_alive_radius` | 768 | A resident cell stays inside this distance |
+| Unload Radius | `streaming.unload_radius` | 1024 | Past this distance from every source a cell is released |
+| Unload Grace | `streaming.unload_grace_frames` | 0 | Frames a cell may sit past the unload radius before release; 0 releases at once |
+| Concurrent Loads | `streaming.max_concurrent_loads` | 4 | Loads dispatched at once, nearest first |
+| Memory Budget | `streaming.memory_budget_mb` | 0 | Ceiling on asset bytes resident cells hold; 0 means none. Over it the queue stops rather than evicting |
+| GPU Memory Budget | `streaming.gpu_memory_budget_mb` | 0 | The same for GPU bytes |
+
+The three radii must stay in order: load smaller than keep-alive smaller than unload. The gap between them is what stops a cell from loading and unloading as a player walks along its edge. The page also holds the origin rebasing values (`cvars.wp.RebaseDistance` 8192 and `cvars.wp.RebaseGrid` 1024) that keep coordinates precise far from the origin. The `streaming.budgets` console command prints the texture pool, mesh pool and resident-asset budgets in force.
+
+Raise Unload Grace when a source can vanish for a moment (respawn, camera cut) so the world is not torn down and streamed straight back.
+
+## 7. Play it
+
+<Steps>
+<Step title="Press Play">
+Walk or drive away from the start; cells unload behind you and load ahead.
+</Step>
+<Step title="Check persistence">
+Entities you destroy or change in a cell are kept by the world-state journal across unload and reload (`world.Persistence`, default 1). Turn it off with `world.Persistence 0` to check that a level also works without it.
+</Step>
+</Steps>
+
+## Common problems
+
+| Symptom | Likely cause |
+|---|---|
+| **Generate streaming** counts 0 streamable entities | No actor carries **Streamable**; add it to each top-level actor |
+| Props pop in at the horizon | Load radius is too small for the cell size, or the load budget is short; raise Load Radius or Concurrent Loads |
+| A cell never loads | Its actors sit on a data layer that is not active; or a memory budget is stopping the queue |
+| Hitches when flying fast | Many cells are released at once; `streaming.max_unloads_per_frame` in `Config/Engine.ini` (default 4) spreads releases |
+| A whole area vanishes when the player respawns | Unload Grace is 0 and no other source holds the area |

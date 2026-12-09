@@ -21,6 +21,7 @@ sources:
   - Engine/Source/Audio/Audio/Api/Audio/AudioParameters.h
   - Engine/Source/Audio/Audio/Api/Audio/AudioDebug.h
   - Engine/Source/Audio/Audio/Api/Audio/AudioSpatialization.h
+  - Engine/Source/Audio/Audio/Api/Audio/HrtfSpatializer.h
   - Engine/Source/Audio/Audio/Api/Audio/SoundClass.h
   - Engine/Source/Audio/Audio/Api/Audio/SoundCue.h
   - Engine/Source/Audio/Audio/Api/Audio/SoundCueAsset.h
@@ -33,7 +34,11 @@ sources:
   - Engine/Source/Gameplay/Game/Api/Game/AAmbientSoundActor.h
   - Engine/Source/Gameplay/Game/Api/Game/Components/FootstepComponent.h
   - Engine/Source/Gameplay/Game/Api/Audio/FootstepSystem.h
-verifiedAt: 6967790a0
+  - Engine/Source/Audio/Audio/Api/Audio/AudioOfflineRender.h
+  - Engine/Source/Audio/Audio/Api/Audio/AudioQuantization.h
+  - Engine/Source/Audio/Audio/Api/Audio/Ambisonics.h
+  - Engine/Source/Audio/Audio/Api/Audio/Components/AmbisonicBedComponent.h
+verifiedAt: bf292d205c
 ---
 
 Mowo's audio runs on [miniaudio](https://miniaud.io/). An audio engine owns the output device and a tree of submixes; sound sources play clips into it; and an `AudioSource` ECS component, wrapped by `MAudioComponent` on actors, brings sound into a scene. Source files can be WAV, MP3, FLAC, Ogg Vorbis or Opus; they import as `.sound` assets.
@@ -121,13 +126,15 @@ A one-shot that every nearby player should hear (a door slam, a shot) travels as
 
 ### Load behaviour and the stream cache
 
-A sound asset's import sidecar can set `load_behavior`: `on_demand` (the default, decoded when a source plays it and dropped with the last source), `on_level_load` (decoded when the level that lists it loads, released when that level ends), `retain` (decoded on first play and kept until the budget needs the room) or `prime` (decoded up front and never evicted). `FAudioStreamCache` holds them under a byte budget (`SetBudgetBytes`, 0 for none), evicting the least recently used Retain or level clip first, and counts hits, misses and evictions. `Preload`, `BeginLevel` and `EndLevel` drive it from code. <Source symbol="FAudioStreamCache" />
+A sound asset's import sidecar can set `load_behavior`: `on_demand` (the default, decoded when a source plays it and dropped with the last source), `on_level_load` (decoded when the level that lists it loads, released when that level ends), `retain` (decoded on first play and kept until the budget needs the room) or `prime` (decoded up front and never evicted). `FAudioStreamCache` holds them under a byte budget (`SetBudgetBytes`, 0 for none), evicting the least recently used Retain or level clip first, and counts hits, misses and evictions. `Preload`, `BeginLevel` and `EndLevel` drive it from code. The behaviours work on cooked clips (a `.maudio` or Sound package in a packaged build) as well as source files: the decoded samples of a cooked clip live in one shared buffer (`FDecodedClipStore`), keyed by the cooked path. Every voice playing the clip reads that buffer, so a hundred `PlayOneShot` calls on one clip decode it once and count its bytes once against `audio.resident_budget_mb`; a Retain, Prime or level hold keeps the buffer after the last voice ends, and a one-shot of a held clip reads no file and decodes nothing on the game thread. <Source symbol="FAudioStreamCache" /> <Source symbol="FDecodedClipStore" />
 
 ## Voice budget
 
 Only the highest-scoring voices are audible. Each playing voice scores its `priority` plus its effective volume at the listener. The top `audio.max_voices` (default 32) play; per-bus caps `audio.max_voices_sfx`, `audio.max_voices_music` and so on apply on top. Voices below the cap are **virtualized**: they cost no mixing, but their playback position keeps advancing, so a voice that wins its slot back resumes where it would have been.
 
-`AudioSource::LoadAsync` decodes a clip on the resource manager's job thread: the call returns at once, the voice plays silence until the decode lands, and `IsLoadPending` reports the gap. Use it for long clips that are not streamed, so loading one never hitches a frame.
+`AudioSource::LoadAsync` decodes a clip off the game thread: the call returns at once and `IsLoadPending` reports the gap. A source file is decoded on the resource manager's job thread and the voice plays silence until it lands; a cooked clip nobody has decoded yet is read and decoded (Opus included) on a background job, and the source loads, and starts if `Play` was called meanwhile, on the first engine tick after the job finishes. Use it for long clips that are not streamed, so loading one never hitches a frame.
+
+`audio.MaxVoices` overrides the voice budget from the console or a scalability or device profile; 0 (the default) keeps the project's `audio.max_voices`. With the [Render Budget Governor](/docs/technology/render-budget-governor/) acting, the budget is its `audio.MaxVoices` knob: when the worker cores stay saturated it drops four voices a step, never below 16, and gives them back as the load recovers. A value set at the console holds the budget against the governor.
 
 Large clips stream from disk instead of loading whole. `audio.resident_budget_mb` caps the memory used by fully loaded clips; 0 picks a budget from the machine's memory.
 
@@ -148,15 +155,23 @@ Cue settings include the bus, a cooldown, an instance cap, avoid-repeat and a ca
 
 A `Footstep` component plays a cue each time the character travels a stride, picked by the surface under its feet. The cue for a surface is `<cueFolder>/<Surface>.cuegraph`, falling back to `Default.cuegraph`, so adding gravel footsteps means dropping `Gravel.cuegraph` in the folder. `strideDistance`, `sprintStrideScale`, `crouchStrideScale` and `stepOnLanding` tune it. <Source symbol="FootstepComponent" />
 
+Each stride is a Footstep event on the world's interaction event router, delivered at the end of the physics phase: the step's sound plays and AI hearing gets a noise as loud as the step from that one delivery, and your own C++ can consume the same channel. See [Mowo Unified World Interaction](/docs/technology/unified-world-interaction/).
+
 ## MetaSounds
 
 A MetaSound (`.metasound`) is a DSP graph that synthesizes or processes sound live. Play one with a `MetaSound` component (`metaSoundPath`, `bus`, `volume`, `spatial`, `playOnCreate`); its inputs can be set from code or bound to game parameters. <Source symbol="MetaSoundComponent" />
 
-Beyond the oscillator, envelope, LFO, filter, gain, mixer, add and multiply nodes and the wave player, the graph has `Noise` (seeded, so a seed replays the same noise), `Subtract`, `Divide` (a zero divisor is silence), `Abs`, `Clamp`, `MapRange`, `Delay` (up to 2 s, with feedback and mix), `WaveShaper` (tanh) and `Bitcrusher` (bit depth and sample-hold). Inputs are typed over one float: `SetInput`, `SetInputBool` and `SetInputInt`, plus `Trigger`. `ApplyPreset` layers a set of named input values over a graph, before it is prepared or live, so one graph serves many sounds. `SeekWave` moves a wave player's read position.
+Beyond the oscillator, envelope, LFO, filter, gain, mixer, add and multiply nodes and the wave player, the graph has `Noise` (seeded, so a seed replays the same noise), `Subtract`, `Divide` (a zero divisor is silence), `Abs`, `Clamp`, `MapRange`, `Delay` (up to 2 s, with feedback and mix), `WaveShaper` (tanh) `Bitcrusher` (bit depth and sample-hold), `Min`, `Max`, `Smooth` (one-pole glide over a time in milliseconds, so a stepped control does not click) and `Crossfade` (linear blend of `a` and `b` by `blend`). A `SubGraph` node instances another `.metasound` asset (its `asset` pin): `p1` to `p4` drive the instanced graph's `GraphInput` nodes in the order they appear (a trigger input fires on its port's rising edge, and an input whose port is neither wired nor set keeps the instanced graph's own default), and its stereo output arrives as `out` and `out_r`. A sub-graph can also process audio: its audio port `in` (after `p1` to `p4`) feeds the instanced graph's `AudioInput` nodes, so a graph that is `AudioInput` into a filter and a gain is an effect the parent patches a signal through; with nothing wired the instanced graph hears silence. A top-level graph reads the block its host supplies with `SetAudioInput` (mono, copied, zero-padded when short) through the same node. Graphs nest up to six deep; one that instances itself is cut off and plays silence. Inputs are typed over one float: `SetInput`, `SetInputBool` and `SetInputInt`, plus `Trigger`. `ApplyPreset` layers a set of named input values over a graph, before it is prepared or live, so one graph serves many sounds. `SeekWave` moves a wave player's read position.
 
 `TriggerAt(name, sampleOffset)` fires a trigger that many samples into the next block, and an `ADSR` wired to it starts its attack on that sample; a plain `Trigger` fires at the block's first sample. A `Pan` node (equal power) splits a signal into `out` and `out_r`; the `Output` node's `in` and `in_r` carry the left and right channels, and `OutputRight` returns the right one (a copy of the left when nothing is wired to `in_r`). The audition voice still plays the left channel.
 
 Presets are saved with the graph: `CapturePreset(name)` stores every non-trigger input's value, `ApplyNamedPreset(name)` layers it back, and the asset keeps them in a `Preset` entry each. In the MetaSound editor the Members list has a Presets group: click a preset to apply it, or "Save current values as a preset" to capture a new one; both are undoable. <Source symbol="FMetaSoundGraph" />
+
+## Ambisonic beds
+
+An `AmbisonicBed` component plays a first-, second- or third-order AmbiX clip (4, 9 or 16 channels: ACN order, SN3D normalisation) as a surround bed: a forest, a city, a storm all around. Each block the bed is turned for the listener's head and decoded onto the output, stereo or the [speaker layout](#speaker-layout), so turning the camera turns the sound field. Fields: `clipPath`, `bus` (default `Ambient`), `volume`, `looping`, `playOnCreate`, and `headLocked`, which keeps the field fixed to the head instead of the world (music, a radio in the helmet). `Play()` and `Stop()` start and stop it from code. <Source symbol="AmbisonicBedComponent" /> <Source symbol="FAmbisonicDecoder" />
+
+The decoder uses in-phase weights, so nothing arrives from the opposite side of a source; a higher order sharpens where a sound sits. `clipPath` may name the source file, its cooked clip or a Sound asset. A four-channel bed has as many channels as a quad recording, so the channel count cannot tell the cook to leave the channels alone. The sound's **Ambisonic order** setting does that: with it set, the cook keeps the channels in the order the file wrote them at any channel count. Without it, a four-channel Ogg Vorbis file is cooked as quad and its channels are remixed onto the engine's speaker order. Assigning a clip to an Ambisonic Bed in the Details panel turns the setting on for that Sound asset, or for the source file's import settings. Import turns it on by itself for a file whose metadata says its channels have no speaker positions: a WAV in ambisonic B-format or with a zero channel mask, or a FLAC or Ogg Vorbis file tagged `WAVEFORMATEXTENSIBLE_CHANNEL_MASK=0x0`. The file name is never used. An ambisonic clip set to Opus cooks as PCM 16-bit instead, because Opus here encodes at most two channels. A clip whose channel count is not 4, 9 or 16 is refused with a warning in the log, and the bed stays silent.
 
 ## Procedural audio from C++
 
@@ -174,6 +189,8 @@ Audio parameters are named floats that gameplay sets and sources read, like Wwis
 
 `Panner` is a control-rate equal-power pan. `Binaural` is a built-in head model for headphones: per ear it applies an interaural time difference (up to about 0.65 ms), a level difference, head-shadow low-pass filtering and a darker rear, on the voice's samples. A spatializer that processes samples implements `IAudioSpatializerVoice` and returns one from `IAudioSpatializer::CreateVoice`; the engine inserts a per-voice node after the sound and publishes the listener and source transform to it without locking, so an HRTF library such as Steam Audio attaches at the same place. <Source symbol="IAudioSpatializerVoice" />
 
+`Hrtf` is a convolution spatializer built on that seam. Each spatial voice downmixes to mono and convolves it with a left and right head-related impulse response (partitioned FFT, 128-sample blocks, up to 512 taps, one block of latency). The responses come from the four measured directions nearest the source, blended by inverse squared angle, and when the source moves the block is convolved with both the old and the new response and crossfaded, so a sweep glides rather than clicks. The built-in set is a procedural spherical head: a Woodworth interaural delay, a head-shadow low-pass and level difference per ear and a darker rear, on a 15 degree azimuth grid at five elevations. It places a voice left and right and in front and behind, but it has no pinna notches, so elevation is only weakly audible. For measured responses point `audio.HrtfSofa` at a SOFA file; the loader reads SOFA stored as netCDF-3 classic (a `SimpleFreeFieldHRIR` with `Data.IR`, `SourcePosition` in spherical degrees or cartesian metres, and `Data.SamplingRate`), maps SOFA's counter-clockwise azimuth to the listener's right, and resamples to the device rate. The usual HDF5-based netCDF-4 files are refused with a message, because no HDF5 reader ships in the engine: convert one with `nccopy -k classic`. No measured set is bundled, since the common ones carry licences that do not allow redistribution. A set that fails to load logs a warning and the built-in head is used. <Source symbol="FHrirSet" />
+
 ## What the player can hear
 
 `MAudioStatics::GetAudibleSoundCount(minLoudness)` and its `GetAudibleSoundAzimuth`, `GetAudibleSoundLoudness` and `GetAudibleSoundCaption` siblings list the audible sounds, loudest first, with their direction around the listener and their caption. Use them for a sound compass or directional captions.
@@ -184,17 +201,25 @@ Audio parameters are named floats that gameplay sets and sources read, like Wwis
 
 Set `audio.LoudnessMeter 1` to meter the master mix and every default bus live: a `LoudnessTapEffect` is placed at the end of each bus chain (the audio passes through untouched) and `au.Debug` prints a Loudness table of momentary, short-term and integrated LUFS and dBTP per bus. Turning it off removes the taps.
 
+## Rendering a mixdown offline
+
+A movie render or a tool can take the mixer off its device and render the mix faster or slower than real time. `FAudioOfflineRender::Begin()` stops the device; each `Advance(seconds)` (or `AdvanceFrames(frames)`) renders exactly that much audio, carrying the fraction of a frame so 24 fps never drifts against the picture; `End()` restarts the device. While a take runs the audio clock follows the rendered frames, so scheduled and quantized sounds land where they would live. `EncodeWav(EWavSampleFormat::Pcm16 | Pcm24 | Float32)` writes the take; 5.1 and 7.1 takes carry the WAVE_FORMAT_EXTENSIBLE speaker mask. Only one take runs at a time. <Source symbol="FAudioOfflineRender" /> <Source symbol="FAudioWavEncoder" />
+
 ## Debugging
 
 | Command or variable | Effect |
 | --- | --- |
 | `au.Debug` | Prints voices, submix meters, concurrency groups, the memory budget and parameters and the output line: queued latency, device callbacks, overruns (a callback that took longer than its buffer lasts, where a device runs dry), the worst callback and the mean load |
 | `au.Debug.Attenuation` | Draws each spatial voice's min and max distance in the viewport |
-| `audio.Spatializer` | `Native` (miniaudio), `Panner`, `Binaural`, or a spatializer Feature or Kit's name |
+| `au.ProfileEffects` | Times every submix's effect chain on the audio thread; `au.Debug` then adds each submix's `fx cpu` share of real time |
+| `audio.MaxVoices` | The voice budget; 0 follows the project's `audio.max_voices` |
+| `audio.Spatializer` | `Native` (miniaudio), `Panner`, `Binaural`, `Hrtf`, or a spatializer Feature or Kit's name |
+| `audio.HrtfSofa` | Path to a SOFA (netCDF-3) head-related impulse response set for `Hrtf`; empty uses the built-in spherical head |
 | `audio.OcclusionRaycastBudget` | Occlusion raycasts per frame (default 32); sources waiting longest are traced first |
+| `audio.OcclusionRayTracing` | 1 (default) lets occlusion trace through the renderer's ray-tracing scene when it has installed a query; 0 always uses the physics scene |
 | `audio.DopplerScale` | Global doppler multiplier; 0 disables doppler |
 
-The editor's **Audio** panel shows the submix tree with faders and meters. <Source symbol="FAudioDebug" />
+The editor's **Audio** panel shows the submix tree with faders and meters, and a **Profiling** section: audible, virtual and budgeted voices, the callback's load, and per submix its playing voices, its effects and, with **Time effect chains** ticked (the same switch as `au.ProfileEffects`), the chain's CPU since the last refresh and over the whole run. <Source symbol="FAudioDebug" />
 
 ## Related
 

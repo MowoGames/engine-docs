@@ -1,0 +1,105 @@
+---
+title: How to import textures
+sidebarTitle: Import textures
+description: Import PNG, JPEG, TGA, EXR and other images as texture packages, pick the right group and compression for color, normal and mask maps, and fix what looks wrong.
+order: 10
+sources:
+  - Engine/Source/Gameplay/AssetSystem/Api/AssetSystem/TextureImportSidecar.h
+  - Engine/Source/Gameplay/AssetSystem/Api/AssetSystem/Assets/TextureAsset.h
+  - Engine/Source/Gameplay/AssetSystem/Api/AssetSystem/TextureArrayBuilder.h
+  - Engine/Source/Assets/AssetFormats/Api/AssetFormats/ExrDecode.h
+verifiedAt: f3752fb553
+---
+
+A texture import turns an image into a `.tex` package: mip chain, compression and sampling settings in one asset. This guide covers the common cases: a color map, a normal map, a roughness or mask map and an HDR image. Every option is listed in [Texture and audio settings](/docs/content-pipeline/texture-and-audio-settings/).
+
+## Which format to export
+
+| Source | Use for | Notes |
+|---|---|---|
+| `.png` | Color maps, masks, normal maps | Lossless; keeps alpha |
+| `.tga`, `.bmp` | Same, from tools that write them | |
+| `.jpg`, `.jpeg` | Photos, backgrounds | Lossy; avoid for normal maps and masks |
+| `.hdr`, `.exr` | HDR light probes, skies, height data | Linear, HDR group, BC6H. A single-part `.exr` only; deep and multi-part files are refused |
+
+The editor also reads `.dds` and `.psd` sources in the Asset Browser. Keep source images outside `Assets/` in a `SourceArt/` folder at the same relative layout, so only packages ship.
+
+## Import a color map
+
+<Steps>
+<Step title="Drop the image">
+Drag `Rock_BaseColor.png` from Explorer onto a folder in the [Asset Browser](/docs/editor/asset-browser/), or use **Import** in the toolbar. The batch dialog opens with the texture's options on the right.
+</Step>
+<Step title="Check the group">
+**Texture group** is **Color (sRGB)** for a color map. **Compression** can stay **Auto**: the dialog's hint line shows what Auto resolves to for the chosen group (BC7 for color).
+</Step>
+<Step title="Leave mips on">
+**Generate mips** on and **Mip filter** Box is right for almost every map. Kaiser is sharper but rings on hard edges.
+</Step>
+<Step title="Set a size limit if the source is huge">
+**Max size** clamps the longest edge with a Lanczos downscale. **Default** applies no limit to a texture import. A model's textures use the project's `r.MaxImportTextureSize` unless the texture sets its own.
+</Step>
+<Step title="Import">
+Click **Import all**. The tile shows an **Importing** chip until the package is ready; BC7 is encoded in a fast mode in the editor (see below).
+</Step>
+</Steps>
+
+<Screenshot id="content-pipeline-how-to-texture-color" alt="The import dialog with Rock_BaseColor.png selected: Texture group Color (sRGB), Compression Auto with the hint BC7, Generate mips on, Mip filter Box, Max size Default, Alpha coverage Off" caption="A color map with the default options." />
+
+## Import a normal map
+
+Name the file so the importer recognizes it, or set the group yourself.
+
+- **By name.** A file ending in `_n`, `_nrm`, `_norm`, `_normal`, `_normalmap` or `_nmap` is classified as a normal map when nothing has set its group yet. Mask maps ending in `_r`, `_m`, `_ao`, `_roughness`, `_metallic`, `_mask`, `_orm`, `_arm`, `_height` or `_opacity` are linear, and `_hdr`, `_ibl` or `_envmap` are HDR. A project replaces these lists in `Config/TextureImport.ini`.
+- **By hand.** In the dialog choose **Texture group ▸ Normal map**. **Compression** Auto then resolves to BC5, and the texture samples linear.
+
+An `.exr` or `.hdr` whose group is Normal or Linear holds data, not light, and compresses like the same map saved as PNG (BC5 or BC7). A normal map stored in the signed -1 to 1 range is converted to 0 to 1 first.
+
+<Callout type="warning">
+A normal map imported as Color (sRGB) is run through the sRGB curve and shades wrong: surfaces look flat or lit from the wrong side. If a material looks off, open the texture and check its group first.
+</Callout>
+
+## Roughness, metallic and packed masks
+
+Set **Texture group** to **Mask (linear)**. Packed maps (ORM or ARM) are linear, never sRGB. Auto compression chooses BC7. For a distant tiled surface to stay calm, pair the roughness map with its normal map: see the **Normal variance to roughness** section of [Texture and audio settings](/docs/content-pipeline/texture-and-audio-settings/). A model import sets that up for you.
+
+## Foliage, fences and hair cards
+
+An alpha-tested material thins out with distance because each mip's alpha averages. Set **Alpha coverage** to the material's cutoff (0.5 is the material default) and each mip is rescaled to pass the same share of texels. A model import sets this on the base color texture of every alpha-masked material.
+
+## Pixel art
+
+Set **Filter** to **Nearest**, **Blend mip levels** off, and **Nearest upscale** to 4x or more. The cook repeats each texel by a whole factor before building mips, so edges stay hard even under anisotropic filtering. The longest edge is capped at 8192. For tile sets use a [texture array](/docs/content-pipeline/importing/#texture-arrays) so each layer has its own mips.
+
+## Check and change it afterwards
+
+Double-click a `.tex` to open the Texture editor. The **Info** panel shows the imported size, format, GPU size, size on disk and mip count; the canvas has channel toggles, a checker and a mip slider. **Compress now** encodes BC7 with and without rate-distortion and lets you compare **Source**, **Split**, **Compressed** and **Error x8**. Any setting you change recooks the texture when you **Save**, and every material using it updates. See [Mesh and texture editors](/docs/editor/mesh-and-texture-editors/).
+
+## Fast encodes in the editor
+
+BC7 and BC6H are slow encoders, so the editor encodes them in a fast mode on import and for the cache. The cook (`mbt cook`, `mbt package`) always runs the full search, so a shipped texture never carries the fast encode. To judge a texture's final look in the editor, set the `tex.ForceFinalEncode 1` console variable; a 4K map then takes minutes.
+
+## What a texture costs
+
+| Setting | Effect on memory |
+|---|---|
+| **Max size** | Halving the longest edge quarters the memory |
+| **LOD bias** | Drops that many top mips at upload (0 to 8) |
+| `r.Texture.LODBias` | Project-wide extra bias |
+| Texture **usage** | Import picks World, Character, UI, Effects or Lightmap from the folder the source sits in (`Characters/`, `UI/`, `FX/`, `Lightmaps/` and similar names); a [device profile](/docs/rendering/device-profiles/) can cap each usage per hardware class |
+
+## Troubleshooting
+
+| What you see | Cause and fix |
+|---|---|
+| The map looks washed out or too dark | Group or sRGB is wrong. Color maps are sRGB; normals and masks are linear |
+| Foliage disappears at a distance | Set **Alpha coverage** to the material's cutoff |
+| A tiling texture shows a seam in the distance | Keep **Address U / V** on Wrap while the texture tiles; Clamp, Mirror and Border keep borders separate |
+| An EXR is refused | It is deep or multi-part. Export a single-part file |
+| A DDS shimmers at a distance | Its chain stops while still wider than 4 pixels. The log names the file; re-export it with mips |
+
+## Related
+
+- [Importing assets](/docs/content-pipeline/importing/) for the complete texture section.
+- [Texture and audio settings](/docs/content-pipeline/texture-and-audio-settings/) for every setting with its default.
+- [Materials](/docs/rendering/materials/) for sampling textures.

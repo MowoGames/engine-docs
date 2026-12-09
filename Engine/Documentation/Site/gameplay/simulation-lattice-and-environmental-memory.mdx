@@ -1,0 +1,252 @@
+---
+title: Simulation Lattice and Environmental Memory
+sidebarTitle: Simulation and memory
+description: Run thousands of open-world agents on a CPU budget with tiered simulation, and make the world remember what players changed across streaming and saves.
+order: 24
+sources:
+  - Engine/Source/Simulation/MSL/Api/MSL/SimulationLattice.h
+  - Engine/Source/Simulation/MSL/Api/MSL/SimulationAgentComponent.h
+  - Engine/Source/Simulation/MSL/Api/MSL/SimulationChannelGate.h
+  - Engine/Source/Gameplay/Game/Api/Gameplay/SimulationLatticeSystem.h
+  - Engine/Source/Gameplay/Game/Api/Game/MSimulationLatticeSubsystem.h
+  - Engine/Source/Gameplay/Game/Api/Game/MEnvironmentalMemoryStatics.h
+  - Engine/Source/Gameplay/Game/Api/Game/Components/PersistentStateComponent.h
+  - Engine/Source/Gameplay/Game/Api/Game/Components/VehicleStatusComponent.h
+  - Engine/Source/Gameplay/Game/Api/WorldState/EnvironmentalMemory.h
+  - Engine/Source/Gameplay/Game/Api/WorldState/PersistentStateProviders.h
+  - Engine/Source/Gameplay/Game/Api/WorldState/WorldStateJournal.h
+  - Engine/Source/Gameplay/Game/Api/SaveGame/SaveGame.h
+verifiedAt: 8cd8b8c36a
+---
+
+An open world has more agents than a frame can simulate and more changes than a save should hold. Two engine systems handle that. **Mowo Simulation Lattice (MSL)** decides how much simulation each agent gets, from full gameplay down to a dormant record, and keeps the scheduled work inside a CPU budget. **Mowo Environmental Memory (MEM)** records what players changed (a door left open, a car parked across the road, a dead guard) and puts it back when the area streams in again or a save loads.
+
+## Mowo Simulation Lattice (MSL)
+
+Add a **SimulationAgent** component to anything MSL should manage: pedestrians, parked cars, residents, traffic. Each frame, MSL scores every agent from 0 to 1 by importance and assigns it one of five tiers.
+
+| Tier | Name | What runs |
+| --- | --- | --- |
+| S0 | Full | Everything, every frame: gameplay, physics, animation |
+| S1 | Near | Simplified AI and animation; physics only where it matters |
+| S2 | Mid | Occasional decisions, simplified movement |
+| S3 | Far | An aggregate model: route, activity, schedule slot and the events that matter |
+| S4 | Dormant | Saved state and queued events only; with `despawnWhenDormant`, the entity leaves the world entirely |
+
+| Component field | Effect |
+| --- | --- |
+| **Profile** | The simulation profile the agent uses, picked from the profiles registered in this session. An unknown name falls back to `Default`; the picker lists it as unregistered, and the Details panel flags it |
+| **Domain** | The system that owns the agent's tier hooks (`Crowd`, or a name your game registers). Empty still gets tiers and rates |
+| **Quest Relevant** | Adds the quest importance factor |
+| **Pinned Tier** | -1 lets importance decide; 0 to 4 holds the agent in that tier |
+
+### Importance, hysteresis and minimum time
+
+Importance is a weighted sum, clamped to 0..1, of proximity to the nearest observer, visibility, recent combat, recent interaction, quest relevance, audio relevance and network relevance. Other systems feed the factors in by entity id: `NotifyCombat`, `NotifyInteraction`, `SetQuestRelevant`, `SetAudioRelevance` and `SetNetworkRelevance` on `FSimulationLatticeSystem`. A server passes every player's view point to `SetObservers`.
+
+World events from Mowo Unified World Interaction (MUWI) feed the same factors with no code of yours. A Hit puts its source and its target in combat, and a PlayerInteraction puts its target in interaction. An Explosion puts every agent within its radius in combat and sends each a `muwi.Explosion` event (`FSimulationLatticeSystem::kExplosionEvent`) whose payload holds the absolute `position`, the `radius` and the `energy`; a dormant agent, even one that has left the world, gets it when it wakes. If the scene replaces its world event system, for example when play restarts, the lattice subscribes to the new one on its next update.
+
+Each tier has an enter score and a lower exit score, so an agent hovering at a boundary does not flip tiers every frame. It also has a minimum time in tier. A pin, a cell streaming out or a tier cap moves an agent at once. The `Default` profile:
+
+| Tier | Enter / exit | Minimum time | Decision, Pathfinding, Perception, Animation, Physics, Cosmetics (seconds between runs) |
+| --- | --- | --- | --- |
+| S0 | 0.80 / 0.70 | 1 s | every frame |
+| S1 | 0.55 / 0.45 | 1 s | 0.1, 0.25, 0.1, every frame, every frame, 0.1 |
+| S2 | 0.30 / 0.22 | 2 s | 0.5, 1, 0.5, 0.1, 0.1, off |
+| S3 | 0.08 / 0.05 | 3 s | 2, off, off, off, off, off |
+| S4 | — | — | off |
+
+### Profiles
+
+Register one profile per class of agent when your game module starts. Start from the default profile and change what differs:
+
+```cpp title="RegisterProfiles.cpp" wrap
+#include <MSL/SimulationLattice.h>
+
+Mowo::FSimulationProfile parked = Mowo::FSimulationProfileRegistry::MakeDefaultProfile("ParkedCar");
+parked.maxDistance = 120.0f;
+parked.weights.visibility = 0.3f;
+parked.despawnWhenDormant = true;
+parked.tiers[1].cap = 32;
+Mowo::FSimulationProfileRegistry::Get().Register(parked);
+```
+
+A tier rule also names the tier's **physics class**: GameplayCritical, StaticCollision, Simplified, VisualOnly or FarState. MSL removes the rigid body in the FarState and VisualOnly tiers and restores it when the agent comes back. Converting a body to kinematic is left to the agent's domain, because only the domain knows whether that is safe.
+
+### Budget and staged activation
+
+S0 agents run every frame in their own systems. Scheduled S1 to S3 updates run highest priority first until `msl.BudgetMs` is spent. Work that misses the budget stays due and gains priority as it waits, so it is delayed but never dropped. Promotions are limited to `msl.MaxActivationsPerFrame`, and the most important wait least, so a crowd coming around a corner wakes over several frames instead of in one. Per-tier caps (`msl.MaxFull`, `msl.MaxNear`, `msl.MaxMid`, `msl.MaxFar`) push the least important agents down a tier. The [Render Budget Governor](/docs/technology/render-budget-governor/) can steer `msl.BudgetMs` (0.25 to 8 ms) and `msl.MaxActivationsPerFrame` (2 to 64) as two of its knobs, and the lattice reports its time, deferred jobs and held promotions to it every frame.
+
+### What each tier throttles
+
+The engine systems that own a channel read the agent's tier themselves, so one profile and one budget set every rate. A component on a child entity, such as an effect parented under a pedestrian, follows the nearest agent above it.
+
+| Channel | System | Not due yet | Off in this tier |
+| --- | --- | --- | --- |
+| Decision | Behaviour trees | Waits and banks the time; a changed observed blackboard key still ticks at once | Holds the tree where it is |
+| Decision | State trees | Waits and banks the time; an event sent to the tree still ticks at once | Holds the tree; events sent meanwhile are handled when it wakes |
+| Perception | AI perception | Waits; memory ages by the banked time on the next run | Senses nothing and forgets nothing |
+| Animation | Animators | Holds the pose and banks the time for the next evaluation | Holds the pose, drops the time and stops root motion |
+| Cosmetics | Particle emitters | Banks the time and replays it in steps when due | Holds the effect and drops the time |
+| Cosmetics | Sounds | Keep playing | Paused, and resumed when the tier allows Cosmetics again; a sound stopped in between stays stopped |
+
+A lattice agent skips the significance-based rates of these systems, so it is never throttled twice. Emitters marked **Always Relevant** ignore the tier. A tree's own **Tick Interval** still applies on top of the tier's rate. With `msl.Enable` at 0, every channel runs again on the next frame and paused sounds resume.
+
+### Coming back without a teleport
+
+When an agent returns from S3 to S2, its domain advances the aggregate over the time it was away, for example how far along its route it should be, and proposes a position. MSL checks the spot with the domain's `IsPlacementValid`. If the spot is rejected, or the domain has no estimate, the agent stays where it was last simulated exactly. MSL counts how far the domain had to correct its estimate and reports the mean as divergence.
+
+Events posted to a Dormant agent with `PostEvent` are queued and delivered in order when it wakes, so a gunshot or a quest update is never lost because the agent was far away.
+
+### Plugging in a domain
+
+Crowds are the built-in domain: each MSL tier maps to a crowd tier, so S3 members move as the cheap particle flow. S4 members stand frozen, and a panic posted while a member is dormant is delivered when it wakes. Traffic, vehicles and your own systems plug in the same way. Implement `ISimulationLod` (every hook is optional) and register it with `RegisterDomain` on the world's `FSimulationLatticeSystem`.
+
+| Hook | When it runs |
+| --- | --- |
+| `OnTierChanged` | Every tier step |
+| `Abstract` | S2 to S3: write the aggregate (route, progress, activity) |
+| `Freeze` / `Thaw` | S3 to S4 and back |
+| `Reconcile` | S3 to S2: advance the aggregate over the elapsed time and propose a position |
+| `UpdateChannel` | A scheduled channel run for an S1 to S3 agent |
+| `OnEvent` | An event delivered to the agent |
+
+Transitions run one tier at a time, so an agent forced from S0 to S4 still goes through `Abstract` and then `Freeze`.
+
+Code that is not a domain can listen to `FSimulationLatticeSystem::OnTierChanged` instead. It fires once per transition with the tier the agent left and the one it ended in, however many tiers it crossed, after the domain hooks and before an agent that despawns at S4 leaves the world. An agent rebuilt from a dormant record reports S4 to S3.
+
+### From Visual Scripting
+
+The world's **Simulation Lattice Subsystem** gives graphs the lattice. Tiers are numbers: 0 Full, 1 Near, 2 Mid, 3 Far, 4 Dormant.
+
+| Node | What it does |
+| --- | --- |
+| Get Simulation Tier, Get Simulation Tier By Id | The agent's tier, or -1 when it is not an agent. By id also finds an agent that left the world as a dormant record |
+| Get Simulation Importance | The agent's last score, 0 to 1 |
+| Pin Simulation Tier | Holds the agent in a tier; -1 lets importance decide again |
+| Force Simulation Tier | Moves the agent now, past hysteresis and the activation cap, once |
+| Notify Simulation Combat, Notify Simulation Interaction, Set Simulation Quest Relevant | Feed the importance factors |
+| Post Simulation Event | Sends an event to the agent's domain by entity id; queued while it is dormant |
+| Get Simulation Agent Count | Agents in a tier after the last assignment |
+| On Simulation Tier Changed | Bind to hear every transition: the actor (none when the agent has no actor or just left the world), its entity id, the tier it left and the tier it entered |
+
+<Callout type="engine">On a client in multiplayer, MSL still assigns tiers, because they decide what that machine animates and draws. It schedules only the Animation and Cosmetics channels there and never reconciles a position, since replication owns gameplay state and position.</Callout>
+
+## Mowo Environmental Memory (MEM)
+
+MEM is the world-state journal. Add a **PersistentState** component to an entity whose changes should last, and choose a **Category**:
+
+| Category | Kept across streaming | Written to saves | Notes |
+| --- | --- | --- | --- |
+| Always | Yes | Yes | Global and never evicted: quest-critical changes |
+| CellBound | Yes | Yes | The default. Grouped with its streaming cell, and the first to be forgotten when over budget |
+| Session | Yes, and across level travel | No | Forgotten on quit or when a slot loads |
+| Never | No | No | Not even a tombstone: the entity comes back as authored |
+
+MEM records only what changed against the level as it ships, and only entities whose state actually differs. A destroyed entity leaves a tombstone. With **Persist Transform** and **Persist Components**, the whole reflected component state is kept as an overlay.
+
+### State providers
+
+Reflection cannot see everything: whether a door is open, a body's velocity, an actor's current health. **State providers** capture that runtime state as small versioned records keyed by entity and state type. **Use State Providers** on the component turns them on. These providers are built in:
+
+| Provider | Applies to | Remembers |
+| --- | --- | --- |
+| `PhysicsProp` | Dynamic rigid bodies that are not vehicles | Position, rotation and velocities |
+| `Vehicle` | Vehicles | Pose, gear, and the **VehicleStatus** component's fuel, body and engine damage, lock and owner |
+| `Health` | Actors with a health component | Health and whether the actor is dead |
+| `Door` | Toggle interactables | Open, locked, cooldown |
+| `Pickup` | Pick-up interactables | Available, cooldown |
+| `Schedule` | Resident AI schedules | Current activity, patrol position, wander centre |
+
+Register your own provider with `FPersistentStateProviderRegistry::Get().Register`. Give it a stable `Name`, since that is its record type on disk. Bump `Version` when the payload changes and handle the old layout in `Migrate`. `Order` sorts providers that touch the same entity, for example a pose before the velocity that applies on top of it.
+
+```cpp title="LeverProvider.cpp" nocompile
+#include <WorldState/PersistentStateProviders.h>
+
+static bool LeverApplies(Mowo::Scene& scene, Mowo::EntityID id) { return scene.GetWorld()->HasComponent<LeverComponent>(id); }
+static void LeverCapture(Mowo::Scene& scene, Mowo::EntityID id, MDF::MdfNode& out) { out.SetProperty("pulled", scene.GetWorld()->GetComponent<LeverComponent>(id)->pulled); }
+static void LeverApply(Mowo::Scene& scene, Mowo::EntityID id, const MDF::MdfNode& in) { scene.GetWorld()->GetComponent<LeverComponent>(id)->pulled = in.GetProperty("pulled").AsBool(false); }
+
+Mowo::FPersistentStateProvider lever;
+lever.Name = "Lever";
+lever.Version = 1;
+lever.Applies = &LeverApplies;
+lever.Capture = &LeverCapture;
+lever.Apply = &LeverApply;
+Mowo::FPersistentStateProviderRegistry::Get().Register(lever);
+```
+
+A provider registered from a game module must call `Unregister` when the module shuts down.
+
+Loading tolerates whatever it cannot use. A record whose entity no longer exists is kept rather than treated as an error. A record no registered provider reads, for example from DLC this build lacks, is kept and saved again. A record written by a newer build is kept but not applied. Records apply in provider order, then in the order they were written. Systems that depend on restored state, such as a quest that counts collected pickups, can listen with `AddApplyListener`.
+
+Environment values such as the active data layers are stored with `SetEnvironmentValue`. `FWorldStateTransaction` groups several changes so that they are written together or not at all.
+
+### World memory
+
+State that belongs to a level rather than to an entity uses a **world-memory provider**. Register an `FWorldMemoryProvider` with `FPersistentStateProviderRegistry::Get().RegisterWorld`. Its `Capture` writes the provider's whole state for the scene and returns whether there is anything to keep. Its `Apply` puts that state back. `Version` and `Migrate` work as they do for entity providers. MEM keeps one record per provider and level. It captures every provider when a cell streams out and when a save captures the world, and it applies the records on load after the entity records. After a change that must survive a crash right away, call `CaptureWorldMemory(scene, "YourProvider")` on the scene's journal. A level whose state went back to clean writes the clean state, so the old damage does not come back. A level that never had any such state writes nothing.
+
+For state too large to rewrite on every change, set `ChangedParts`, `CapturePart` and `ApplyPart` instead of `Capture`. The provider then keeps one record per part, named by a stable string such as a tile or a chunk. `ChangedParts` lists the parts that may have changed since its last call, or every part when MEM passes `all`: on the level's first capture, or after `Version` changed. A changed part replaces its record, and a part back at rest has its record removed. `Apply`, when set, runs once before the parts are applied, to reset what they are applied onto.
+
+The ground of the [Unified Detail Field](/docs/technology/unified-detail-field/) is built in, kept one record per tile. Scorches, blood, mud and wet or snowy ground are kept like any other world change, through the crash-safe store as well. A new scorch appends only the tiles it touched.
+
+### From Visual Scripting
+
+**Environmental Memory Statics** keeps world values by name, the same way: a bridge that is down, a district under curfew, how many times the market burned.
+
+| Node | What it does |
+| --- | --- |
+| Set World Flag, Set World Number, Set World Text | Remembers a value. **Saved** on writes it to saves (Always); off keeps it for the session and across level travel (Session) |
+| Get World Flag, Get World Number, Get World Text | The remembered value, or the fallback when none is remembered or it is of another kind |
+| Has World Value, Forget World Value | Whether a value is remembered; forget it |
+| Is Remembered Destroyed | Whether the world remembers an entity id as destroyed by play |
+| Checkpoint World Memory | With the store attached, writes a snapshot now and empties the log |
+
+Graph values are kept apart from the engine's own environment records, so a graph value named like one cannot overwrite it.
+
+### Budget and compaction
+
+`mem.BudgetKB` (32 MB by default) caps what the world remembers. When the journal goes over it, MEM first drops what is lossless to drop: the state of destroyed entities and empty overlays. It then forgets CellBound records of cells the player is not in, oldest cell first. Always records and resident cells are never evicted. The plan is made on a background worker and applied between frames in one step. Anything that changed in the meantime is kept, and so is a cell the player walked back into. The evictions reach the store as a single log frame, so recovery sees all of them or none.
+
+### Crash-safe store
+
+Saves alone persist the world. With `mem.Store` on, a world-state save or load also attaches a store beside the slot: a snapshot plus an append log. Every cell that streams out appends its changes to the log immediately, so a crash between saves loses nothing the player left behind. A save writes a new snapshot atomically and empties the log. Each frame carries its length and a checksum, so a frame cut short or garbled by a crash is detected and ignored, along with anything after it.
+
+On load, the store is used only when `mem.RecoverOnLoad` is on. It takes the store's snapshot when a checkpoint made it newer than the save, then replays the frames logged after it, which restores the world as it was at the crash; a checkpoint during play is safe. When it is off, loading reverts to the save, as a deliberate reload should.
+
+## In the editor
+
+| Where | What |
+| --- | --- |
+| **Project Settings ▸ AI ▸ Mowo Simulation Lattice (MSL)** | `msl.Enable`, CPU budget, activations per frame, the four tier caps, and the debug view |
+| **Project Settings ▸ Save & Persistence ▸ Mowo Environmental Memory (MEM)** | Journal budget, the append journal store, and recover on load |
+| **Window ▸ Panels ▸ Debug & Profiling ▸ Simulation Lattice** | Agents per tier, CPU per tier against the budget, scheduled AI and path work, activations, reconciles and divergence, and the most important agents with their tier. **Debug View** cycles the viewport markers; **Log Stats** prints `msl.Stats` |
+| **Window ▸ Panels ▸ Logs & History ▸ Environmental Memory** | Tombstones, overlays, runtime spawns and every class record. Also tracked size against the budget, store statistics and the last load's results (applied, migrated, missing, unknown, newer). **Compact** runs the lossless step; **Checkpoint Store** writes a snapshot |
+| **Details** on a SimulationAgent | A **Profile** picker over the registered profiles, whether the profile resolves, the live tier and why (importance, distance, time in tier). Your game's profiles appear once its module has registered them; the traffic and crowd profiles appear once those systems have run |
+| **Details** on a PersistentState | What MEM holds for the entity: destroyed, overlay, and each record with its type, schema and category |
+
+<Screenshot id="gameplay-simulation-lattice-panel" alt="The Simulation Lattice panel docked beside the viewport during Play in a city level, with the agents row showing counts in every tier, and the viewport showing tier-coloured markers with labels (msl.Debug 2)" caption="The Simulation Lattice panel with the debug view on." />
+
+The debug view (`msl.Debug`) draws a marker on each agent coloured by tier: red S0, orange S1, yellow S2, blue S3 and grey S4. At 2 it also labels each marker with its tier and importance. The panel and the Details rows show live values during Play and Simulate. In the edited level they show that the lattice is not running.
+
+## Console variables
+
+| Variable | Default | Effect |
+| --- | --- | --- |
+| `msl.Enable` | 1 | 0 keeps every agent in its tier and runs every channel |
+| `msl.BudgetMs` | 1.0 | CPU milliseconds per frame for scheduled S1 to S3 updates |
+| `msl.MaxActivationsPerFrame` | 16 | Promotions and dormant rebuilds per frame |
+| `msl.MaxFull` / `msl.MaxNear` / `msl.MaxMid` / `msl.MaxFar` | 48 / 192 / 1024 / 8192 | Agents per tier; -1 = no cap |
+| `msl.Debug` | 0 | 1 = tier markers, 2 = markers and labels |
+| `world.Persistence` | 1 | 0 turns MEM off |
+| `mem.BudgetKB` | 32768 | Journal budget; 0 = no ceiling |
+| `mem.Store` | 0 | The crash-safe append store beside each slot |
+| `mem.RecoverOnLoad` | 0 | Replay the store's newer frames on load |
+
+The `msl.Stats` console command logs the last frame's statistics and the running totals.
+
+## Related
+
+- [Save games](/docs/gameplay/save-games/) for slots, checkpoints and autosave
+- [AI crowds and director](/docs/gameplay/ai-crowds-and-director/) for crowds and significance
+- [Saving, undo and recovery](/docs/editor/saving-and-recovery/) for the Environmental Memory panel

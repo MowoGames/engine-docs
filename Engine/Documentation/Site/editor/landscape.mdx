@@ -6,7 +6,10 @@ sources:
   - Engine/Source/Gameplay/Game/Api/Game/Components/TerrainComponent.h
   - Engine/Source/Gameplay/Game/Api/Terrain/TerrainSystem.h
   - Engine/Source/Gameplay/SceneTypes/Api/Terrain/TerrainEdit.h
-verifiedAt: 6967790a0
+  - Engine/Source/Gameplay/Game/Api/Terrain/TerrainEditLayers.h
+  - Engine/Source/Gameplay/Game/Api/Terrain/TerrainLayerGen.h
+  - Engine/Source/Gameplay/Game/Api/Game/MTerrainComponent.h
+verifiedAt: 659b8d9166
 ---
 
 A landscape is one terrain component: a square height field with up to eight paintable layers, holes, collision and grass. This page covers what the Landscape panel does and how the pieces behave at run time. The [World building](/docs/editor/world-building/) page covers where the panel sits in the editor.
@@ -31,17 +34,94 @@ Past 2048 quads a side the collision takes every second (then third, ...) vertex
 
 Paste has three modes: **Replace** writes the copied heights, **Add** lays the copied relief (relative to its lowest point) on top of what is there, and **Max** keeps the higher of the two. Mirror and Paste are single undo entries and refit the collision.
 
+Under these buttons the Copy tool also copies and pastes one edit layer. **Copy Layer Region** takes the selected layer's own heights and paint inside the Region, not the finished landscape. Select the target layer, place the paste anchor, set **Layer Paste Turns** (0 to 3 quarter turns clockwise, seen from above), then **Paste Into Layer**. The paste is one undo step, and anything that falls past the terrain's edge is dropped. The target must be unlocked and not reserved. Paint goes along only when the target layer blends paint the same way as the copied layer, or has no paint yet. Otherwise only the heights are pasted and the status line says so.
+
 **Visibility** switches to the Paint tab with the visibility (hole) layer armed and turns holes on for the terrain.
 
 Holding a brush still keeps applying it, scaled by frame time, so a held Sculpt or Smooth builds up the way a moving one does. Retop is the exception: it relaxes toward a fixed spacing and has nothing to accumulate.
 
 Every tool works on the terrain under the cursor in that terrain's own space, so a rotated or scaled terrain gets the dab where the ring is. The brush radius is measured on the terrain before its scale. A level with several terrains edits the selected one; pressing on another one switches to it.
 
-## Undo and edit layers
+## Edit layers
 
-Sculpting writes into the active edit layer (or into the base when there is none or it is locked). Undo and redo put back the layer itself, not only the heights you see, so an undone stroke does not return when you sculpt next to it, hide or show a layer, or save. The same holds for Ramp, Mirror, Paste, Noise, splines and erosion; cancelling an erosion run restores the terrain and the layer it was writing into. Adding or removing a layer between a stroke and its undo still undoes the heights, as an edit in the active layer.
+The **Edit Layers** card on the Manage tab holds the terrain's layer stack. The landscape you see is the base plus every visible layer, bottom to top. A layer carries both heights and paint, so hiding, deleting or reordering a layer takes its sculpt and its paint with it, and nothing under it is lost.
+
+Sculpting and painting write into the selected layer. They write into the base when there is no layer, or when the selected layer is locked or reserved (see below). The selected layer has these settings:
+
+| Setting | What it does |
+| --- | --- |
+| Blend | How the layer's heights meet the ground below. **Additive** adds them. **Alpha** blends toward them by the layer's coverage. **Min** only digs and **Max** only raises |
+| Paint | How the layer's paint meets the paint below. **Add** stacks it on what is painted underneath, so repainting a lower layer still shows through. **Replace** makes the layer's paint win wherever it painted |
+| Alpha | Scales the whole layer, heights and paint, from 0 to 1 |
+| Lock Layer | Keeps the brush out of the layer. Strokes go to the base instead |
+
+The eye icon on a row shows or hides the layer. The buttons under the list do the following:
+
+| Button | What it does |
+| --- | --- |
+| Add, Delete | Adds a layer on top, or deletes the selected one |
+| Move Up, Move Down | Reorders the selected layer |
+| Duplicate | Copies the selected layer, heights and paint, to just above it |
+| Merge Down | Folds the selected layer into the one below. The landscape does not move. Both layers must be visible, and the lower one must not be reserved |
+| Collapse | Folds the selected layer and every layer under it into the base. All of them must be visible |
+| Clear | Empties the selected layer, heights and paint |
+| Flatten | Folds every layer into the base |
+| Export PNG16, Export R16 | Writes the ground through the selected layer (the base and every visible layer up to and including it) as a 16-bit heightmap, next to the terrain's other exports. With no layer selected it writes the base. The height range is fitted so nothing is clipped, and **Layer File Scale** and **Layer File Offset** are set to the range used. R16 needs a square terrain |
+| Import Layer | Reads that file back, as a 16-bit PNG if one is there or else as R16, using **Layer File Scale** and **Layer File Offset**. The selected layer is set so the ground through it matches the file; layers above it still apply on top. The file must match the terrain's height grid. One undo step |
+
+### Reserved layers
+
+Some layers are written by a generator, not by the brush. The row's subtitle says which. Their brush stays out of them, but you can hide, reorder, merge or collapse them like any other layer. Applying the generator again replaces the layer's contents, so each apply starts again from the ground below the layer and never digs deeper than the last one.
+
+| Layer | Written by |
+| --- | --- |
+| Splines | **Apply Splines** on the Splines card. The road or river is graded into this layer with its falloff, and the spline's paint layer is painted under it out to the points' layer width. A spline with fewer than two points empties the layer |
+| Patches | **Apply Patches** (see below) |
+| Auto Material | **Apply Auto Material** (see below). The layer is created at the bottom of the stack, so hand-painted layers above it win |
+| Procedural | A PCG graph with a **Landscape Stamp** node (see below), one layer per PCG volume |
+
+### Patches
+
+A patch stamps a heightmap asset onto the landscape: a crater, a plateau, a riverbed. Patches are listed in **Patches** on the terrain component. **Add Patch** on the Patches and Auto Material card puts one at the terrain's centre, and you edit it in the inspector:
+
+| Field | What it does |
+| --- | --- |
+| Stamp | A heightmap asset. With none, the patch is a flat plateau |
+| Center, Size, Rotation | Where the square stamp sits, in the terrain's own space. Center's height is the stamp's base |
+| Height | The stamp's full height in metres. A negative Height carves |
+| Blend | **Alpha** replaces the ground with the stamp, **Additive** adds it, **Min** only lowers the ground and **Max** only raises it |
+| Falloff | Metres over which the stamp fades into the ground at its edges |
+| Paint Layer, Paint Strength | A paint layer (0 to 7) painted under the stamp. -1 paints nothing |
+
+Patches apply in list order, so a later patch sits on top of an earlier one.
+
+### Auto material
+
+**Auto Material Rules** on the terrain component paint layers by height and slope. Each rule names a paint layer, a height band (Min Height, Max Height, with a falloff in metres) and a slope band (Min and Max Slope in degrees, with a falloff in degrees), and a strength. The rules apply in order: a later rule paints over an earlier one where both match, so put the broad rules (grass everywhere) first and the specific ones (rock on cliffs, snow above a height) after. **Add Rule** adds a rule that paints the Paint tab's current layer on slopes over 35 degrees.
+
+The rules read the landscape as it stands when you press **Apply Auto Material**. They do not follow later sculpting: apply again after changing the shape.
+
+### Procedural layers from PCG
+
+The PCG **Landscape Stamp** spawner raises, lowers or levels the landscape around each of its points, and can paint a layer under each one. Its settings are Radius (times the point's scale), Falloff, Height, Flatten (levels the ground to the height under the point plus Height), Paint Layer, Paint Strength and Max Count. The stamps go into a reserved layer that belongs to the volume. A rerun replaces them, **Clear** on the PCG volume removes the layer, and a rerun that makes the same stamps leaves the landscape alone. The stamps are written only by whole runs. A volume that generates around viewers or by partition reports a warning and leaves the layer as it is.
+
+Radius, Falloff and Height are in world metres. On a moved, rotated or scaled terrain the stamps are converted into the terrain's own space, so a 4 m stamp covers 4 m of ground on a terrain scaled 2x as well.
+
+A run with Landscape Stamps has two stages. First the graph runs on the landscape without the volume's own stamps, and the stamps are made from that ground. Then the graph runs again on the ground as the stamps will leave it, and every other spawner takes its points from that second pass. Samplers, slope and height filters and the spawners all read the stamped surface, so foliage, meshes and actors stand on it, take its slope, and are kept or dropped by what the stamps made. The stamps themselves stay those of the first pass. A run limited to the cells around a viewer writes no stamps and runs once.
+
+A volume never reads back what it made itself. The ground and paint its graph samples leave out the volume's own layer, its paint and the displacement that paint raises. Density Mask, Mesh Surface and Exclusion Filter also skip the meshes and Scatter Exclusions the volume placed. None of these outputs marks the volume as out of date when it is written or cleared, so a graph whose points depend on the slope, height or paint it stamps runs once and settles. Edits by anyone else still trigger a rerun, such as sculpting, painting or another volume's stamps.
+
+### Undo
+
+Every brush stroke, sculpt or paint, undoes and redoes the layer it went into, not only what you see, so an undone stroke does not come back when you sculpt next to it, hide a layer or save. The same holds for Ramp, Mirror, Paste, Noise and erosion. Cancelling an erosion run restores the terrain and the layer it was writing into. Adding or removing a layer between a stroke and its undo still undoes the stroke, as an edit in the selected layer.
+
+Every change to the stack is one undo step: add, delete, reorder, duplicate, merge, collapse, clear, flatten, a visibility, lock or blend change, an alpha drag once it settles, and every reserved-layer apply. Each step marks the whole terrain changed for World Partition cells, Hierarchical LOD and the World Builder, so they rebuild what the change reached.
 
 Only one long operation runs at a time: while an erosion pass is running, the panel refuses other height operations.
+
+### Visual Scripting
+
+The terrain component has two nodes for gameplay. **Sample Layer Weight** returns how much of a paint layer (0 to 7), from 0 to 1, is painted under a world position, for footstep sounds or for AI that keeps to a road. It returns 0 off the terrain. **Sample Surface Height** returns the world height of the landscape under a world position. Both read the terrain where it stands, so they work on a moved, rotated or scaled terrain.
 
 ## Importing a GeoTIFF
 
@@ -55,13 +135,17 @@ When you export heights, the panel fits both to the sculpt: the offset becomes t
 
 ## Grass on the layer palette
 
-The **Grass Types** list on the terrain component scatters grass per layer. Each row has a density, a weight threshold, a scale range, a slope limit and an optional mesh. Rows with no mesh draw a blade clump as one GPU batch.
+The **Grass Types** list on the terrain component scatters grass per layer. Each row has a density, a weight threshold, a scale range, a slope limit and an optional mesh. Rows with no mesh draw a blade clump as one GPU batch. **Min Spacing** keeps a row's instances at least that many metres apart; the spacing is decided the same way on both sides of every cell border, so streamed cells agree. GPU Scatter rows ignore it.
+
+Each row also has its own shadow settings: **Cast Shadows** (grass is the most expensive caster on a landscape, so turning it off on a dense row is the cheapest shadow saving), **Receive Shadows**, **Shadow Max LOD** (the coarsest mesh LOD a mesh row still draws into shadow maps, -1 for every LOD) and **Shadow Cull Distance** (past it the row stops casting but still draws; 0 casts as far as it draws). They apply in the sun's shadow maps and in local-light shadows.
+
+Procedural foliage types (see [Foliage](/docs/editor/procedural-foliage/#procedural-types)) follow sculpting and painting too: a stroke regenerates only the foliage cells it reaches, and a type's density masks can read the paint layers.
 
 On a terrain larger than twice the **Grass Generation Radius** (192 m by default) the clump rows are generated around the camera, one 32 m cell at a time, and dropped as the camera moves on. Each cell is generated from its own seed, so the same cell is identical every time it comes back. The grass keeps its density on a multi-kilometre landscape instead of spreading a fixed budget across all of it. Set the radius to 0 to scatter the whole terrain at any size.
 
 The scatter for a cell runs on a background thread. The result is uploaded on a later frame, at most two cells a frame, and at most eight cells are being scattered at once, so moving the camera quickly fills the grass in over a few frames instead of stalling one. A cell whose chunk does not paint a row's layer is skipped without running the scatter.
 
-Rows with a mesh, or with **Align To Slope** above 0, are scattered over the whole terrain.
+Rows with a mesh are scattered over the whole terrain. A row with **Align To Slope** above 0 streams like any clump row and stays a GPU batch: the tilt travels with each instance.
 
 ### GPU Scatter
 
@@ -85,6 +169,34 @@ On a terrain that is rotated or scaled unevenly, GPU Scatter rows are scattered 
 
 Grass placement and wind are described on the [Weather and wind](/docs/rendering/weather-and-wind/#grass) page. `r.Grass.Gpu 0` turns every GPU Scatter row off.
 
+## How the layers blend
+
+All eight layers draw, from both weight planes. Each pixel keeps its heaviest painted layers, up to the quality tier's limit (Low 2, Medium 3, High 4, Epic 6, Cinematic 8; `r.Terrain.LayersPerPixel` overrides it), and blends them by height when **Layer Blend Sharpness** is above 0: every kept layer stands at its paint weight plus its height, and only the layers near the tallest show. Pebbles therefore sit in the gaps of a mud layer instead of fading into it.
+
+Each layer has a surface entry in **Layer Surfaces** (`layer_surfaces`, one per layer in order):
+
+| Field | Default | What it does |
+|---|---|---|
+| Normal Map | none | The layer's normal map, loaded linear |
+| Normal Strength | 1 | Scales the normal map's slopes, 0 to 2 |
+| Roughness | 0.85 | The layer's roughness |
+| Height From Albedo Alpha | off | Read the layer's height from its albedo alpha instead of the albedo's brightness |
+| Height Contrast | 1 | Stretches the height around its middle before the blend; higher makes sharper transitions |
+| Height Offset | 0 | Raises or lowers the whole layer in the blend, so one layer can win more often |
+| AO From Height | 0 | Darkens the layer's low points by its height, 0 to 1 |
+| Anti-Tiling | Off | Hides the layer's repeat. **Hex** reads it three times at random offsets on a hex grid and blends them; **Stochastic** blends the same reads around the layer's average colour, so the overlaps keep their contrast. Both cost three samples of the colour and of the normal map, Stochastic one more |
+| Roughness Variation | 0 | Moves the layer's roughness up and down by up to this much with world-space noise about a metre across, so a field of one layer does not shine evenly |
+| Macro Variation | 0 | A slow brightness and slight warm or cool drift over the layer's colour, at most this far from 1 |
+| Macro Variation Size | 40 m | The largest feature of that drift |
+
+Colour, normal, roughness and AO all blend with the same weights, so the layer that wins the colour also wins the normal and the roughness. The normals blend in world space on top of the terrain's own slope, and on cliffs past the slope angle each layer's normal map is projected on the two vertical planes too. Where two layers' normals disagree within a pixel the difference becomes roughness, so a transition does not sparkle.
+
+With the [runtime virtual texture](/docs/rendering/virtual-texturing/) on, the colour comes from its cached pages (baked with the same height rule, anti-tiling and macro variation as the live pixels), while normals, roughness (with its variation) and AO are still blended live. A texel erased on both weight planes is a hole, in the shadows as well as on screen.
+
+A terrain with a **Displacement** above 0 (the terrain's own property in the Details panel, in metres) moves the ground itself by its painted layers: the ground rises where a layer's height (the same height the layer blend uses, higher on top) is above the terrain's **Disp. Center** and sinks where it is below, by Displacement metres for the full range. Shadows, the lighting normals, Global Illumination, collision, painted and procedural foliage and PCG all stand on the displaced ground, and the terrain's culling bounds grow by the furthest the ground moves so a raised edge is not culled while on screen. The layer heights, including the cliff projection on steep slopes, are baked into a field of up to `r.Displacement.TerrainResolution` texels a side, `r.Displacement.TerrainTexelsPerFrame` texels a frame, after each paint stroke. The previous relief, drawn and collided, stays until the new field is complete. Sculpting and changing the Displacement apply at once, and the collision is rebuilt with them. Terrain displacement shapes the ground the game stands on, so it is not a quality setting and applies on every tier. Saving the level stores the baked height offsets beside it (`<level>_Terrain<id>.mtdp`, the terrain's **Displacement Offsets**), and every host loads them, so a dedicated server, which never loads the layer textures, collides with the same displaced ground the client draws. A game or a server uses the stored offsets as they are. In the editor, painting, changing a layer, Displacement or Disp. Center, or opening a level whose stored offsets are missing or no longer match the layer textures, weightmaps and heights they were baked from rebakes them in the background, and the level then shows unsaved changes so the next save writes them. The cook checks every packaged level the same way: it bakes missing or stale offsets into the cooked output with the same blend, and it fails, naming the terrain and the file, when a layer texture or weightmap it needs cannot be read, rather than package a server that would stand on the plain heightmap. Setting Displacement back to 0 drops the offsets at the next save.
+
+<Callout type="note">WebGPU keeps the four-layer, colour-only blend: its texture limit per shader stage cannot take the extra layers.</Callout>
+
 ## Layers per chunk
 
 The weight maps are two full-resolution planes (layers 0-3 and 4-7) shared by the whole terrain. The terrain keeps a table of which layers each chunk actually paints, updated by every brush stroke from just the chunks the stroke touched. Anything that walks layers uses it to pay per chunk for the layers it needs: grass skips cells that do not paint its layer, and the second plane is written to disk only when some chunk paints one of layers 4-7. If you erase layers 4-7 entirely, the next save drops the second plane and the terrain stops referencing it.
@@ -97,7 +209,7 @@ Instances painted with the [Foliage tool](/docs/editor/procedural-foliage/) that
 
 ## Saving
 
-Saving the level writes, beside the level file, the terrain's edit-layer stack (`<level>_Terrain<id>.mtel`: the base heights and every layer, so hidden layers survive) and its painted weights (`_Weights.png`, plus `_Weights2.png` when any of layers 4-7 is painted). Only terrains that changed since the last save are written. The terrain component points at those files.
+Saving the level writes, beside the level file, the terrain's edit-layer stack (`<level>_Terrain<id>.mtel`: the base heights and paint and every layer with its heights, paint and role, so hidden layers survive) and its painted weights (`_Weights.png`, plus `_Weights2.png` when any of layers 4-7 is painted). Only terrains that changed since the last save are written. The terrain component points at those files.
 
 When a level opens, and in a packaged game, the terrain is built from the saved stack: base plus visible layers. The heightmap file the component also names is used only when there is no stack, or when the stack was made for another resolution (a re-imported heightmap, changed chunk settings); the log says so. Grass scattered by a Foliage component reads the same surface.
 

@@ -1,0 +1,135 @@
+---
+title: Focus and gamepad navigation
+sidebarTitle: Focus and gamepad
+description: "Make a game screen playable with a gamepad: how focus moves, focus groups, trapping focus in a dialog, layers and the ten menu actions."
+order: 12
+sources:
+  - Engine/Source/Gameplay/MiriGraphics/Api/MiriGraphics/FMiriGraphicsFocusGraph.h
+  - Engine/Source/Gameplay/MiriGraphics/Api/MiriGraphics/FMiriGraphicsInputRouter.h
+  - Engine/Source/Gameplay/MiriGraphics/Api/MiriGraphics/FMiriGraphicsScreenLayers.h
+  - Engine/Source/Gameplay/MiriGraphics/Api/MiriGraphics/FMiriGraphicsInputConfig.h
+  - Engine/Source/Gameplay/MiriGraphics/Api/MiriGraphics/CMiriGraphicsScreenStack.h
+  - Engine/Source/Gameplay/MiriGraphics/Api/MiriGraphics/FMiriGraphicsInspector.h
+  - Engine/Source/Gameplay/MiriGraphics/Api/MiriGraphics/Widgets/MGraphicsActionButton.h
+verifiedAt: 37c95f4067
+---
+
+A mouse player points at a button. A gamepad player moves a highlight between buttons, and the screen decides where each press of the stick or D-pad lands. If you do nothing, the screen works: every focusable widget is a candidate and the nearest one in the direction pressed wins. This page is for the screens where nearest is wrong: a menu column beside an inventory grid, a pause menu over a HUD, a row of tabs above a list.
+
+## How a move is decided
+
+The stack keeps a list of the focusable widgets on screen with their rectangles. A direction press picks a target in three steps:
+
+<Steps>
+<Step title="Respect the control's own rule">
+
+A control with a `nav_up`, `nav_down`, `nav_left` or `nav_right` rule wins over everything else. The rule is `inherit`, `escape`, `stop`, `wrap` or `explicit`; `explicit` also needs the matching `nav_<direction>_target`, the name of the widget to jump to.
+
+</Step>
+<Step title="Look inside the group first">
+
+If the control sits in a **focus group**, the move first looks among the group's own controls, even when a control of another container is closer. Without any group on screen, navigation is plain geometry.
+
+</Step>
+<Step title="Score the candidates">
+
+Among the candidates in the pressed direction, the nearest wins. The score is the distance along the move plus twice the drift across it, so a control straight ahead beats a closer one off to the side <Source symbol="FMiriGraphicsFocusGraph" />.
+
+</Step>
+</Steps>
+
+When nothing has focus yet, the first direction press focuses the top-left control (right or down) or the bottom-right one (left or up). If the screen has a trapped group, the press lands inside it, never on the HUD behind a dialog. A control with no arranged size is never a candidate.
+
+## Devices and the focus ring
+
+The highlight on a focused control is shown only while a gamepad is the active device. The first stick or D-pad press shows it; going back to the mouse or keyboard hides it. A mouse player therefore never sees a focus ring or a `focus` state transition, including on the first button a screen focuses when it opens. The host reports the device with `NotifyInputDevice`; you do not call it yourself.
+
+## Make a menu gamepad-friendly
+
+This walks the usual fixes on a pause menu that opens over a HUD, in the [UI Designer](/docs/ui/ui-designer/).
+
+<Steps>
+<Step title="Group the controls that belong together">
+
+Select the container that holds the buttons (a `VerticalBox` of Resume, Settings, Quit). In **Details**, set `nav_group` to `true`. Group the inventory grid the same way. Groups nest, so a tab row can sit inside the panel that contains the list it controls.
+
+</Step>
+<Step title="Say what happens at the edge">
+
+Set `nav_edge` on the group. `escape` (the default) hands the move to the group around it, and finally to the whole screen. `stop` keeps focus where it is. `wrap` jumps to the far end of the same row or column, so pressing down on Quit lands on Resume. A wrap covers only the row or column the move runs along: down out of a row of tabs still leaves the row.
+
+</Step>
+<Step title="Trap the dialog">
+
+On the container of a confirm dialog or a pause menu, set `nav_trap` to `true`. No direction leaves a trapped group, and the node becomes a group by itself. Combine it with a [modal screen](/docs/ui/game-screens/#modal-screens), which keeps focus inside itself and puts a scrim over what is below.
+
+</Step>
+<Step title="Keep the player's place">
+
+By default a group remembers: moving back into it lands on the control that last held focus, not the one nearest the move. Set `nav_remember` to `false` on a group that should always start at its nearest control, such as a list whose rows change.
+
+</Step>
+<Step title="Check it">
+
+Press **Preview** in the designer toolbar. The tree becomes interactive for focus and gamepad checks. Bindings and animations do not run; leave with <Kbd>Escape</Kbd>.
+
+</Step>
+</Steps>
+
+<Screenshot id="ui-focus-group-preview" alt="The UI Designer in Preview mode with a pause menu open: the Resume button shows the gamepad focus ring and the details panel lists nav_group true, nav_edge wrap on the button column" caption="Preview mode shows the focus ring and where a direction would go." />
+
+A screen built in C++ marks a container with `CMiriGraphicsScreenStack::SetNavGroup` <Source symbol="CMiriGraphicsScreenStack::SetNavGroup" />.
+
+## Where focus goes when screens come and go
+
+- **A screen opens over another.** The widget that held focus is remembered per covering screen. When the top screen pops, focus returns to it instead of resetting to the first control <Source symbol="FMiriGraphicsFocusMemory" />. A widget destroyed in between simply has nothing to restore.
+- **A screen is modal.** It keeps gamepad focus inside itself until it pops. A screen pushed on the `modal` layer is modal.
+- **Scrolling.** When focus lands on a control inside a scroll box, the box scrolls just far enough to show it, so a pad can reach rows that start out of sight.
+
+### Layers
+
+Screens pushed from Visual Scripting with `Push Screen On Layer` go onto one of four named layers. Each layer owns a band of 1000 z values, so a toast never lands under a menu because you picked a bad number <Source symbol="FMiriGraphicsScreenLayers" />.
+
+| Layer | Z band starts at | Behaviour |
+| --- | --- | --- |
+| `game` | 0 | The HUD. Not modal. |
+| `menu` | 1000 | The default. The band the plain `PushScreen` z-order of 1000 always meant. |
+| `modal` | 2000 | Modal, and traps focus. |
+| `toast` | 3000 | Notifications over everything. Not modal. |
+
+An unknown layer name logs a warning and uses `menu`. `Pop Layer` pops every screen on a layer, top first.
+
+## The menu actions
+
+Every device is translated into one set of ten menu actions, so a keyboard, a pad and a touch action behave the same: **NavUp, NavDown, NavLeft, NavRight, Accept, Back, TabPrev, TabNext, ScrollUp, ScrollDown** <Source symbol="FMiriGraphicsInputRouter" />.
+
+| Input | Default |
+| --- | --- |
+| D-pad, left stick | Navigate, with hold-to-repeat |
+| South button | Accept: activates the focused widget directly, a click, a toggle or an open |
+| East button | Back: runs the screen's back handler, then pops the top code-pushed screen |
+| Shoulder buttons | TabPrev and TabNext |
+| Right stick | Scroll |
+
+A held direction waits 0.4 seconds, then repeats every 0.14 seconds and speeds up toward 0.05 seconds. A stick counts as pressed at 0.6 of its range. Accept never synthesises a mouse event; it activates the widget itself.
+
+To drive the same actions from your own input, define actions named `UI.Accept`, `UI.Back`, `UI.NavUp`, `UI.NavDown`, `UI.NavLeft`, `UI.NavRight`, `UI.TabPrev`, `UI.TabNext`, `UI.ScrollUp` and `UI.ScrollDown` in a mapping context; the menu follows them with the same repeat. Keyboard keys reach the router only when bound, so Miri's own keyboard handling is never doubled.
+
+### Show the right button
+
+`KeyPrompt` and `ActionBar` show the button bound to an action for the device in use, in the right controller family, and follow rebinding. `ActionButton` is a button that also shows that glyph and fires when its action does. A UI action such as Back is claimed by the button before the default handling, so a "B Back" hint is also the control. Details, including where to put your own glyph art, are in [Glyphs and action buttons](/docs/ui/game-screens/#glyphs-and-action-buttons).
+
+## Menus built for a mouse
+
+A map or an inventory grid that needs a pointer can opt into an **analog cursor**: set `analog_cursor: true` in the screen's `Input` block, and while a gamepad is the active device the left stick moves a software cursor and South clicks it. The D-pad still navigates. See [Analog cursor](/docs/ui/game-screens/#analog-cursor).
+
+## Check it in the game
+
+Open **Tools > Debug > Game UI Inspector** (<Kbd>Ctrl+Shift+U</Kbd>) during Play-In-Editor. It lists the screens and layers, every focusable widget with the target each direction leads to, and the router bindings. A control whose arrows lead nowhere is the one to fix.
+
+## Related
+
+- [Game screens](/docs/ui/game-screens/#input-modes) for the `Input` block: menu, game or both, cursor and input contexts.
+- [Widgets and layout](/docs/ui/widgets-and-layout/#gamepad-navigation-in-game-screens) for the stack's directional calls.
+- [How-to: a main menu](/docs/ui/how-to-main-menu/).
+- [Screen readers](/docs/ui/screen-readers/): focus changes are what a screen reader announces.

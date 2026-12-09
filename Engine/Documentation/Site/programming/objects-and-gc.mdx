@@ -11,9 +11,10 @@ sources:
   - Engine/Source/Core/Core/Api/Core/FGCObject.h
   - Engine/Source/Core/Core/Api/Core/FReferenceCollector.h
   - Engine/Source/Core/Core/Api/Core/FCoreDelegates.h
+  - Engine/Source/Core/Core/Api/Core/DeferredReleaseFence.h
   - Engine/Source/Core/Core/Api/Core/MClassRegistry.h
   - Engine/Source/Gameplay/Game/Api/Game/MWorld.h
-verifiedAt: 55f27937c
+verifiedAt: e74d0747c
 ---
 
 `MObject` is the garbage-collected base class, the equivalent of Unreal's `UObject`. Actors, components, worlds, subsystems and the engine itself are `MObject`s. The engine keeps every live object in one registry and frees the ones nothing reachable refers to. <Source symbol="MObject" />
@@ -31,6 +32,12 @@ MMyThing* thing = Mowo::FObjectFactory::NewObject<MMyThing>(outer, "MyThing");
 ```
 
 <Source symbol="FObjectFactory::NewObject" /> In gameplay code you rarely call it directly: `MWorld::SpawnActor<T>()` creates actors, and `AActor::CreateDefaultSubobject<T>()` creates components inside an actor's constructor.
+
+- **Names are unique within an outer.** A second `"MyThing"` under the same outer becomes `MyThing_1`, the next `MyThing_2`. Objects with no outer, or created with no name, keep the name they were given. `FObjectFactory::MakeUniqueObjectName(outer, name)` answers the same question without creating anything.
+- **Class defaults are copied.** When the class default object already exists and you pass no constructor arguments, the new object starts with the default object's reflected values. Object references are not copied from the defaults (they would point at the default object's own subobjects), and neither are `MOWO_RUNTIME_ONLY` fields. A struct field is copied whole through the struct's own assignment, so strings, containers and names inside it are real copies; vectors, maps and sets of such structs, nested to any depth, are copied element by element the same way. Constructor arguments win: an object built with arguments keeps what its constructor set.
+- **An explicit template.** `NewObjectFromTemplate<T>(outer, name, archetype)` copies the archetype's reflected values, object references included, except references into the archetype itself or its inners.
+
+Only properties whose type copies safely are copied: numbers, enums, strings, `TObjectPtr` and the standard containers of those. A struct property is left as the constructor made it.
 
 <Callout type="warning">
 The outer does not keep an object alive. An inner keeps its outer alive, not the reverse. Store a new object in an `MPROPERTY` of something reachable, or root it, or the next collection deletes it.
@@ -82,6 +89,8 @@ Inserting a `TObjectPtr` into a container copies it, which runs the barrier, so 
 | `mowo.GC.Incremental` | on | Off runs the whole collection in one frame |
 | `mowo.GC.StepBudgetMs` | 1.0 | Marking budget per frame |
 | `mowo.GC.SweepBudget` | 128 | Objects deleted per frame |
+| `mowo.GC.Log` | off | Logs one Debug line per collection that freed objects: live counts, freed, time in the collector, steps and objects still waiting to finish destroying |
+| `mowo.GC.Verify` | off | Runs the verify pass after every collection and logs each broken assumption as an error |
 
  `FMObjectArray::CollectGarbage()` runs a full synchronous collection when you need one. `FCoreDelegates::OnPreGarbageCollect()` and `OnPostGarbageCollect()` fire around each collection.
 
@@ -90,6 +99,42 @@ Inserting a `TObjectPtr` into a container copies it, which runs the barrier, so 
 To remove an actor, call `MWorld::Destroy(actor)`. For other objects, `MarkPendingKill()` flags the object as destroyed; weak pointers to it read null at once, and the next collection frees it. <Source symbol="MWorld::Destroy" />
 
 When the collector frees a destroyed object, it clears every traced reference to it: a `T*` or `TObjectPtr` property, a vector element or a map value becomes null, and a set element or map key is erased. A destroyed object is freed even if it is rooted. Untraced pointers (locals, members without `MPROPERTY`) are not cleared; use `TWeakObjectPtr` for those.
+
+### Two-phase destroy
+
+The collector never waits for the GPU. An unreachable object goes through three virtual calls: <Source symbol="MObject::BeginDestroy" />
+
+1. `BeginDestroy()` runs in the collection that found it. Start releasing anything another thread still uses here.
+2. `IsReadyForFinishDestroy()` is asked in that collection and again every frame after it. Return `false` while the render thread or the GPU may still read what you released.
+3. `FinishDestroy()` runs once the object is ready, then the object is deleted.
+
+An object that is not ready waits on a list, and so does its whole outer chain, so an inner is never left pointing at a freed outer. Always call the base class implementation from an override.
+
+The usual case is a GPU resource. `FDeferredReleaseFence` releases it on the render side after every frame that could have used it has finished, and reports when that has happened: <Source path="Engine/Source/Core/Core/Api/Core/DeferredReleaseFence.h" />
+
+```cpp nocompile
+void MMyMeshHolder::BeginDestroy() {
+	Super::BeginDestroy();
+	m_ReleaseFence.BeginFence([mesh = std::move(m_Mesh)]() mutable {
+		mesh.Reset();
+	});
+}
+
+bool MMyMeshHolder::IsReadyForFinishDestroy() {
+	return Super::IsReadyForFinishDestroy() && m_ReleaseFence.IsFenceComplete();
+}
+```
+
+`FMObjectArray::FlushPendingFinishDestroy()` drains the render side and finishes every waiting object; the engine calls it at shutdown and when a module unloads. The drain waits for the render and RHI threads and then the GPU for at most its timeout, and logs which one did not finish, so a stuck thread or GPU cannot hang the unload. `MStaticMeshComponent` releases its default material this way.
+
+### Why is an object still alive
+
+Two console commands answer what keeps an object from being collected:
+
+- `mowo.GC.Refs <name>` logs the shortest chain from a root (or an `FGCObject`, or the destroy wait list) to every live object with that name, naming the property each link goes through. Use `Outer.Name` to narrow it, or `#<index>` for one object. An object with no chain is collected next time.
+- `mowo.GC.VerifyNow` runs the verify pass once: it looks for roots that were deleted while still rooted, outers and reflected references that point at freed objects, and `FGCObject`s that report objects that no longer exist. `mowo.GC.Verify 1` runs it after every collection.
+
+`FMObjectArray::FindReferenceChain()` and `VerifyReferences()` return the same answers to code.
 
 ## Smart pointers
 
@@ -137,13 +182,13 @@ Report the field itself, not a copy, so a reference to a destroyed object is cle
 
 ## Classes and default objects
 
-Every reflected class has an `MClass` descriptor: its name, super class, size, property table, function table and trace function. `MClassRegistry` finds one by C++ type or by name, and `MClass::GetDefaultObject()` returns the class default object, the instance that holds the class's default property values. <Source symbol="MClassRegistry::FindByName" />
+Every reflected class has an `MClass` descriptor: its name, super class, size, property table, function table and trace function. `MClassRegistry` finds one by C++ type and `FReflectionLookup::Class` by name (through the name's hash, so the lookup keeps working in a packaged game whose reflected names are stripped), and `MClass::GetDefaultObject()` returns the class default object, the instance that holds the class's default property values. <Source symbol="MClassRegistry::FindByName" />
 
 ```cpp nocompile
-Mowo::MClass* cls = Mowo::MClassRegistry::Get().FindByName("ADoor");
+Mowo::MClass* cls = Mowo::FReflectionLookup::Class(Mowo::FReflectionKey::FromText("ADoor"));
 Mowo::MObject* defaults = cls->GetDefaultObject();
 ```
 
-Spawning copies the default object's reflected values onto the new actor, and a saved level stores only the properties that differ from it, so raising a default reaches every instance that never overrode the field.
+Creating an object copies the default object's reflected values onto it (see [Creating objects](#creating-objects)), and a saved level stores only the properties that differ from it, so raising a default reaches every instance that never overrode the field.
 
 `FName` is the interned string used for object, class and property names: comparing two names compares indices.

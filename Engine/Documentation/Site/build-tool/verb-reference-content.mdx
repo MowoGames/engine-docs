@@ -1,0 +1,121 @@
+---
+title: Content commands
+sidebarTitle: Content commands
+description: What mbt asset, ddc, mdf, crypto, localize, vcs and upgrade-project do to a project's content, which helper tools they need, and the common invocations.
+order: 6
+sources:
+  - Engine/Documentation/Generated/cli.json
+verifiedAt: f3752fb553
+---
+
+The verbs on this page read and change a project's content without opening the editor. [Commands](/docs/build-tool/commands/) lists them in one line each; the [mbt command reference](/docs/reference/mbt-cli/) lists every option with its default. This page says what each one does, which native helper it runs, and when to reach for it.
+
+Several verbs are thin wrappers around a native tool that `mbt` runs for you. When the tool has not been built, the verb says so and names the build to run:
+
+| Tool | Build it with | Used by |
+|---|---|---|
+| `MdfTool` | `mbt build -t MdfTool` | `mdf validate`, `convert`, `fmt`; `asset diff`, `merge`, `verify` |
+| `MowoGame` | `mbt build -t MowoGame` | `asset import`, `migrate`, `primary`, `resave`, the component check of `verify`; `mdf retype-refs` |
+| `MeafBuilder` | `mbt build -t MeafBuilder` | `asset sizes` (without it archives count as one file each); `cook` |
+
+A verb that needs `MowoGame` and cannot find it exits 2.
+
+## asset
+
+### verify
+
+```powershell
+./mbt.cmd asset verify D:/Projects/MyGame/MyGame.mproject
+./mbt.cmd asset verify D:/Projects/MyGame --strict --json
+```
+
+Parses every asset of the project and reports corrupt files, unresolved references, assets saved by a newer engine than this one, and orphan actor files. `--strict` fails on warnings and stale assets as well; `--json` prints a JSON counts line first. A second pass checks every component and property in levels, prefabs and actor files against the registered types: an unknown component, an unknown property or a wrong-typed value is an error with `file:line`. Names renamed in `Config/Redirects.ini` stay valid. That second pass is skipped with a warning when there is no `.mproject` or `MowoGame` is not built. Run `verify` in CI before cooking; [Cooking](/docs/content-pipeline/cooking/) runs a similar gate itself.
+
+### resave and migrate
+
+`asset resave <project>` rewrites text assets and levels in the current formats: it refreshes import tables and version mirrors and gives actors stable sort keys, and writes nothing that is already current. `--report-only` writes nothing, and `--report <file>` also saves the report. Run it after an engine update so the diff of the next real edit is small.
+
+`asset migrate <project>` converts a project's text assets into packages under their own extensions (levels become `.mmap` plus an `__ExternalActors__` folder). A mesh package's `.mmeshmeta` and `.manimmeta` settings move into its payload. `--report-only` previews it. `--source-art` additionally moves texture and model sources from `Assets/` to `SourceArt/` and imports them as binary packages (`.tex`, `.mesh`, `.skmesh` and so on). See [Versioning and upgrading](/docs/content-pipeline/versioning-and-upgrade/) for when to run each.
+
+### import
+
+```powershell
+./mbt.cmd asset import RawSources/Hero.fbx --project D:/Projects/MyGame/MyGame.mproject --out Assets/Characters
+```
+
+Imports a source model through the same translators as the editor's Import dialog. The importers available are the ones the project's `Config/Features.ini` enables: a format whose Feature or Kit is off is refused, and the message names it. `--out` is the folder for the packages (default `Assets/Imported`). `--options` passes translator options as `key=value;key=value`; each translator has its own defaults, for example `cameras=0;bake=1;zUp=1` for Alembic. [Importing assets](/docs/content-pipeline/importing/) describes what each translator produces.
+
+### sizes
+
+```powershell
+./mbt.cmd asset sizes --package Saved/Packaged/MyGame
+./mbt.cmd asset sizes --package Saved/Packaged/MyGame --against build/Release/1.3.0/win64/Package --top 40
+```
+
+Groups a package's bytes by asset type and by directory, so a Steam download or a microSD load time can be traced to what grew. `--against` prints the difference to an earlier package, `--top` limits the rows per table (default 25), and `--json` prints one JSON object instead of tables. Archive contents are expanded by `MeafBuilder`, with exact sizes. An archive it cannot open, such as an encrypted one, counts as a single file. Directories are cut at three segments, and an archive's entries are prefixed with the archive's name. A path with no known [file type](/docs/content-pipeline/file-types/) groups as `other`.
+
+### diff, dump, merge, primary
+
+| Verb | Use |
+|---|---|
+| `asset diff <before> <after>` | Property-level diff of two MDF documents or asset packages |
+| `asset dump <file>` | Prints an asset package as text; it is the git textconv for the binary asset types |
+| `asset merge <base> <ours> <theirs>` | Three-way property merge; the result replaces `<ours>`. `--visual-script` merges `.vscript` files by node id. Without `MdfTool` it falls back to git's line merge and warns |
+| `asset primary <project>` | Lists primary assets with their chunks and cook rules. `--write-chunks` regenerates `Config/Chunks.ini` from those rules |
+
+`diff`, `dump` and `merge` are the drivers git runs once `mbt vcs setup` has registered them (below).
+
+## ddc
+
+`ddc info`, `prune`, `purge` and `serve` inspect and manage a project's derived data cache. Without `--project` mbt walks up from the working directory to find the project. `prune` trims least-recently-used entries to `--max-size` MB (default 32768, the engine's own cap); `info --top <n>` lists the largest entries; `purge` empties the local tier. `serve` runs the MowoDDC HTTP server over a folder and listens on every interface (`--bind 0.0.0.0`) unless you pass another address, so give it `--token` before exposing it to a network. Details, the three shared tiers and the environment variables are in [Derived data cache](/docs/content-pipeline/derived-data-cache/).
+
+## mdf
+
+```powershell
+./mbt.cmd mdf validate --schema Assets
+./mbt.cmd mdf fmt --check Assets
+./mbt.cmd mdf convert --to-binary Assets/Maps/Main.mmap -o Main.mdfb
+```
+
+`validate` parses files (text or binary) and prints `OK` or `line:col` errors; `--schema` also checks root type, `schema_version` and known child nodes. `fmt` rewrites text files in canonical form in place and keeps comments; `fmt --check` writes nothing and exits non-zero when a file would change, which makes it a CI gate. `convert` switches one file between text and `mdfb` binary; without `-o` the output is the input with the other extension. `retype-refs` rewrites saved asset paths as typed `AssetRef` values wherever reflection declares the field an asset reference; `--dry-run` only counts. It skips `Saved/` and `Intermediate/`. The format itself is in [MDF](/docs/content-pipeline/mdf/).
+
+## crypto
+
+```powershell
+./mbt.cmd crypto generate --project D:/Projects/MyGame/MyGame.mproject
+./mbt.cmd crypto show --project D:/Projects/MyGame/MyGame.mproject
+```
+
+| Verb | Use |
+|---|---|
+| `generate` | Makes the content encryption key and the signing key pair, and writes `Config/DefaultCrypto.ini`; commit that file. Existing keys are kept. `--encryption` or `--signing` makes only one; `--force` replaces keys |
+| `show` | Says which keys the project has without printing them |
+| `import-signing-key --file <key>` | Puts the signing private key of the project's public key into your user key store: a new machine, a teammate |
+| `migrate` | Moves a signing private key committed in `DefaultCrypto.ini` (the older layout) into the user key store and rewrites the file without it |
+| `keygen --out <file>` | Writes a fresh hybrid signing key (Ed25519, ML-DSA-65, SLH-DSA-192s) to a file and prints its fingerprint |
+
+The signing private key never goes in the repository. After `generate`, mbt prints where it stored the key; back it up, and give a build machine its contents as a secret. `--force` is destructive: a build made with a new key cannot open archives an earlier build shipped, and patches and DLC for it must use the old keys. [Signing and encryption keys](/docs/shipping/signing-and-encryption-keys/) has the policy.
+
+## localize
+
+```powershell
+./mbt.cmd localize extract --project D:/Projects/MyGame --locale ru --locale uk
+./mbt.cmd localize export --project D:/Projects/MyGame --locale ru --format xliff
+./mbt.cmd localize import --project D:/Projects/MyGame --locale ru --file ru.xlf
+```
+
+`extract` scans the project's `Source` and `Content` folders (or the folders you give with `--dir`), merges what it finds into `Assets/Localization`, regenerates the `--source-locale` (default `en`) from the authored English, and creates each `--locale` that is missing. It prints how many strings were added, stale, orphaned, pruned and untranslated. A key whose text is gone is marked `@orphan`, and `--prune` deletes it instead. `--dry-run` writes nothing, `--strict` exits non-zero when a key is declared twice with different English, and `--list-unkeyed` lists UI text without a `text_key`, which cannot be translated.
+
+`export` writes a locale as gettext PO or XLIFF 1.2 (`--format po|xliff`, default `po`) for a translator and prints how many strings are untranslated and how many need review. `import` merges a translated `.po`, `.xlf` or `.xliff` back; `--dry-run` reports what would change. `export` needs the locale's tables to exist, so run `extract --locale <code>` first. The runtime side is [Localization](/docs/ui/localization/).
+
+## upgrade-project and vcs
+
+`mbt upgrade-project --project <p>.mproject` migrates a project across engine versions. It applies the migration list for every version between the one the project was saved with and this engine, after backing up each file it touches to `Saved/UpgradeBackups`. `--dry-run` prints every change and writes nothing. See [Versioning and upgrading](/docs/content-pipeline/versioning-and-upgrade/).
+
+`mbt vcs setup` registers the Mowo merge and diff drivers (the `asset merge`, `diff` and `dump` verbs above) in the repository's local git config. It is idempotent and never touches the global config. `--check` writes nothing and exits 1 when the drivers are not registered, so a CI job or a pre-commit hook can verify a clone. See [Source control](/docs/editor/source-control/).
+
+## Related
+
+- [Commands](/docs/build-tool/commands/)
+- [Packaging and delivery commands](/docs/build-tool/verb-reference-packaging/)
+- [mbt in CI](/docs/build-tool/ci-and-json-output/)

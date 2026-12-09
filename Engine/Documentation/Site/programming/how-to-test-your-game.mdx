@@ -1,0 +1,145 @@
+---
+title: "How to: test your game"
+sidebarTitle: "How to: test your game"
+description: Add a test target to a game project, write a headless gameplay case, place a functional test in a level, and run both from the command line and editor.
+order: 25
+sources:
+  - Engine/Source/Gameplay/Game/Api/Game/AFunctionalTest.h
+verifiedAt: 39f5ff6b6e
+---
+
+A game has two kinds of tests. A **project test** is a small C++ program that links your game module, builds a world with no window and no GPU, and checks what your code did. A **functional test** is an actor you place in a level; it drives the level while the game runs and reports pass or fail. This guide sets up both and runs them from the command line and from the editor.
+
+You need a game project with a game module under `Code/`. If you have none yet, start with [The game module](/docs/programming/game-module/).
+
+<Steps>
+<Step title="Add a test target">
+From the engine folder, run `mbt newtest` with the project root, the folder that holds the `.mproject`:
+
+```bash
+./mbt.cmd newtest --project "D:/Projects/Garden"
+```
+
+The command prints `Created test target GardenTests` and the line to run it. `--module <Name>` picks the game module the tests link; without it the project's first module under `Code/` is used. The command stops with an error when the folder has no `.mproject` or the module does not exist, so create a class first if the project is empty.
+
+It writes four files and leaves any that already exist alone:
+
+| File | What it is |
+| --- | --- |
+| `Code/GardenTests.Target.cs` | A `Test` target named `GardenTests`, for the Debug, Dev and DebugGame configurations. It never ships. |
+| `Code/GardenTests/GardenTests.Build.cs` | The test module. It depends on the test kit and on your game module. |
+| `Code/GardenTests/Impl/ProjectTestWorld.h` | `FProjectTestWorld`, a headless `MWorld` with `Spawn<T>()` and `Tick()`. |
+| `Code/GardenTests/Impl/ExampleTests.cpp` | One example case, `Garden-world-ticks`. |
+</Step>
+<Step title="Run the example case">
+Run the project's tests with the manifest path:
+
+```bash
+./mbt.cmd test --project "D:/Projects/Garden/Garden.mproject"
+```
+
+`mbt` builds each `*Tests` target in `Code/`, asks the executable for its cases, runs every case in a process of its own and writes a JUnit report, whose path it prints. You should see `Project tests passed` with the counts. Only your project's targets are built; the engine's own suite does not run.
+
+| Option | Effect |
+| --- | --- |
+| `--filter <text>` | Run the cases whose name matches |
+| `--tag <tag>` | Run cases with that tag, for example `project` |
+| `--target <Name>` | Run one test target when the project has several |
+| `-c <config>` | Build and run another configuration |
+| `--no-build` | Reuse the last build |
+| `--cpu-only` | Leave out cases that need a GPU |
+| `--allow-skips` | Accept skipped cases |
+
+The exit code is 0 when everything passed, 1 when a case failed or the build failed, and 2 when the project has no test target or when cases were skipped and you did not pass `--allow-skips`. Exiting 2 on a skip is deliberate: a partial run must not read as a full one.
+</Step>
+<Step title="Write a gameplay case">
+Open `ExampleTests.cpp`. A case is a function that returns whether it passed and reports the verdict through `FTestReport`. Add one that spawns an actor and ticks the world:
+
+```cpp wrap
+#include <TestKit/MowoTest.h>
+
+#include "ProjectTestWorld.h"
+
+static bool RunSpawnTest() {
+	Mowo::FProjectTestWorld fixture;
+	Mowo::AActor* actor = fixture.Spawn<Mowo::AActor>();
+	fixture.Tick(30);
+
+	const bool ok = actor != nullptr && fixture.World().GetActors().size() == 1;
+	Mowo::FTestReport::ReportResult(ok);
+
+	return ok;
+}
+
+MOWO_TEST_FUNCTION_OPTS("Garden-spawn", "[project]", &RunSpawnTest, ::Mowo::FTestCaseOptions().WithDescription("an actor spawns and survives 30 ticks"));
+```
+
+Replace `AActor` with one of your own classes. Because your game module is linked into the test executable, its classes are registered before the first case runs, so `Spawn<AWaterTimer>()` works with no loading step. Call `Tick(frames, deltaSeconds)` to advance the world; the default step is one sixtieth of a second.
+
+Three things matter in a case:
+
+- **Report a verdict.** `ReportResult(true)` or `ReportResult(false)` once. A case that reports nothing fails as a hollow pass.
+- **Skip honestly.** `FTestReport::ReportSkipped("why")` marks a case that could not run, for example a fixture file that is missing. The run exits 2 until you pass `--allow-skips`.
+- **Tag it.** The second argument is a bracketed, lower case tag list. `FTestCaseOptions` adds a description, a timeout (`WithTimeout`), or a host gate (`OnlyOn`).
+
+Run it again with `--filter Garden-spawn`. The new case appears in the output by name.
+</Step>
+<Step title="Place a functional test in a level">
+Some behaviour only makes sense in a real level: a door that must open when the player walks up to it. `AFunctionalTest` is an actor made for that. At Begin Play it calls `OnStartTest`; you override that event, drive the level, and finish with `FinishTest`.
+
+1. Open the **Class Viewer** (**Window > Class Viewer**), type `FunctionalTest`, and place `AFunctionalTest` in the level. Or create a Visual Scripting class whose parent is `AFunctionalTest` and place that.
+2. In the **Details** panel, set **Test Name** (the actor's name is used when it is empty) and **Time Limit**. The limit is in seconds, at least 0.1, and 30 by default.
+3. In the class's graph, add an **On Start Test** event. Do the work, call **Assert True**, **Assert Equal Int** or **Assert Near** along the way, and end with **Finish Test**.
+
+An assertion that fails records its message and keeps the test running; **Finish Test** with `Passed` true still ends as a failure if any assertion failed. A test that never finishes fails when its time limit runs out, with the message `timed out after <n> s`. Each result is logged as `[FunctionalTest] PASS <name>` or `[FunctionalTest] FAIL <name>` and collected in `FFunctionalTestResults`.
+
+Press <Kbd>F5</Kbd> to play the level. Watch the **Output Log** for the PASS or FAIL line of every test you placed.
+</Step>
+<Step title="Run a functional test from a case">
+The same actor runs without a window. `AFunctionalTest::RunToCompletion` ticks a world until every functional test in it has finished or a game-time budget runs out, and `FFunctionalTestResults` holds what they reported:
+
+```cpp wrap
+static bool RunFunctionalTests() {
+	Mowo::FProjectTestWorld fixture;
+	Mowo::FFunctionalTestResults::Get().Clear();
+
+	// Spawn your test class here: a C++ subclass or a Visual Scripting class.
+	fixture.Spawn<Mowo::AFunctionalTest>();
+
+	const bool finished = Mowo::AFunctionalTest::RunToCompletion(fixture.World(), 5.0f);
+	const bool ok = finished && !Mowo::FFunctionalTestResults::Get().AnyFailed();
+	Mowo::FTestReport::ReportResult(ok);
+
+	return ok;
+}
+```
+
+`RunToCompletion` returns false when the budget ran out, so a test that hangs fails the case instead of hanging the run. The spawned base class never calls `FinishTest`, so as written this case fails with a timeout: that is the quickest way to see a failure message in the report. Spawn your own class to make it pass.
+</Step>
+<Step title="Run the cases from the editor">
+Open your project in the editor and open the **Automation** panel (**Window > Debug & Profiling > Automation**). It lists the engine's test cases and the cases of every `*Tests` target in your project's `Code/`, once those targets are built. A target that is not built is reported as not built instead of listed.
+
+- **Run selected** runs what you selected, or what the search box shows when nothing is selected.
+- **Run failed** runs again every case that failed or crashed.
+- **Headless** leaves out cases that open a GPU window.
+- **Stop** cancels the run and the case in progress.
+
+The panel lists the same cases `mbt test --project` runs, so the two never disagree about what exists.
+</Step>
+</Steps>
+
+## What a run looks like
+
+Each case runs in its own process with its own user-data folder, so a case that leaks state or crashes cannot damage the next one. A crash is reported as `CRASH`, not as a failure. A case that fails is run once more, and a pass on the rerun is counted and named as flaky rather than hidden.
+
+Keep cases deterministic. Do not sleep to wait for something; tick the world by the amount of time you mean. A case that writes files must remove what it made.
+
+<Callout type="tip">
+Tag the few cases that prove an area starts with `[smoke]`, and run `mbt test --project <manifest> --tag smoke` as the quick loop while you work. Run the whole set before you merge.
+</Callout>
+
+## Where to go next
+
+- [Script events](/docs/programming/script-events/) explains how a Visual Scripting class overrides an event of its C++ parent, which is how a functional test class works.
+- [Editor automation](/docs/editor/automation/) covers editor scripts, which are a different tool from project tests.
+- [Command line reference](/docs/build-tool/commands/) lists every `mbt` option.

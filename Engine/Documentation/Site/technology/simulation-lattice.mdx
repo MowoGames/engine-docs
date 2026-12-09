@@ -1,0 +1,276 @@
+---
+title: Mowo Simulation Lattice (MSL)
+description: Five levels of simulation detail for characters, vehicles and props, chosen by importance, with a budgeted scheduler and compact state for far entities.
+order: 4
+status: partial
+sources:
+  - Engine/Source/Simulation/MSL/Api/MSL/SimulationLattice.h
+  - Engine/Source/Simulation/MSL/Api/MSL/SimulationAgentComponent.h
+  - Engine/Source/Simulation/MSL/Api/MSL/SimulationChannelGate.h
+  - Engine/Source/Gameplay/Game/Api/Gameplay/SimulationLatticeSystem.h
+  - Engine/Source/Gameplay/Game/Api/Game/MSimulationLatticeSubsystem.h
+  - Engine/Source/Gameplay/Game/Api/Gameplay/SignificanceSystem.h
+  - Engine/Source/Simulation/AINavigation/Api/AINavigation/CrowdSystem.h
+  - Engine/Source/Gameplay/MTI/Api/MTI/TrafficLattice.h
+verifiedAt: f2764f487c
+---
+
+Mowo Simulation Lattice (MSL) decides how much of the world is simulated, and how fully. A pedestrian in front of you thinks, perceives and animates in full. One two blocks away decides a few times a second and holds still between animation updates. One across town is a small record that advances in closed form. You add one component to an actor, pick a profile, and the lattice does the rest inside a CPU budget you set.
+
+<Callout type="note">
+**Status.** Available: the five tiers with hysteresis and minimum time in tier, per-class profiles, the per-tier caps, staged promotion, the budgeted scheduler, compact far state with reconciling reactivation, and queued events for dormant agents. Crowds and Mowo Traffic Intelligence (MTI) vehicles and pedestrians are lattice agents, and animation, behaviour and state trees, perception, particles and sounds follow each agent's tier. World events from Mowo Unified World Interaction (MUWI) raise importance, the [Mowo Render Budget Governor (MRBG)](/docs/technology/render-budget-governor/) steers the budget, and Visual Scripting can read, pin and force tiers and hear every tier change. Not built: profiles are registered from C++ only (there is no profile asset or profile editor), and the lattice has no Mowo Trace channel of its own.
+</Callout>
+
+## What you'll see in your game
+
+- **A crowd coming around a corner.** Pedestrians out of view stand in cheap tiers. When the player turns the corner they are promoted a few per frame, most important first, so the frame time does not spike and the crowd fills in over several frames.
+- **A guard you shot at across the street.** Combat raises his importance and holds it for the profile's combat memory, so he keeps thinking in full while he is fighting, even a little further away than an idle guard would.
+- **A city you left.** Agents far away stop animating and become compact records. When you drive back, the lattice advances each record over the time you were gone and proposes where the agent stands now. The agent appears there only if the spot is valid, so nobody teleports into a wall.
+- **A quest character.** Mark her quest relevant, or pin her to a tier, and she stays at full detail wherever she is.
+
+## How it works
+
+### The tiers
+
+| Tier | Editor label | Meaning | What runs |
+|---|---|---|---|
+| Full | S0 | Near and important | Every system at full rate: gameplay, physics, animation |
+| Near | S1 | Near but less important | Reduced AI rate, full animation, physics where it matters |
+| Mid | S2 | Mid distance | Occasional decisions, animation ten times a second, simplified movement, no effects or sounds |
+| Far | S3 | Far | A compact record (route, activity, schedule slot) advanced every few seconds; no animation |
+| Dormant | S4 | Very far | Stored, not advanced; events queue until it wakes. With a profile's dormant despawn on, the entity leaves the world |
+
+The Simulation Lattice panel and the Project Settings page label the tiers S0 to S4; the Visual Scripting nodes pass the tier as a number, 0 Full to 4 Dormant.
+
+### Importance
+
+Every frame the lattice scores each agent from 0 to 1 as a weighted sum of seven factors: proximity to the nearest observer, visibility, recent combat, recent interaction, quest relevance, audio relevance and network relevance. Proximity is 1 at the observer and falls to 0 at the profile's maximum distance. The observer is the main camera unless a server passes its players' view points.
+
+| Factor | Default weight | Fed by |
+|---|---|---|
+| Proximity | 0.75 | Distance to the nearest observer |
+| Visibility | 0.15 | Whether the agent is seen |
+| Combat | 0.5 | A combat notification, held for 8 s |
+| Quest | 0.25 | The agent's **Quest Relevant** flag |
+| Interaction | 0.4 | An interaction notification, held for 5 s |
+| Audio | 0.1 | Audio relevance set by code |
+| Network | 0.2 | Network relevance set by code |
+
+World events from MUWI feed importance without any code of yours. A Hit puts its source and its target in combat. A PlayerInteraction puts its target in interaction. An Explosion puts every agent within its radius in combat and sends each of them a `muwi.Explosion` event with the blast's position, radius and energy. A dormant agent, even one that has left the world, gets the event when it wakes.
+
+### Hysteresis, time in tier and caps
+
+<Flow steps={["Score", "Resolve tier", "Demote now", "Promote, capped", "Schedule channels"]} highlight={3} caption="One lattice update. Demotions apply at once; promotions wait their turn." />
+
+Each tier has an enter score and a lower exit score, so an agent near a boundary does not flicker between tiers. It also has a minimum time in the tier. A pin, a cell streaming out or a tier cap moves an agent at once. Promotions are limited to `msl.MaxActivationsPerFrame` per frame, most important first. Per-tier caps (`msl.MaxFull`, `msl.MaxNear`, `msl.MaxMid`, `msl.MaxFar`) push the least important agents down a tier; Far overflow goes dormant.
+
+The `Default` profile:
+
+| Tier | Enter / exit score | Minimum time | Seconds between runs: Decision, Pathfinding, Perception, Animation, Physics, Cosmetics |
+|---|---|---|---|
+| Full | 0.80 / 0.70 | 1 s | every frame for all six |
+| Near | 0.55 / 0.45 | 1 s | 0.1, 0.25, 0.1, every frame, every frame, 0.1 |
+| Mid | 0.30 / 0.22 | 2 s | 0.5, 1, 0.5, 0.1, 0.1, off |
+| Far | 0.08 / 0.05 | 3 s | 2, off, off, off, off, off |
+| Dormant | n/a | n/a | all off |
+
+A tier rule also names a physics class: GameplayCritical, StaticCollision, Simplified, VisualOnly or FarState. The lattice removes the rigid body in the FarState and VisualOnly classes and restores it when the agent comes back. Converting a body to kinematic is left to the agent's domain, because only the domain knows whether that is safe.
+
+### What each tier throttles
+
+The systems that own a channel read the agent's tier themselves through one gate, so one profile and one budget set every rate. A component on a child entity, such as an effect parented under a pedestrian, follows the nearest agent above it.
+
+| Channel | System | Not due yet | Off in this tier |
+|---|---|---|---|
+| Decision | Behaviour trees | Waits and banks the time; a changed observed blackboard key still ticks at once | Holds the tree where it is |
+| Decision | State trees | Waits and banks the time; an event sent to the tree still ticks at once | Holds the tree; events sent meanwhile are handled when it wakes |
+| Perception | AI perception | Waits; memory ages by the banked time on the next run | Senses nothing and forgets nothing |
+| Animation | Animators | Holds the pose and banks the time for the next evaluation | Holds the pose, drops the time and stops root motion |
+| Cosmetics | Particle emitters | Banks the time and replays it in steps when due | Holds the effect and drops the time |
+| Cosmetics | Sounds | Keep playing | Paused, resumed when the tier allows Cosmetics again |
+
+A lattice agent skips the significance-based rates of these systems, so it is never throttled twice. Emitters marked **Always Relevant** ignore the tier. With `msl.Enable` at 0 every channel runs again on the next frame and paused sounds resume. The [Mowo Animation Scheduler (MAS)](/docs/technology/animation-scheduler/) uses the tier as its default importance source.
+
+### Coming back without a teleport
+
+When an agent returns from Far to Mid, its domain advances the far record over the time it was away and proposes a position. The lattice asks the domain whether the spot is valid. If it is rejected, or the domain has no estimate, the agent stays where it was last simulated exactly. The lattice counts how far the domain had to correct its estimate and reports the mean as divergence.
+
+Events posted to a dormant agent are queued and delivered in order when it wakes, so a gunshot or a quest update is never lost because the agent was far away.
+
+### Domains
+
+A domain is the system that owns an agent's tier hooks. The engine registers these:
+
+| Domain | Used by |
+|---|---|
+| `Crowd` | Crowd members. A crowd member without an agent gets one with the `CrowdMember` profile; each tier maps to a crowd tier, so Far members move as the cheap particle flow |
+| `MTI.Vehicle`, `MTI.Pedestrian` | [MTI](/docs/technology/traffic-intelligence/) vehicles and pedestrians, with their own profiles |
+
+An agent with an empty **Domain** still gets tiers and rates. Your own systems plug in through the C++ interface below.
+
+## Set it up in the editor
+
+<Steps>
+<Step title="Check that the lattice is on">
+Open **Project Settings ▸ Engine ▸ AI** and find the **Mowo Simulation Lattice (MSL)** section. **Simulation Lattice** is on by default.
+
+<Screenshot id="technology-simulation-lattice-settings" alt="Project Settings open on the AI page, scrolled to the MOWO SIMULATION LATTICE (MSL) section showing Simulation Lattice, CPU Budget, Activations Per Frame, the four tier caps and Debug View" caption="The Mowo Simulation Lattice (MSL) section of Project Settings ▸ Engine ▸ AI." />
+</Step>
+<Step title="Add a SimulationAgent to an actor">
+Select an actor in the level, choose **Add Component** in Details and pick **SimulationAgent** from the AI category. Pedestrians, parked cars, residents and anything else that should be throttled by distance are candidates. Crowd members and MTI traffic join the lattice by themselves.
+
+<Screenshot id="technology-simulation-lattice-add-component" alt="Details panel of a selected character actor with the Add Component menu open on the AI category and SimulationAgent highlighted" caption="Adding a SimulationAgent component." />
+</Step>
+<Step title="Pick a profile and set the fields">
+In the component, choose a **Profile** from the list of registered profiles. An unknown name falls back to `Default`; the picker lists it as unregistered. Set **Domain** only if a system owns this agent's tier hooks. Tick **Quest Relevant** for story characters. **Pinned Tier** holds the agent in a tier: -1 lets importance decide, 0 to 4 pins it.
+
+| Field | Effect |
+|---|---|
+| **Profile** | The simulation profile the agent uses |
+| **Domain** | The system that owns the agent's tier hooks (`Crowd`, or a name your game registers) |
+| **Quest Relevant** | Adds the quest importance factor |
+| **Pinned Tier** | -1 lets importance decide; 0 to 4 holds the agent in that tier |
+
+<Screenshot id="technology-simulation-lattice-agent-details" alt="Details panel of a SimulationAgent component during Play: the Profile picker, Domain, Quest Relevant, Pinned Tier, and the Profile Status, Live Tier and Importance rows filled in" caption="A SimulationAgent in Details during Play." />
+</Step>
+<Step title="Play and watch the tiers">
+Press Play. In **Window ▸ Debug & Profiling ▸ Simulation Lattice** you see the agents per tier. Set **Debug View** in the panel (or `msl.Debug`) to put a coloured marker on every agent in the viewport.
+
+<Screenshot id="technology-simulation-lattice-panel" alt="The Simulation Lattice panel docked beside the viewport during Play in a city level, with the Agents row showing counts in every tier, and the viewport showing tier-coloured markers with labels (msl.Debug 2)" caption="The Simulation Lattice panel with the debug view on." />
+</Step>
+<Step title="Tune the budget and caps">
+Raise or lower **CPU Budget**, **Activations Per Frame** and the four caps (**S0 Full Cap** to **S3 Far Cap**) in **Project Settings ▸ Engine ▸ AI**, or set the matching `msl.` variables. Watch the panel's CPU row: it shows the time spent against the budget and flags OVER.
+</Step>
+</Steps>
+
+## Inspect it while it runs
+
+- **Panel.** **Window ▸ Debug & Profiling ▸ Simulation Lattice** shows the state (disabled, not running, or running with the clock and frame count), agents per tier and despawned dormant records, CPU per tier against `msl.BudgetMs`, scheduled AI and path updates and deferred jobs, activations this frame and held, spikes and capped demotions, reconciles, corrections and the mean divergence in metres. Below them is the list of the most important agents with their tier (pinned or waking when they are), importance, distance and profile. **Debug View** cycles the viewport markers; **Log Stats** runs `msl.Stats`.
+- **Viewport markers** (`msl.Debug`). 1 draws a marker per agent coloured by tier; 2 also writes the tier and importance beside it.
+- **Details.** A SimulationAgent shows **Profile Status**, **Live Tier** (marked pinned, or waiting for an activation slot) and **Importance**: the score, the distance in metres, the seconds in the tier and whether it is in view. In the edited level, outside Play and Simulate, it shows that the lattice is not running.
+- **Console.** `msl.Stats` logs the last frame's statistics and the running totals.
+- **Mowo Trace.** The lattice has no trace channel of its own, so a trace does not list tier counts. Use the panel and `msl.Stats` for those. The governor's `mrbg` channel shows when it moved the simulation budget. See [Mowo Trace](/docs/technology/mowo-trace/).
+
+<Screenshot id="technology-simulation-lattice-viewport-markers" alt="Game viewport during Play looking down a busy street, with msl.Debug 2: coloured tier markers above pedestrians and cars, each labelled with its tier and importance" caption="The viewport debug view, labels on." />
+
+## Visual Scripting
+
+Tiers are numbers: 0 Full, 1 Near, 2 Mid, 3 Far, 4 Dormant. The world's **Simulation Lattice Subsystem** has these nodes. Every call is a safe no-op (false, -1 or 0) on an actor without a SimulationAgent or in a world without a lattice.
+
+| Node | What it does |
+|---|---|
+| Get Simulation Tier, Get Simulation Tier By Id | The agent's tier, or -1 when it is not an agent. By id also finds an agent that left the world as a dormant record |
+| Get Simulation Importance | The agent's last score, 0 to 1, or -1 for a non-agent |
+| Pin Simulation Tier | Holds the agent in a tier; -1 lets importance decide again. False for a non-agent |
+| Force Simulation Tier | Moves the agent now, past hysteresis and the activation cap, once. Importance takes over afterwards: use it for a cutscene cut or a teleport |
+| Notify Simulation Combat, Notify Simulation Interaction | Raise the combat or interaction factor for the profile's memory time |
+| Set Simulation Quest Relevant | Adds or removes the quest factor |
+| Post Simulation Event | Sends an event to the agent's domain by entity id; queued while it is dormant. False when the id is unknown |
+| Get Simulation Agent Count | Agents in a tier after the last assignment; Dormant includes the dormant records |
+| Is Simulation Lattice Enabled | True while `msl.Enable` is on |
+| On Simulation Tier Changed | Event: the actor (none when it has no actor or just left the world), its entity id, the tier it left and the tier it entered |
+
+**Example: keep a story character sharp during her scene.**
+
+1. Your own event starts the scene.
+2. **Pin Simulation Tier** with the character actor and tier 0. She now runs at full detail wherever she is.
+3. When the scene ends, **Pin Simulation Tier** with tier -1 gives the decision back to importance.
+4. To react to the world, bind **On Simulation Tier Changed**, compare the entered tier with 4 and, if so, hide a map marker.
+
+A tier change is reported once, from the tier the agent left to the one it ended in, even when the move crossed several tiers.
+
+## C++
+
+Register one profile per class of agent when your game module starts. Start from the default profile and change what differs.
+
+```cpp title="RegisterProfiles.cpp" wrap
+#include <MSL/SimulationLattice.h>
+
+Mowo::FSimulationProfile parked = Mowo::FSimulationProfileRegistry::MakeDefaultProfile("ParkedCar");
+parked.maxDistance = 120.0f;
+parked.weights.visibility = 0.3f;
+parked.despawnWhenDormant = true;
+parked.tiers[1].cap = 32;
+Mowo::FSimulationProfileRegistry::Get().Register(parked);
+```
+
+Feed importance and listen to tier changes on the world's lattice system. Resolve it from the world with `MSimulationLatticeSubsystem::ResolveSystem`.
+
+```cpp title="LatticeUse.cpp" nocompile
+FSimulationLatticeSystem* lattice = MSimulationLatticeSubsystem::ResolveSystem(world);
+if (lattice) {
+	lattice->NotifyCombat(guardId);
+	lattice->SetQuestRelevant(witnessId, true);
+	lattice->PostEvent(witnessId, event);
+
+	FDelegateHandle handle = lattice->OnTierChanged().Add([](EntityID entity, ESimulationTier from, ESimulationTier to) {
+		// Fires once per transition, after the domain hooks.
+	});
+}
+```
+
+To throttle your own system, read the gate instead of keeping a rate table:
+
+```cpp title="MySystem.cpp" nocompile
+switch (FSimulationChannelGate::Query(*world, entity, ESimulationChannel::Decision)) {
+case ESimulationGate::Run: /* do the work */ break;
+case ESimulationGate::Defer: /* bank deltaTime, run next time */ break;
+case ESimulationGate::Pause: /* drop the time */ break;
+}
+```
+
+To own an agent's tier hooks, implement `ISimulationLod` and register it with `RegisterDomain`. Every hook is optional:
+
+| Hook | When it runs |
+|---|---|
+| `OnTierChanged` | Every tier step |
+| `Abstract` | Mid to Far: write the aggregate (route, progress, activity) |
+| `Freeze`, `Thaw` | Far to Dormant and back |
+| `Reconcile`, `IsPlacementValid` | Far to Mid: advance the aggregate over the elapsed time, propose a position, and say whether the spot is valid |
+| `UpdateChannel` | A scheduled channel run for a Near, Mid or Far agent |
+| `OnEvent` | An event delivered to the agent |
+
+Transitions run one tier at a time, so an agent forced from Full to Dormant still goes through `Abstract` and then `Freeze`.
+
+Public headers: <Source path="Engine/Source/Simulation/MSL/Api/MSL/SimulationLattice.h" />, <Source path="Engine/Source/Simulation/MSL/Api/MSL/SimulationAgentComponent.h" />, <Source path="Engine/Source/Simulation/MSL/Api/MSL/SimulationChannelGate.h" /> and <Source path="Engine/Source/Gameplay/Game/Api/Gameplay/SimulationLatticeSystem.h" />. Several setters also exist for server code: `SetObservers` takes every player's view point, and `SetAudioRelevance` and `SetNetworkRelevance` feed those two factors.
+
+## Settings reference
+
+The **Mowo Simulation Lattice (MSL)** section of **Project Settings ▸ Engine ▸ AI** holds every setting below. The same names work as console variables.
+
+| Setting (console variable) | Default | Effect |
+|---|---|---|
+| Simulation Lattice (`msl.Enable`) | 1 | 0 keeps every agent in its tier and runs every channel |
+| CPU Budget (`msl.BudgetMs`) | 1.0 ms | CPU time per frame for scheduled Near, Mid and Far updates. Work past it waits and gains priority |
+| Activations Per Frame (`msl.MaxActivationsPerFrame`) | 16 | Promotions and dormant rebuilds per frame |
+| S0 Full Cap, S1 Near Cap, S2 Mid Cap, S3 Far Cap (`msl.MaxFull`, `msl.MaxNear`, `msl.MaxMid`, `msl.MaxFar`) | 48, 192, 1024, 8192 | Agents allowed per tier; -1 means no cap. Overflow drops one tier |
+| Debug View (`msl.Debug`) | Off | Tier markers, or Markers and labels |
+
+`msl.Stats` is a console command that logs the statistics.
+
+A profile (in C++) sets per class: the maximum distance, the seven weights, combat and interaction memory seconds, dormant despawn, and for each tier the enter and exit scores, minimum time, per-channel intervals, physics class and a per-profile cap.
+
+## Performance and budgets
+
+- Full agents run in their own systems every frame. Only the scheduled Near, Mid and Far work counts against `msl.BudgetMs`. Work that misses the budget stays due and gains priority as it waits, so it is delayed but never dropped.
+- The [MRBG](/docs/technology/render-budget-governor/) steers two of the lattice's knobs: the simulation budget (0.25 to 8 ms) and promotions per frame (2 to 64). It lowers them when the game thread is overloaded and gives them back when there is room, never above what you set. The lattice reports its scheduling and assignment time, deferred jobs and held promotions to the governor every frame.
+- The caps bound the worst case: a city can hold many thousand agents while only a few dozen run at Full.
+- On a client in multiplayer the lattice still assigns tiers, because they decide what that machine animates and draws. It schedules only the Animation and Cosmetics channels there and never reconciles a position, since replication owns gameplay state and position.
+
+## Limits and known issues
+
+- Importance is measured from the main camera unless a server passes its players' view points.
+- Profiles are registered from C++; there is no asset to author them in the editor, and your game's profiles appear in the picker only after its module has registered them.
+- A tier change is reported once, from the tier left to the tier entered, even if several tiers were crossed.
+- Converting a physics body to kinematic is up to the domain.
+- The panel and Details rows show live values only in Play and Simulate.
+
+## Related
+
+- [Simulation Lattice and Environmental Memory](/docs/gameplay/simulation-lattice-and-environmental-memory/) for the gameplay guide, including the world-state journal
+- [Mowo Environmental Memory](/docs/technology/environmental-memory/)
+- [Mowo Render Budget Governor](/docs/technology/render-budget-governor/)
+- [Mowo Animation Scheduler](/docs/technology/animation-scheduler/)
+- [Mowo Traffic Intelligence](/docs/technology/traffic-intelligence/)
+- [Mowo Trace](/docs/technology/mowo-trace/)
+- [AI crowds and director](/docs/gameplay/ai-crowds-and-director/)

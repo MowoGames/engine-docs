@@ -1,0 +1,151 @@
+---
+title: Volumetric fog and clouds
+description: Height fog, froxel volumetric fog, fog volumes and raymarched clouds. What each one costs, how to author them and the console variables behind them.
+order: 20
+sources:
+  - Engine/Source/Gameplay/Game/Api/Game/Components/ExponentialHeightFogComponent.h
+  - Engine/Source/Gameplay/Game/Api/Game/Components/FogVolumeComponent.h
+  - Engine/Source/Gameplay/Game/Api/Game/Components/VolumetricCloudComponent.h
+  - Engine/Source/Gameplay/Game/Api/Game/AExponentialHeightFogActor.h
+  - Engine/Source/Gameplay/Game/Api/Game/AVolumetricCloudActor.h
+  - Engine/Source/Gameplay/SceneRenderer/Api/Renderer/VolumetricFog.h
+  - Engine/Source/Render/Renderer/Api/Renderer/CloudVelocity.h
+verifiedAt: 37c95f4067
+---
+
+The air in a scene is drawn in three layers. **Height fog** is a cheap analytic haze over every opaque surface. **Volumetric fog** is a 3D grid that lets the sun, the sky and local lights scatter through the air, so light shafts and lit fog volumes appear. **Clouds** fill the sky, as a flat layer or as a raymarched volume you can fly through. [Sky, fog and reflections](/docs/rendering/sky-and-reflections/) introduces the actors; this page is the reference for how each layer works and what to tune.
+
+## Turn the features on
+
+Volumetric fog and raymarched clouds are off for a new project, because both allocate their grids and noise volumes only when asked.
+
+| Setting | Console variable | Default | Effect |
+|---|---|---|---|
+| Project Settings > Rendering > Features > Volumetric Fog | `r.VolumetricFog.EnableForProject` | 0 | 0 keeps height fog analytic and never builds the froxel volumes |
+| Project Settings > Rendering > Features > Volumetric Clouds | `r.VolumetricClouds.EnableForProject` | 0 | 0 makes a cloud actor draw the flat cloud layer and never builds the cloud noise volumes |
+
+With the project switch on, the quality tier decides the rest: both run from Epic up, and `r.VolumetricFog` and `r.VolumetricClouds` override the tier (-1 follows the tier, 0 off, 1 on).
+
+## Height fog
+
+Add an **Exponential Height Fog** actor (`AExponentialHeightFogActor`). It thins with height and takes its colour from the sky it fades into. `r.HeightFog` (default 1) turns it off globally.
+
+| Property | Default | Range | Meaning |
+|---|---|---|---|
+| Fog Density | 0.02 | 0 to 1 | Density at the fog's base height |
+| Fog Height Falloff | 0.2 | 0.001 to 2 | How fast the fog thins going up; higher hugs the ground |
+| Fog Height Offset (m) | 0 | -10000 to 10000 | Moves the fog's base plane |
+| Start Distance (m) | 0 | 0 to 100000 | Nothing nearer than this is fogged |
+| Fog Max Opacity | 1 | 0 to 1 | Cap, so distant geometry never vanishes completely |
+| Inscattering From Atmosphere | on | | Take the fog colour from the sky atmosphere instead of the colour below |
+| Fog Inscattering Color | 0.447, 0.638, 1.0 | | Fog colour when the atmosphere does not provide it |
+| Directional Inscattering Color | 0.25, 0.24, 0.21 | | Extra glow toward the sun |
+| Directional Inscattering Exponent | 4 | 1 to 64 | Tightness of that glow |
+
+## Volumetric fog
+
+<Flow steps={["Inject lights into froxels", "Reproject last frame", "Integrate along the view ray", "Composite over the opaque scene", "Translucents sample it at their depth"]} highlight={0} caption="Volumetric fog in one frame." />
+
+The view frustum is cut into a grid of **froxels** (frustum-aligned voxels). Each frame the renderer fills every froxel with the fog's density and the light that scatters in it: the sun with its cascade shadow, the sky, up to `r.VolumetricFog.MaxLocalLights` point and spot lights (default 32, nearest first), and, when Global Illumination is live, the probe field's ambient. The result blends with the previous frame (`r.VolumetricFog.Temporal`), integrates along each view ray, and composites over the lit opaque scene before translucency. Because it runs after reflections, reflections see unfogged surfaces.
+
+### Fog volumes
+
+A **FogVolume** component (category Rendering) adds a local patch of denser or coloured fog to the volumetric fog grid, so it takes effect only while volumetric fog runs.
+
+| Property | Default | Range | Meaning |
+|---|---|---|---|
+| Shape | Box | Box, Sphere | Volume shape |
+| Radius | 5 | 0.1 to 500 | Size in metres |
+| Density | 0.2 | 0 to 4 | Extinction inside the volume |
+| Albedo | 0.8, 0.85, 0.9 | | Scattering colour |
+| Emissive Color, Emissive Strength | black, 0 | strength 0 to 20 | Light the volume gives off on its own |
+| Edge Feather | 0.25 | 0 to 1 | Softens the boundary |
+
+A light's **Volumetric Scattering** property scales its contribution to the fog, and 0 removes it. See [Lights](/docs/rendering/lights/).
+
+### Settings
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `r.VolumetricFog` | -1 (tier) | -1 follows the tier, 0 off, 1 on |
+| `r.VolumetricFog.Anisotropy` | 0.6 | Henyey-Greenstein phase `g` for the sun; above 0 scatters forward, which sharpens god rays |
+| `r.VolumetricFog.HeightFalloff` | 0.02 | Exponential height falloff per world unit above the base plane |
+| `r.VolumetricFog.Temporal` | 0.9 | History blend for the injection: 0 none, 0.9 heavy. Heavy hides grid noise and smears fast light changes. |
+| `r.VolumetricFog.MaxLocalLights` | 32 | Point and spot lights injected, nearest first; 0 means sun and ambient only |
+| `r.VolumetricFog.GiAmbient` | 1 | Each froxel takes the radiance the probe field gives its position, so sealed rooms stay dark. 0 uses one constant ambient everywhere |
+| `r.VolumetricFog.Translucency` | 1 | Glass, water and other forward translucents take the integrated fog at their own depth. 0 gives them analytic fog only |
+| `r.VolumetricFog.TranslucencyLighting` | 1 | The injection also stores the light each froxel receives as spherical harmonics, and translucents take their diffuse light from it instead of looping over lights themselves |
+| `r.Water.FogMedium` | 1 | Under a water surface, the water below it scatters sun shafts and local lights the way air does |
+| `r.Water.FogMedium.Scattering` | 0.4 | Scattering coefficient of the water medium, per metre |
+| `r.Water.FogMedium.Anisotropy` | 0.8 | Phase `g` of the water medium |
+
+<Callout type="tip">
+Light shafts need a shadowed sun. Put a directional light above a roof with a gap in it, raise `r.VolumetricFog.Anisotropy` toward 0.8, and lower `r.VolumetricFog.HeightFalloff` so the fog fills the room.
+</Callout>
+
+## Clouds
+
+Add a **Volumetric Cloud** actor (`AVolumetricCloudActor`). It has two implementations, chosen by **Mode** (`r.VolumetricClouds.Mode`): 1 is the cheap 2.5D sky plane, 2 is the raymarched volume (Epic and up, flyable), and -1 follows the tier. A raymarched cloud needs the project's Volumetric Clouds switch; without it the actor draws the plane.
+
+| Property | Default | Range | Meaning |
+|---|---|---|---|
+| Mode | -1 | -1 to 2 | -1 tier, 1 sky plane, 2 raymarched |
+| Coverage | 0.45 | 0 to 1 | 0 is clear sky, 1 overcast |
+| Density | 0.05 | 0 to 1 | Extinction per world unit at full coverage |
+| Base Altitude | 400 | 0 to 20000 | Bottom of the layer |
+| Top Altitude | 1400 | 0 to 30000 | Top of the layer |
+| Wind Speed | 12 | 0 to 200 | World units per second |
+| Wind Direction | 0 | 0 to 360 | Degrees |
+| Shadow Strength | 1 | 0 to 1 | How much the clouds darken the sun on the scene; see [cloud shadows](/docs/rendering/shadows/#cloud-shadows) |
+
+The raymarch runs at a fraction of screen resolution and reprojects the previous frame. The sun is marched through the layer for each lit sample, with a powder term that darkens the edges of lit tops. Clouds write their own motion vectors, so temporal anti-aliasing and upscalers follow a drifting cloud (`r.VolumetricClouds.WriteVelocity`, default 1).
+
+### Cloud variables
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `r.VolumetricClouds` | -1 | Master switch: -1 code default, 0 off, 1 on |
+| `r.VolumetricClouds.Mode` | -1 | 1 sky plane, 2 raymarched, -1 tier |
+| `r.VolumetricClouds.Coverage`, `.Density`, `.BaseAltitude`, `.TopAltitude`, `.WindSpeed` | 0.45, 0.05, 400, 1400, 12 | Global values for the same properties as the actor |
+| `r.VolumetricClouds.Type` | 0.75 | 0 is a flat stratus sheet, 1 is tall cumulus towers |
+| `r.VolumetricClouds.Detail` | 0.4 | Silhouette erosion from the detail noise; 0 gives smooth blobs |
+| `r.VolumetricClouds.Scale` | 0.00035 | Noise frequency, in 1 / world units per tile |
+| `r.VolumetricClouds.Powder` | 0.6 | Dark-edge strength on lit cloud tops |
+| `r.VolumetricClouds.Intensity` | 1 | Multiplier on the composited cloud radiance |
+| `r.VolumetricClouds.Height` | 400 | Plane height above the camera, for the 2.5D sky plane |
+| `r.VolumetricClouds.MaxDistance` | 60000 | Longest march segment through the layer |
+| `r.VolumetricClouds.Steps` | -1 | Upper bound of the adaptive step count; -1 takes the tier value |
+| `r.VolumetricClouds.LightSteps` | -1 | Sun taps per lit sample; -1 takes the tier value |
+| `r.VolumetricClouds.Resolution` | 2 | Divisor of the march target: 1 full, 2 half, 4 quarter |
+| `r.VolumetricClouds.Temporal` | 0.9 | History blend for the march |
+| `r.VolumetricClouds.WriteVelocity` | 1 | Cloud motion vectors for TAA, TSR, DLSS, FSR and XeSS |
+
+### Cloud shadows
+
+With raymarched clouds, a sun-space transmittance map darkens the sun on the scene and the fog's in-scatter (High and up by default).
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `r.Clouds.Shadows` | -1 | -1 tier default (High and up), 0 off, 1 on |
+| `r.Clouds.ShadowStrength` | 1 | 0 means no darkening, 1 full |
+| `r.Clouds.ShadowMapSize` | 512 | Map resolution per side, in texels |
+| `r.Clouds.ShadowFootprint` | 4000 | World size of the footprint around the camera, snapped like a shadow cascade |
+| `r.Clouds.ShadowSamples` | 4 | Density samples through the cloud slab, 2 to 8 |
+
+### Clouds in the sky light and reflections
+
+The sky light's real-time capture can include clouds, so they shade the ambient light and show in reflections. `r.SkyLight.CaptureClouds`, `r.SkyLight.CaptureVolumetricClouds`, `r.SkyLight.CaptureCloudFaces` and `r.SkyLight.CloudRecaptureSeconds` are described in [Sky, fog and reflections](/docs/rendering/sky-and-reflections/#sky-light).
+
+## Cost and tuning
+
+- The two largest levers for clouds are `r.VolumetricClouds.Resolution` (quarter resolution is about a sixteenth of the pixels of full) and `r.VolumetricClouds.Steps`.
+- For fog, `r.VolumetricFog.MaxLocalLights` bounds the per-froxel light work. Lower it before you lower the tier.
+- Both layers allocate their targets when first used, and resizing the view reallocates them without stalling the GPU (`r.Renderer.DeferredRelease`).
+- `r.WarmPipelinesOnStartup` compiles the fog and cloud pipelines at launch, so the first frame that shows them does not hitch.
+
+See also [Quality tiers](/docs/rendering/quality-tiers/) for the per-tier defaults and [How to optimize a scene](/docs/rendering/how-to-optimize-a-scene/).
+
+## API reference
+
+- [Game module](/docs/api/game/): `AExponentialHeightFogActor`, `AVolumetricCloudActor`, `ExponentialHeightFogComponent`, `FogVolumeComponent`, `VolumetricCloudComponent`
+- [Console variables](/docs/reference/console-variables/)

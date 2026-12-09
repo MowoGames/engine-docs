@@ -1,0 +1,145 @@
+---
+title: mbt in CI and machine-readable output
+sidebarTitle: CI and JSON output
+description: Run mbt on a build machine - the --json report, the --progress json event stream, exit codes, caches, secrets and the release pipeline.
+order: 7
+sources:
+  - Engine/Documentation/Generated/cli.json
+verifiedAt: 6e73cc0368
+---
+
+`mbt` is a command-line tool, so a build machine drives it like any other: run a verb, read the exit code, collect the files. This page covers what makes that reliable: a JSON report instead of scraping the console, a line-based event stream for tools that show progress, the caches that keep a clean machine fast, and how secrets reach a packaging job.
+
+## The JSON report
+
+Pass `--json` to `build`, `cook`, `package`, `doctor`, `deck-check` or `visual-scripts` (a source checkout also takes it on `test` and `docs`). When the command ends `mbt` prints exactly one JSON object on stdout. Everything a person would read, including tables and progress lines, goes to stderr, so you can pipe stdout without losing the log:
+
+```bash
+./mbt.cmd build -t MyGame --extra-source D:/Projects/MyGame/Source --json 2>build.log > report.json
+```
+
+To keep the console output as it is and still get the report, pass `--result-json <file>` instead (or as well). `mbt` writes the same object to that file when the command ends; the file appears complete or not at all:
+
+```bash
+./mbt.cmd cook --project MyGame/MyGame.mproject --result-json reports/cook.json
+```
+
+```json
+{
+  "schema": 2,
+  "verb": "build",
+  "status": "failed",
+  "exit": 1,
+  "durationMs": 48213,
+  "phases": [{ "name": "MyGame", "durationMs": 48010 }],
+  "counts": { "codegen": 1, "pch": 0, "compile": 12, "link": 0, "shaders": 0, "shaderPack": 0, "contentPack": 0, "protect": 0, "stage": 0, "dependant": 0, "restored": 30 },
+  "failures": [{ "name": "MyGame", "kind": "module", "message": "1 error(s)" }],
+  "diagnostics": [
+    { "file": "D:\\Projects\\MyGame\\Source\\MyGame\\Impl\\Door.cpp", "line": 12, "column": 9, "severity": "error", "code": "", "message": "use of undeclared identifier 'foo'" }
+  ],
+  "artifacts": ["D:\\Projects\\MyGame\\Output\\Win64\\Dev\\MyGame.dll"],
+  "skipped": []
+}
+```
+
+| Field | Meaning |
+|---|---|
+| `schema` | Report version, currently `2` (version 1 had no `verb`, `status`, `phases`, `counts` or `failures`; the other fields are unchanged) |
+| `verb` | The command that ran: `build`, `cook`, `package`, ... |
+| `status` | `succeeded`, `failed`, or `skipped` when the command exited 2 only because work was skipped (a test run without `--allow-skips`, `deck-check --strict`) |
+| `exit` | The process exit code, so a failure (1), a usage error (2) and a missing shader compiler (3) stay distinguishable |
+| `durationMs` | Wall time of the command |
+| `phases` | The steps the command timed, in order, each with its `durationMs` (build: the target, `programs`, `dependants`; cook: `content`, `shaders`) |
+| `counts` | The command's own tallies. Build: how many code generation, precompiled header, compile, link, shader, pack, protection, staging and dependant-rebuild steps ran, plus `restored` from the caches. Cook: `assets`, `cooked`, `cached`, `errors`. Tests (source checkout): `passed`, `failed`, `skipped`, `flaky`, `quarantined` |
+| `failures` | Which units failed: a module (`kind` `module`, `not-linked` or `codegen`), a cooked archive (`archive`), a test row |
+| `diagnostics` | Every error and warning, once each. `severity` is `error`, `warning` or `info`; `line` and `column` are null when the tool gave none; `code` is empty when there is none |
+| `artifacts` | Absolute paths of what the command produced: linked modules, cooked archives, the package folder |
+| `skipped` | Skipped work with the reason (test rows, in a source checkout) |
+
+`mbt` reads compiler output in the MSVC and clang-cl shape (`file(line,col): error C1234:`), the clang and gcc shape (`file:line:col: error:`), linker lines (`lld-link: error: ...`), header tool lines (`File.h(12): error: MHT0001: ...`, with the code split off the message) and its own `error:` lines. A `visual-scripts compile` diagnostic also carries the `asset`, `graph` and `node` it came from. `doctor --json` adds a `doctor` block listing every check.
+
+A CI step that fails the job needs only the exit code. Use the report to annotate the failure:
+
+```powershell
+./mbt.cmd build -t MyGame --extra-source Source --json 2> build.log | Out-File report.json
+$report = Get-Content report.json | ConvertFrom-Json
+$report.diagnostics | Where-Object severity -eq 'error' |
+    ForEach-Object { "::error file=$($_.file),line=$($_.line)::$($_.message)" }
+exit $report.exit
+```
+
+## The event stream
+
+`--progress json` is a global option (`console` is the default). It writes one JSON object per line on stdout while the command runs, which is how the editor shows a build in its Output window:
+
+```text
+{"type":"progress","task":"compile","file":"Door.cpp","current":1,"total":10}
+{"type":"stage","stage":"Link","status":"started"}
+{"type":"diagnostic","severity":"error","file":"Door.cpp","line":42,"column":5,"message":"..."}
+{"type":"complete","success":true,"duration_ms":12400,"warnings":3,"errors":0,"compiled_files":10}
+```
+
+Property names are `snake_case`, and a property with no value is left out. A stage event's `status` is `started`, `completed` or `failed`. Use the stream for live display and the `--json` report for the verdict; they are independent.
+
+## Exit codes
+
+A script can branch on the codes in [Exit codes](/docs/build-tool/exit-codes/): `0` success, `1` the work failed, `2` the command could not run as asked, `3` the shader compiler was not found. `mbt` waits for a second concurrent build rather than failing, because builds share one object cache; run builds of one checkout one after another.
+
+## Keep a build machine fast
+
+A clean checkout compiles everything once. Three caches remove most of that on the next job:
+
+| Cache | Turn it on | What it holds |
+|---|---|---|
+| Compile cache | On by default; `MOWO_COMPILE_CACHE=0` turns it off, `MOWO_COMPILE_CACHE_MAX_MB` sets the trim size (20 GB default) | Compiled objects, keyed by source, headers and flags |
+| Shared compile cache | `--shared-cache <folder or https bucket>` or `MBT_SHARED_CACHE`; `--shared-cache-read-only` pulls without publishing | The same objects, shared across machines |
+| Derived data cache | `MOWO_SHARED_DDC=<folder>` or `MOWO_DDC_HTTP=<url>` with `MOWO_DDC_HTTP_TOKEN` | Imported meshes, cooked textures and decoded audio |
+
+Let a trusted machine (the main branch's job) publish to the shared caches and make pull-request jobs read-only (`--shared-cache-read-only`, `MOWO_SHARED_DDC_READONLY=1`, `MOWO_DDC_HTTP_READONLY=1`). Debug builds only reuse objects from a checkout at the same path, so give a debug job a fixed workspace folder. See [Build tool](/docs/build-tool/) and [Derived data cache](/docs/content-pipeline/derived-data-cache/).
+
+## Check content before cooking
+
+These verbs make good early gates because they fail fast and need no GPU:
+
+```bash
+./mbt.cmd doctor --json
+./mbt.cmd asset verify MyGame.mproject --strict
+./mbt.cmd mdf fmt --check Assets
+./mbt.cmd visual-scripts compile --project MyGame.mproject --warnings-as-errors
+./mbt.cmd vcs setup --check
+```
+
+They are described in [Content commands](/docs/build-tool/verb-reference-content/) and [Compiling Visual Scripts](/docs/visual-scripting/compiling/).
+
+## Package and ship from a job
+
+```bash
+./mbt.cmd release --release-version 1.4.0 --based-on 1.3.0 --platforms win64 --skip-test --steam --steam-branch beta
+```
+
+`release` runs the package, patch, launcher chunk, Steam and itch.io steps as one resumable sequence and writes `release-artifacts.json` with the size and SHA-256 of every output; rerun with `--resume` after a failed upload. [Packaging and delivery commands](/docs/build-tool/verb-reference-packaging/) lists the steps. Print them first with `--plan`.
+
+### Secrets
+
+Secrets come from the environment, never from options:
+
+| Variable | Used by |
+|---|---|
+| `MOWO_SIGNING_PRIVATE_KEY` | Content signing during `package`: the contents of the project's signing private key. The public half is committed in `Config/DefaultCrypto.ini` |
+| `MOWO_STEAM_USER` | `steam-upload`, `workshop-upload`, `package --drm-wrap`; log in once on the machine with `steamcmd +login <user>` so it caches credentials |
+| `BUTLER_API_KEY` | `itch-upload`; or run `butler login` on the machine |
+| `SENTRY_AUTH_TOKEN` | Uploading debug symbols (`mbt symbols`, and `package` unless `--no-symbols`) |
+| `MOWO_ANDROID_KEYSTORE`, `MOWO_ANDROID_KEY_ALIAS`, `MOWO_ANDROID_KEYSTORE_PASSWORD`, `MOWO_ANDROID_KEY_PASSWORD` | `package-android --release` |
+| `MOWO_ASC_API_KEY` and `MOWO_ASC_API_ISSUER`, or `MOWO_ASC_APPLE_ID` and `MOWO_ASC_KEYCHAIN_ITEM` | `package-ios --upload` and `--validate` |
+
+A `release` package refuses to build without content keys (exit 2) unless you pass `--unprotected`, so a missing secret fails the job instead of shipping plaintext. See [Signing and encryption keys](/docs/shipping/signing-and-encryption-keys/).
+
+### Reproducible packages
+
+`mbt package --verify-reproducible` packages the same inputs a second time into a scratch folder and fails when the two file manifests differ. Add `--verify-keep-cooked` to reuse the first run's cooked textures and meshes for a faster check. Through `release`, pass `--verify-reproducible`.
+
+## Related
+
+- [Exit codes](/docs/build-tool/exit-codes/)
+- [Commands](/docs/build-tool/commands/)
+- [Shipping checklist](/docs/shipping/shipping-checklist/)

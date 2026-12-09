@@ -1,0 +1,205 @@
+---
+title: Packaging and delivery commands
+sidebarTitle: Packaging commands
+description: What package-android, package-ios, package-mod, deploy, run, itch-upload, release and publish-mowo do, in order, with their environment variables and exit codes
+order: 5
+status: partial
+sources:
+  - Engine/Documentation/Generated/cli.json
+verifiedAt: 34f8d43064
+---
+
+[Commands](/docs/build-tool/commands/) names every `mbt` verb in one line. This page goes one level deeper for the verbs that take a packaged game from your machine to a device, a store page or the games launcher. The [mbt command reference](/docs/reference/mbt-cli/) lists every option and its default; this page explains what the verbs do with them, which steps run in which order, and which environment variables they read.
+
+Desktop packaging (`mbt package`) has its own guide: [Package a game](/docs/shipping/package-a-game/). Everything here either builds on a `mbt package` output or packages for a platform `mbt package` does not.
+
+## Exit codes
+
+All verbs on this page follow the [exit codes](/docs/build-tool/exit-codes/): `2` means the command refused to start (a missing or invalid option, a missing key or credential), `1` means a step ran and failed. Two verbs add a case:
+
+| Code | Where | Meaning |
+|---|---|---|
+| `3` | `package-android` | The shader compiler (DXC) could not be found while shaders had to compile |
+| `0` with a warning | `itch-upload` | butler was not found: the upload is skipped, not failed |
+
+## package-android
+
+```powershell
+./mbt.cmd package-android --project D:/Projects/MyGame/MyGame.mproject --artifacts apk
+```
+
+Builds your game for Android and writes a Gradle project that wraps it. `--project` is required. The default output folder is `Saved/Packaged/<Product>-Android` under the project; `-o` changes it, `--name` sets the product name, and `--app-id` sets the Android application id (default `com.mowo.<productname>`). The target is Vulkan 1.3, `arm64-v8a`, minimum SDK 26.
+
+The command runs four steps and prints `[n/4]` for each:
+
+1. **Build `libmain.so`** for `android-arm64`, monolithic, in `--config` (default `dev`). `--skip-build` reuses the existing library and fails when there is none.
+2. **Compile shaders** to SPIR-V and pack `Shaders.meaf`. `--skip-shaders` reuses the build tree's archive; that archive is unsigned, so it is refused when the project signs its content (see below).
+3. **Cook assets.** Textures go to ASTC and audio to Opus, because mobile GPUs have no BC formats. `--raw-assets` packs texture and mesh sources as they are and skips the ASTC transcode; `--mdf-text` packs MDF game data as text instead of binary. The cook needs a desktop `MowoGame` build to write the asset registry; without one the command stops with an error, because references by UUID would not resolve on the device.
+4. **Generate the Gradle project** with the staged native library (stripped when `llvm-strip` is available), the vendored SDL glue, the content archives and the C++ runtime library.
+
+Without `--artifacts` the command stops there; open the project with Android Studio, or run `./gradlew assembleDebug` inside it. `--artifacts apk`, `aab` or `both` also runs Gradle and prints the path of each result.
+
+### Signing and content protection
+
+| Option | Effect |
+|---|---|
+| none | The APK is signed with a debug keystore mbt creates under its scratch folder |
+| `--release` | Signs with your release keystore. Needs `--artifacts` |
+| `--accept-licenses` | Installs a missing JDK and Android SDK first, and accepts the SDK licences (see `mbt android-setup`) |
+| `--unprotected` | Ships plaintext, unsigned content even when the project has content keys |
+
+A release signature reads its keystore from `MOWO_ANDROID_KEYSTORE`, the key alias from `MOWO_ANDROID_KEY_ALIAS`, the store password from `MOWO_ANDROID_KEYSTORE_PASSWORD` and the key password from `MOWO_ANDROID_KEY_PASSWORD`, falling back to the operating system's credential store. Secrets are never accepted as options. If a required value is missing, the command exits 2 and names it.
+
+Content protection works as in a desktop package: `Config/DefaultCrypto.ini` decides whether archives are encrypted and signed, a `release` package refuses to build without keys (exit 2, unless `--unprotected`), and the keys reach the device only inside the staged `libmain.so`, never as a file in the APK. See [Signing and encryption keys](/docs/shipping/signing-and-encryption-keys/).
+
+<Callout type="warning">
+`package-android` is in development. It produces an installable APK or AAB, but the Android pipeline is not a finished release path: check [Targets and modes](/docs/shipping/targets-and-modes/) before relying on it for a shipping build.
+</Callout>
+
+### Toolchain
+
+The Gradle build needs a JDK 17 to 21 and the Android SDK (platform 35, build-tools 35.0.0). `mbt doctor` reports both, and `mbt android-setup --accept-licenses` downloads them into the engine's `ThirdParty` folder. An existing `ANDROID_HOME`, or a `JAVA_HOME` of JDK 17 to 21, is used as found.
+
+## package-ios
+
+```bash
+./mbt.sh package-ios --project ~/Projects/MyGame/MyGame.mproject --distribution development --device <udid> --ipa
+```
+
+Stages an iOS app bundle and, on a Mac with Xcode, compiles resources, signs it and optionally builds the `.ipa` and uploads it. On any other machine only the bundle is staged: `Info.plist`, the privacy manifest, the launch screen, the icon catalog and the content. The command says so and exits 0.
+
+Build the executable on a Mac first (`./mbt.sh build -p ios-arm64 -t MowoGame -c <config>`). `--binaries` points at the folder that holds it and the `.meaf` archives (default `Output/IOS/<config>`); `--content` is the cooked content folder copied to `<app>/Content`. The icon is a 1024 by 1024 PNG: `--icon`, or the manifest's `player.iconPath` when it is a PNG. Without one the app ships with no icon catalog and the App Store rejects it; the command warns.
+
+Each setting in the table is also stored by the editor's iOS page in `Config/Packaging.ini`; a command-line option wins over the file.
+
+| Option | Meaning |
+|---|---|
+| `--bundle-id` | `CFBundleIdentifier`; default `com.mowo.<productname>` |
+| `--app-version` | Marketing version; default `1.0.0` |
+| `--distribution` | `development` (default), `adhoc`, `appstore` or `enterprise` |
+| `--identity`, `--profile` | Pin the signing identity (name fragment or SHA-1) and provisioning profile (name or UUID). By default mbt picks the identity and the profile that match the bundle id and distribution kind |
+| `--device` | A device UDID, id or name the development profile must contain |
+| `--no-sign` | Stage and compile resources only |
+| `--ipa` | Zip the signed app into `<Product>.ipa` |
+| `--export` | Wrap the app in an `.xcarchive` and run `xcodebuild -exportArchive` with a generated `ExportOptions.plist` |
+| `--validate` | Check the `.ipa` with App Store Connect without uploading (implies `--ipa`) |
+| `--upload` | Upload the `.ipa` to App Store Connect (implies `--ipa`) |
+
+Upload and validation read credentials from the environment and the keychain only. Set `MOWO_ASC_API_KEY` and `MOWO_ASC_API_ISSUER` (an App Store Connect API key whose `.p8` file sits under `~/.appstoreconnect/private_keys`), or `MOWO_ASC_APPLE_ID` and `MOWO_ASC_KEYCHAIN_ITEM` (an app-specific password stored with `security add-generic-password`). With neither pair the command exits 1 and says what is missing. When the project enables a Feature or Kit with native iOS dependencies, mbt also writes a `Podfile` and `SwiftPackageDependencies.txt` beside the app for the Xcode project that links it.
+
+## package-mod and workshop-upload
+
+```powershell
+./mbt.cmd package-mod --mod BetterLamps
+./mbt.cmd workshop-upload --mod BetterLamps/Packaged/BetterLamps --app-id 480 --dry-run
+```
+
+`package-mod` needs a folder with exactly one `.mmod` manifest and packs its `Assets/` into a signed pak with a staged manifest, in `<mod>/Packaged/<Name>` by default. The signing key is, in order: `--key` (a `meaf_signing.key` with its `meaf_signing.pub` beside it), the key of a game project passed with `--project` (for the studio's official mods), or a key mbt makes once under the mod's `Saved/ModSigning` and warns you to back up. Updates must be signed with the same key: a player who enabled the mod refuses an update signed by someone else.
+
+`workshop-upload` writes the Steam Workshop item description and runs `steamcmd`. `--visibility` is `0` public, `1` friends only, `2` private (the default) or `3` unlisted. It reads the Steam account from `--username` or `MOWO_STEAM_USER`, and the path to `steamcmd` from `MOWO_STEAMCMD` when it is not on `PATH`. `--dry-run` writes the description and stops. A new item's id is written back to the packaged manifest; copy it into the mod project's manifest as `workshopId` so the next upload updates the same item. [Mods and the Steam Workshop](/docs/shipping/mods/) covers the whole workflow, including `mbt mod new` and `mbt mod edit`.
+
+## deploy and run
+
+`deploy` puts a package on a device or a server; `run` starts what is already there and follows its log. Each has one subcommand per target.
+
+| Target | `deploy` | `run` |
+|---|---|---|
+| `android` | `adb install` of the APK (`--apk`: a file, or the `package-android` output folder, where the newest APK is used) | Starts the activity (`--activity`, default `com.mowo.engine.MowoActivity`) and follows logcat |
+| `ios` | `xcrun devicectl` install of the `.app` (Mac with Xcode 15 or newer) | Launches the app and streams its console |
+| `ssh` | Copies only the changed files to a Linux server with `scp`, over `ssh` | Runs an executable on the server and streams its console |
+
+All of them stop following the log after `--seconds`, or at Ctrl+C when it is `0` (the default).
+
+### Android
+
+```powershell
+./mbt.cmd deploy android --apk Saved/Packaged/MyGame-Android --run --logcat
+```
+
+With several devices attached, `--serial` picks one. After installing, `deploy` grants `RECORD_AUDIO` and `POST_NOTIFICATIONS`; `--no-grant` skips that, and a permission the manifest does not declare is reported as a warning. The log follows the engine's own tags and crash lines; `--all-logs` follows the app's whole process log. `--forward` forwards the device's trace server (`--trace-port`, default 8081) and MCP server (`--mcp-port`, default 8765) to the same ports on your machine. `--pull-logs <dir>` copies the app's `Saved/Logs` and `Saved/Crashes` off a debuggable build after following.
+
+For wireless debugging, pair once and connect:
+
+```powershell
+./mbt.cmd deploy pair 192.168.1.20:37099 123456
+./mbt.cmd deploy connect 192.168.1.20:41231
+```
+
+`pair` takes the address and six-digit code from **Wireless debugging > Pair device with pairing code** in the device's developer options; `connect` takes the address on the main Wireless debugging screen. mbt finds `adb` through `ANDROID_HOME` or `PATH`.
+
+### iOS
+
+`deploy ios --app <.app or package-ios folder> --run` installs and launches. `--device` picks a device by identifier, UDID or name when more than one is connected, and `--bundle-id` overrides the id read from the app's `Info.plist`. An install fails when the device lacks Developer Mode or the provisioning profile does not list it; sign with `mbt package-ios --device <udid>` for a development build.
+
+### Linux server over ssh
+
+```bash
+./mbt.sh deploy ssh --source Saved/Packaged/MyGame-Server --host deploy@game01 --dir /srv/mygame --run
+```
+
+`deploy ssh` hashes the package folder and compares it with the manifest the last deploy left in `--dir` (`.mowo-deploy.manifest`). It uploads files that differ or went missing, deletes files the package no longer has, and skips the rest. Files the server holds that no deploy ever listed, such as logs and saves, are left alone. `--dry-run` prints the uploads and deletions and changes nothing; `--full` ignores the server's manifest and uploads everything. `--exe` is the executable inside `--dir` (default `MowoServer`), `--args` its arguments, and `--port` the ssh port. `--host` takes `user@host` or an alias from your ssh config, and only a plain host is accepted. Use `mbt run ssh` with the same `--host`, `--dir` and `--exe` to start the server later.
+
+### A folder
+
+```powershell
+./mbt.cmd deploy folder --source Saved/Packaged/MyGame-Win --dir \\testpc\games\MyGame
+```
+
+`deploy folder` does the same for any folder the machine can write: a share on a test PC, a mounted Steam Deck or console devkit folder, a USB drive. It keeps the same `.mowo-deploy.manifest` beside the deployed build, copies only files whose hash changed or that went missing, deletes files the package no longer has, and leaves files no deploy ever listed (saves, logs, settings) alone. Each file is written under a temporary name and renamed into place, and the manifest is written last, so an interrupted deploy is finished by running it again. `--dry-run` prints the plan and changes nothing; `--full` copies every file; `--verify` hashes the files already in the folder instead of trusting the manifest, which catches a file edited in place and, on a first deploy into a folder that already holds an older copy, skips the files that are already identical. The package folder and `--dir` must not contain each other.
+
+## itch-upload
+
+```powershell
+./mbt.cmd itch-upload --target studio/my-game `
+  --platform-dir win64=Saved/Packaged/MyGame-Win --platform-dir linux=Saved/Packaged/MyGame-Linux
+```
+
+Pushes existing `mbt package` outputs to an itch.io page with butler, one channel per platform: `windows` for `win64`, `linux`, and `osx` for `macos-arm64`. butler diffs against the channel's last build, so the whole package folder is pushed every time. The page is `--target user/game`, or `platform.itchTarget` in the `.mproject`. Each `--platform-dir` is `<platform>=<packageDir>` and must look like a package; two folders for the same channel are refused. The build label shown on itch is `--userversion`, defaulting to the manifest's version.
+
+mbt looks for butler at `--butler`, then `MOWO_BUTLER`, then `PATH`. `BUTLER_API_KEY` supplies the credentials; without it butler uses its saved login from `butler login`. `--dry-run` prints the butler commands and stops. If butler is not installed the command warns and returns 0 without uploading, so check the log in CI.
+
+## publish-mowo
+
+```powershell
+./mbt.cmd publish-mowo --package Saved/Packaged/MyGame --out build/Launcher/win64 --previous build/Launcher/last/manifest.json
+```
+
+Cuts a package into the games launcher's content-addressed chunk store and writes `manifest.json` beside a `chunks/` folder. Chunk boundaries come from the content, so a rebuild that changes a few files changes a few chunks. Reuse the same `--out` across builds: chunks already stored are not written again. `--previous` takes the manifest players have now and reports how many chunks and MiB a player on that build downloads, plus how many chunks are reused.
+
+Chunk sizes are `--min-kib` 256, `--avg-kib` 1024 (a power of two) and `--max-kib` 4096; the launcher accepts up to 65536. Chunks are compressed with `--zstd`, or the `MowoIoStore` tool built beside `MeafBuilder`, or a `zstd` on `PATH`. With none of them mbt writes raw zstd blocks. That is valid, but players download as many bytes as the package holds, and the command warns.
+
+## release
+
+`release` runs the whole ship sequence as resumable steps, so a failed upload does not repeat a forty-minute package.
+
+```powershell
+./mbt.cmd release --release-version 1.4.0 --based-on 1.3.0 --platforms win64,linux `
+  --launcher --steam --steam-branch beta --itch studio/my-game --skip-test
+```
+
+`--release-version` is required: letters, digits, `.`, `-`, `_` and `+`. The steps, in order, are:
+
+| Step | Runs |
+|---|---|
+| `test` | `mbt test --cpu-only` (omitted by `--skip-test`) |
+| `package:<platform>` | `mbt package -c release -p <platform> --release <version>` into `<out>/<platform>/Package`; with `--based-on`, also `--based-on <old> --patch-out <out>/patches/<platform>`; with `--verify-reproducible`, the reproducibility check; then `--package-args` |
+| `publish-mowo:<platform>` | `mbt publish-mowo` into `<out>/launcher/<platform>` (with `--launcher`) |
+| `steam-upload` | `mbt steam-upload` with one depot per platform (with `--steam`; `--steam-branch` sets that branch live) |
+| `itch-upload` | `mbt itch-upload` for `--itch user/game` |
+
+`--platforms` is a comma-separated list of `win64`, `linux` and `macos-arm64` (default `win64`). `--out` is the release folder (default `build/Release/<version>` under the project's scratch area). `--plan` prints the steps with `done` or `pending` and stops.
+
+<Callout type="note">
+The `test` step runs `mbt test`, which belongs to an engine source checkout and does not exist in an installed build. Pass `--skip-test` there.
+</Callout>
+
+Progress is saved in `release-state.json` in the release folder after every step. A step that exits non-zero stops the run with exit 1; fix the problem and run the same command with `--resume` to skip the steps that succeeded. `--resume` refuses to continue when the version or the options differ from the ones the state was started with, because resuming the wrong release would skip real work. When every step is done, `release-artifacts.json` lists every produced file with its size and SHA-256: the packages' zip, installer and manifests, the patch paks and the launcher manifests.
+
+Releases and patches are explained in [Releases](/docs/shipping/releases/) and [Patches and DLC](/docs/shipping/patches-and-dlc/); running `release` from a build machine is in [mbt in CI](/docs/build-tool/ci-and-json-output/).
+
+## Related
+
+- [Commands](/docs/build-tool/commands/)
+- [Content verbs](/docs/build-tool/verb-reference-content/)
+- [Package a game](/docs/shipping/package-a-game/)
+- [Steam](/docs/shipping/steam/)

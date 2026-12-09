@@ -1,0 +1,165 @@
+---
+title: "How-to: make an enemy"
+sidebarTitle: "How-to: enemy"
+description: Build an enemy that sees and hears the player, chases on the navigation mesh, attacks in range, takes damage and dies, with a behavior tree and a body.
+order: 43
+sources:
+  - Engine/Source/Simulation/AINavigation/Api/AINavigation/AIPerceptionComponent.h
+  - Engine/Source/Simulation/AINavigation/Api/AINavigation/BehaviorTreeComponent.h
+  - Engine/Source/Simulation/AINavigation/Api/AINavigation/BehaviorTreeAsset.h
+  - Engine/Source/Simulation/AINavigation/Api/AINavigation/AITeamAttitude.h
+  - Engine/Source/Simulation/AINavigation/Api/AINavigation/NavAgentComponent.h
+  - Engine/Source/Gameplay/Game/Api/Game/Components/PerceivableComponent.h
+  - Engine/Source/Gameplay/Game/Api/Gameplay/DamageSystem.h
+  - Engine/Source/Gameplay/Game/Api/Game/ACharacter.h
+verifiedAt: 37c95f4067
+---
+
+An enemy is four things working together: a body that can be hurt, senses that notice the player, a brain that decides what to do, and legs that follow the navigation mesh. This guide builds a guard that patrols, chases the player when it sees or hears them, attacks when close, and dies when its health runs out. The brain is a behavior tree; the same body works with a state tree or a utility set.
+
+<Flow steps={["Body: a character", "Navigation mesh baked", "Senses: AIPerception", "Brain: behavior tree", "Attack and damage", "Death"]} highlight={3} caption="The enemy built in this guide. Perception writes into the tree's blackboard, and the tree reads it." />
+
+Each part is explained on its own page: [AI](/docs/gameplay/ai/), [Navigation](/docs/gameplay/navigation/), [Abilities, health and damage](/docs/gameplay/abilities-and-damage/). This page puts them in the order you need them.
+
+## Before you start
+
+- A level with floor geometry and the player character from [How-to: make a character](/docs/gameplay/how-to-make-a-character/).
+- The Third Person template is the quickest base: it already has a plaza to bake and a hero to chase.
+
+## 1. The body
+
+<Steps>
+<Step title="Make the enemy a character">
+Create a character class the same way as the player's, in Visual Scripting (**Visual Script Class > Character**) or in C++ (derive from `ACharacter`). Set **Mesh Asset** and **Anim Graph** under **Presentation** if you want a visible body. A character already carries the ability system with a `Health` attribute and implements `TakeDamage`, so the enemy can be hurt with no extra setup.
+</Step>
+<Step title="Place it in the level">
+Drag the class into the level with its feet on the floor. A character's position is its feet. Name it `Guard` so you can find it.
+</Step>
+</Steps>
+
+## 2. The navigation mesh
+
+<Steps>
+<Step title="Bake it">
+Open the **Navigation** panel and click **Build navigation**. Place an `ANavMeshBoundsVolume` first if you want to limit the bake to where agents walk. The result is saved beside the scene as `<scene>.navmesh`.
+</Step>
+<Step title="Give the enemy legs">
+Select the guard and, in Details, use **Add Component** to add a `NavAgent` component. Its defaults are `speed` 3.5 m/s, `angularSpeed` 360 degrees/s, `stoppingDistance` 0.1 and size `radius` 0.5 and `height` 1.8. Raise `speed` for a chaser. Without a baked mesh an agent steers in a straight line.
+</Step>
+</Steps>
+
+## 3. The senses
+
+Add an `AIPerception` component. These are the values that matter first:
+
+| Field | Default | Effect |
+| --- | --- | --- |
+| Sight Radius | 15 | How far it sees, in metres (0 to 200) |
+| Lose Sight Radius | 18 | It keeps a target in view out to here once seen |
+| Sight FOV | 90 | The sight cone in degrees (0 to 360) |
+| Eye Height | 1.6 | Where the sight ray starts (0 to 5) |
+| Hearing Radius | 10 | Noises heard within this times their loudness |
+| Damage Sense | on | Being hit makes the attacker the target |
+| Touch Sense, Touch Radius | off, 0.75 | A target within the radius is noticed with no cone and no sight line |
+| Team Id | 1 | The team this perceiver belongs to |
+| Forget Time | 4 | Seconds before a lost target is dropped |
+
+<Source symbol="AIPerceptionComponent" />
+
+### Who counts as an enemy
+
+A perceiver is friendly to its own team and hostile to every other team unless you change it with `FAITeamAttitude::Set`. A target is any entity with a `Perceivable` component, or any character. The guard's **Team Id** defaults to 1 and a `Perceivable` defaults to team 0, so a guard sees the player out of the box. **Detect Enemies** is on and **Detect Neutrals** and **Detect Friendlies** are off by default. Use **Required Target Tags** and **Ignored Target Tags** (see [Gameplay tags](/docs/gameplay/gameplay-tags/)) to filter further.
+
+The player is found when it is a character. For a non-character target such as a decoy, add a **Perceivable** component and set its **Team Id**.
+
+## 4. The brain
+
+<Steps>
+<Step title="Create the tree">
+In the Asset Browser, click **+ Add** (or right-click empty space in a folder), open **More**, choose **Behavior Tree** (under the Gameplay heading) and name it `Guard.btree`. Double-click it to open the Behavior Tree editor. Its **Nodes** palette lists composites, tasks, decorators and services; clicking one adds it under the selected composite, and the **Blackboard** list adds keys.
+</Step>
+<Step title="Know what is already on the blackboard">
+When the agent has an `AIPerception` component, the perception system writes `TargetActor` (the perceived actor, or empty), `CanSeeTarget` (bool) and `LastKnownPosition` (vector) into the tree's blackboard every frame. Add those three keys to the tree's blackboard with those exact names and types so the tree can read them.
+</Step>
+<Step title="Build the chase branch">
+Under the root, add a **Selector**. Add a **Sequence** as its first child and give the Sequence a **Blackboard** decorator on `CanSeeTarget` (condition: is true) with **Observer Aborts** set so it can retake control from lower-priority branches. Under the Sequence, add a **Move To** task whose target key is `TargetActor` and whose acceptance radius is your attack range, then an attack task (below).
+</Step>
+<Step title="Build the patrol branch">
+As the Selector's last child, add a Sequence of a **Run EQS Query** task, a **Move To** task and a **Wait** task. Add a vector key `PatrolPoint` to the blackboard. The query task writes its winner to its result key, and **Move To** walks to it. An environment query with the `NavReachable` generator picks a reachable spot; see [Environment queries](/docs/gameplay/ai/#environment-queries).
+</Step>
+<Step title="Add a last-known-position branch">
+Between chase and patrol, add a Sequence with a **Blackboard** decorator on `TargetActor` (condition: is not set) and a **Move To** task whose target key is `LastKnownPosition`, so the guard investigates where it lost you before it goes back to patrolling.
+</Step>
+<Step title="Validate and save">
+Open the **Debug** menu and choose **Validate tree**. It lists nodes the root cannot reach, composites with no children and keys that do not exist or have the wrong type. Fix them, then save.
+</Step>
+<Step title="Run it on the guard">
+Select the guard, **Add Component** > `BehaviorTree`, and set **Tree Path** to `Guard.btree`. `tickInterval` (0 to 1 second) sets how often the tree ticks; 0 ticks every frame. Press **Play**.
+</Step>
+</Steps>
+
+<Callout type="tip">
+While Play runs, open the tree and use **Debug** in its toolbar. With no instance running it shows a disabled "No running instance - press Play" row; when Play starts the editor attaches to the first instance by itself. The running node lights up and the live blackboard values update in place.
+</Callout>
+
+### Pick the right brain
+
+| You want | Use |
+| --- | --- |
+| Priorities that re-decide every tick (chase beats patrol) | A behavior tree, as above |
+| A character that stays in a mood until something changes (idle, investigate, return) | A [state tree](/docs/gameplay/ai/#state-trees) |
+| Choices scored by how hungry, hurt or near the player it is | A [utility set](/docs/gameplay/utility-ai/), run from a tree with **Run Utility** |
+| A stalker that hunts by sound and belief | [Resident AI](/docs/gameplay/resident-ai/) |
+| Hundreds of background people | [AI crowds and director](/docs/gameplay/ai-crowds-and-director/) |
+
+## 5. Attack
+
+The attack task is a **Run Visual Script Task**: pick a Visual Scripting asset and the task runs it against the guard. In the graph, get the player (the `TargetActor` is the one being chased), check its distance, play an attack animation with `TriggerAnimation` and call `TakeDamage`. `ACharacter` implements `IDamageable`, so the player loses health through the ability system and reports the real amount removed.
+
+You can also use **Play Montage** for the swing and a **Cooldown** decorator on the attack Sequence so the guard cannot attack every frame. For ranged or melee weapons with their own damage types, give the enemy a weapon from the Combat Kit: see [How-to: make a weapon](/docs/gameplay/how-to-make-a-weapon/).
+
+## 6. Death
+
+Characters carry health, so death is a state of the health attribute. React in one of these places:
+
+- **In the enemy's own graph:** the `AnyDamage` event receives `DamageAmount` and `DamageInstigator` before the character's health applies it. Declare a Bool variable named `IsDead` to mark death yourself.
+- **From anywhere in C++:** bind `FDamageSystem::OnAnyDeath()`; every kill passes through it with the killer's context.
+
+```cpp title="GuardDeath.cpp" wrap
+#include "Core/FTimerManager.h"
+#include "Game/AActor.h"
+#include "Game/MWorld.h"
+#include "Gameplay/DamageSystem.h"
+
+using namespace Mowo;
+
+static FTimerHandle s_removeTimer;
+
+void WatchGuard(MWorld* world, AActor* guard) {
+	FDamageSystem::OnAnyDeath().Add([world, guard](const FDamageInfo& info) {
+		if (info.target != guard) {
+			return;
+		}
+
+		// Leave the body for three seconds, then remove it.
+		world->GetTimerManager().SetTimerForObject(s_removeTimer, guard, [world, guard]() {
+			world->Destroy(guard);
+		}, 3.0f);
+	});
+}
+```
+
+Stop the brain on death so a dead guard does not keep chasing. A Blackboard decorator on a bool such as `IsDead` at the top of the tree, set from the death event, ends every branch.
+
+## Check it
+
+- **The guard never notices the player.** The player may be outside the sight cone or behind geometry (sight uses a line-of-sight trace on the `Visibility` channel), or it is on the guard's team. Try **Touch Sense** or raise **Sight Radius** while you test. `ai.DumpDecisions` prints what the AI acted on to the log.
+- **It sees the player but does not move.** There is no navigation mesh, or the player stands off the mesh. Rebuild navigation and check the overlay in the viewport.
+- **The tree runs but `CanSeeTarget` is never true.** The guard has no `AIPerception` component, or the blackboard key is spelled differently. Names are exact: `TargetActor`, `CanSeeTarget`, `LastKnownPosition`.
+- **The branch flickers.** A decorator without **Observer Aborts** only checks when its branch starts; a decorator with it re-checks when its key changes. Writing the same value again is not a change.
+
+## Next steps
+
+- [Resident AI](/docs/gameplay/resident-ai/) for an enemy that tracks a belief about where you are.
+- [AI crowds and director](/docs/gameplay/ai-crowds-and-director/) for pacing a whole fight.
+- [Spawning and pooling](/docs/gameplay/spawning-and-pooling/) to send waves of enemies.

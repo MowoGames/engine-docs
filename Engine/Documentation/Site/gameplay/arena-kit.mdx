@@ -1,0 +1,200 @@
+---
+title: Arena Kit
+description: "Team deathmatch and free-for-all rules for a multiplayer arena shooter: match phases, teams, spawns, scoring, bots, HUD data, replay and anti-cheat hooks."
+order: 57
+sources:
+  - Engine/Kits/ArenaKit/ArenaKit.mkit
+  - Engine/Kits/ArenaKit/Api/ArenaKit/AArenaGameMode.h
+  - Engine/Kits/ArenaKit/Api/ArenaKit/AArenaCharacter.h
+  - Engine/Kits/ArenaKit/Api/ArenaKit/AArenaBot.h
+  - Engine/Kits/ArenaKit/Api/ArenaKit/ArenaActorComponent.h
+  - Engine/Kits/ArenaKit/Api/ArenaKit/ArenaTypes.h
+  - Engine/Kits/ArenaKit/Api/ArenaKit/ArenaMatch.h
+  - Engine/Kits/ArenaKit/Api/ArenaKit/ArenaMatchSystem.h
+  - Engine/Kits/ArenaKit/Api/ArenaKit/ArenaBotBrain.h
+  - Engine/Kits/ArenaKit/Api/ArenaKit/ArenaServices.h
+verifiedAt: 4ed96a33ed
+---
+
+The Arena Kit is the rule layer of an arena shooter: a warmup, a timed live round, a results screen, either two teams (Team Deathmatch) or every player for themselves (Free For All), spawn points, respawns, scoring, bots that fill empty seats, and the numbers a HUD and scoreboard need. It is what the multiplayer mode of the First Person template's Arena Shooter variant runs on; this page is the Kit's reference, and [Arena Shooter](/docs/multiplayer/arena-shooter/) is the walk-through of the finished game. <Source path="Engine/Kits/ArenaKit/ArenaKit.mkit" />
+
+The Kit depends on the [Combat Kit](/docs/gameplay/weapons-and-melee/) (weapons and damage) and on the AI and navigation module (bot movement), so both come on with it. It is off until a project enables **Arena Kit (Deathmatch)** in the Features & Kits window or in the `[Kits]` section of `Config/Features.ini`, and it needs the online layer for sessions. See [Multiplayer](/docs/multiplayer/).
+
+## What you get
+
+| Piece | What it is |
+| --- | --- |
+| `AArenaGameMode` | The game mode that turns the rules on. The match runs only in a level whose game mode is this class (or a subclass) |
+| `AArenaCharacter` | The default pawn: a first-person character with a capsule body that equips a weapon |
+| `AArenaBot` | A navigation-driven pawn with its own collider, nav agent, ability system and weapon, spawned by the match to fill seats |
+| `ArenaActor` component | Marks a pawn as a match participant: participant id, team, bot and alive flags. Replicated |
+| `FArenaMatchSystem` | The scene system that owns the match on the host, broadcasts it to clients and feeds the HUD |
+| Actions and HUD sources | `Arena.*` screen actions and `arena.*` binding sources for menus, a HUD and a scoreboard |
+| Services | Optional hooks to the Replay Feature, matchmaking and anti-cheat, used only when present |
+
+## Set up a level
+
+<Steps>
+<Step title="Enable the Kit">
+Turn on **Arena Kit (Deathmatch)** in the Features & Kits window. The Combat Kit comes with it.
+</Step>
+<Step title="Set the game mode">
+In the level's World Settings choose `AArenaGameMode` as the game mode. Its default pawn is `AArenaCharacter`. Without this game mode the match system stays idle.
+</Step>
+<Step title="Place team spawns">
+Place `APlayerStart` actors and give them the spawn tag `team1` (Blue) or `team2` (Red). A team with no tagged start falls back to every player start in the level, so a level with untagged starts still works, with both teams mixed.
+</Step>
+<Step title="Give the pawn a weapon">
+`AArenaCharacter` and `AArenaBot` equip the `startingWeapon` asset when they begin play. The default is `Assets/Weapons/carbine.weapon`, the carbine the Weapons pack and the First Person template ship; add that pack, or [make a weapon](/docs/gameplay/how-to-make-a-weapon/) and set `startingWeapon` on the class to it.
+</Step>
+<Step title="Make it navigable">
+Bots walk the navigation mesh, so the level needs one. See [Navigation](/docs/gameplay/navigation/).
+</Step>
+<Step title="Add a HUD">
+Bind your screens to the `arena.*` sources below.
+</Step>
+</Steps>
+
+Press Play. You are on a team, the warmup counts down while you are in the match, and bots take the empty seats.
+
+## The match
+
+The rules are the same on every machine that hosts: a listen server, a dedicated server or an offline game. Clients do not run the rules; they receive a snapshot of the match (phase, clock, scores and every seat) and one event per kill. <Source path="Engine/Kits/ArenaKit/Api/ArenaKit/ArenaMatch.h" />
+
+| Phase | What happens |
+| --- | --- |
+| Warmup | Weapons are off. The clock runs only while at least one human is in the match. When it ends, scores are cleared and the round goes live |
+| Live | A kill on the other team adds one to the killer's team and the killer's kills. A kill of a teammate takes one from the killer's kills and from the team's score (never below zero). A killed player waits `RespawnSeconds`, then returns at a team spawn |
+| Results | The winning team is shown, then a fresh warmup starts with the scores cleared |
+
+The round ends when a team reaches the score limit, or when the live clock runs out. The team with the higher score wins, and equal scores are a draw. A death outside the live phase respawns the victim at once without scoring.
+
+### Free For All
+
+Set `arena.Mode` to **Free For All** (1) and there are no teams: every player and bot is on team 0, everyone is everyone's enemy, and each player's own kills are their score. A kill adds one to the killer's kills; a suicide or a death to the world counts a death and scores nothing. The first player to reach `arena.FragLimit` kills wins at once. When the live clock runs out the player with the most kills wins, and two players level at the top is a draw. The dead respawn after `RespawnSeconds` like in a team match, at the start farthest from every other living player.
+
+The results banner announces the winner by name (`ANA WINS`), and the host's kill feed and log carry the same line. Bots fill twice `arena.TeamSize` seats in one pool, so a free-for-all on the same map fields as many fighters as a team match.
+
+Changing `arena.Mode` while a match runs moves every player to the new mode's teams (dealt out as if they had just joined when switching to Team Deathmatch) and restarts the match from warmup with scores cleared.
+
+### Rules
+
+The rules are console variables, in the **Arena/Match Rules** category of the console-variable editor, read every frame on the host. Set them in the `[ConsoleVariables]` section of `Config/DefaultEngine.ini` for a dedicated server: the Game config tier only sets class defaults, so console variables there never apply. <Source path="Engine/Kits/ArenaKit/Api/ArenaKit/ArenaTypes.h" />
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `arena.Mode` | Team Deathmatch (0) | Team Deathmatch (0) or Free For All (1). Changing it restarts the match |
+| `arena.ScoreLimit` | 15 | Team kills that end a Team Deathmatch |
+| `arena.FragLimit` | 20 | Kills one player needs to win a Free For All |
+| `arena.TimeLimit` | 300 | Seconds a live match lasts |
+| `arena.WarmupTime` | 10 | Seconds of warmup |
+| `arena.ResultsTime` | 15 | Seconds the results show before the next warmup |
+| `arena.RespawnTime` | 3 | Seconds a killed player waits |
+| `arena.TeamSize` | 3 | Seats per team, bots included; twice this many seats in Free For All |
+| `arena.Bots` | on | Fill empty seats with bots |
+| `arena.Replay` | on | Record each live match when the Replay Feature is loaded |
+| `arena.Map` | empty | Level the menu actions travel to; empty means the project's start scene |
+| `arena.MenuMap` | empty | Level `Arena.BackToMenu` travels to; empty means leave the session and stay |
+| `arena.MenuScreen` | empty | Screen that `Arena.Menu:<page>` opens; empty means `Assets/ArenaShooter/UI/ArenaMenu.ui` |
+
+In C++, `FArenaMatchSystem::SetRules` replaces the console rules for that system with an `FArenaRules` of your own.
+
+### Teams and seats
+
+A joining human takes the team with fewer humans; on a tie, the team with fewer players in total, which is Blue (team 1) when both are equal. Bots fill each team up to `arena.TeamSize` and are removed as humans take their seats. In Free For All every seat is on team 0. Bot ids start at 1000; offline, the human has id 1.
+
+### Spawns
+
+A new player and every respawn use a team start (any start in Free For All): the one farthest from the nearest living enemy. With no enemy in the level, the start is picked in rotation. A respawned player has full health and a refilled weapon, and returns to the start's spawn height.
+
+## Pawns
+
+### AArenaCharacter
+
+| Property | Default | Meaning |
+| --- | --- | --- |
+| `startingWeapon` | `Assets/Weapons/carbine.weapon` | Weapon equipped at begin play |
+
+The character is first person. On a player-controlled pawn the capsule body is hidden from its own camera; a class that names a body mesh (a Visual Scripting player) shows that mesh and hides the capsule. Movement, look, sprint and crouch come from the first-person character; see [Character movement](/docs/gameplay/character-movement/). <Source path="Engine/Kits/ArenaKit/Api/ArenaKit/AArenaCharacter.h" />
+
+### AArenaBot
+
+| Property | Default | Meaning |
+| --- | --- | --- |
+| `startingWeapon` | `Assets/Weapons/carbine.weapon` | Weapon the bot equips |
+| `moveSpeed` | 4.5 | Nav agent speed, in metres per second |
+
+The bot adds a capsule collider (radius 0.4 m, height 1.8 m), a kinematic body, a nav agent and, when replication is running, replication of its transform to every client. A bot that dies is hidden and its agent switched off until it respawns. <Source path="Engine/Kits/ArenaKit/Api/ArenaKit/AArenaBot.h" />
+
+### How a bot decides
+
+Every 0.35 s a bot picks the nearest enemy it can see within 45 m. Farther than 9 m from that enemy it walks toward it; inside 9 m it strafes sideways in a 3 m step, swapping direction every 1.2 s. It turns toward the enemy at a limited rate and fires once it faces the enemy within a small tolerance and the enemy is within 38 m. With no visible enemy it roams between the level's player starts, moving on when it is within 1.5 m of one. It uses the same weapon and damage code as a player, and reloads when its clip is empty. Visibility is a physics ray from the bot's eye to the enemy. <Source path="Engine/Kits/ArenaKit/Api/ArenaKit/ArenaBotBrain.h" />
+
+The brain is a plain function of its inputs, so you can call `FArenaBotBrain::Think` from your own code or tests. These numbers are the brain's fixed tuning in the shipped match system; a project cannot change them from settings.
+
+## HUD and scoreboard sources
+
+Bind a screen's text and values to these `arena.` sources (the same binding system as the Combat Kit's `weapon.*` sources; see [UI](/docs/ui/)). The row and feed sources read empty when no match is running; the others are left unset until one is.
+
+| Source | Reads |
+| --- | --- |
+| `arena.phase` | `WARMUP`, `LIVE` or `MATCH OVER` |
+| `arena.timer` | Phase clock as `m:ss` |
+| `arena.mode`, `arena.ffa` | `TEAM DEATHMATCH` or `FREE FOR ALL`, and 1 in Free For All (to show one HUD panel or the other) |
+| `arena.score.team1`, `arena.score.team2` | Team scores (0 in Free For All) |
+| `arena.score.mine`, `arena.score.leader`, `arena.fraglimit` | The local player's kills, the most kills anyone has, and the frag limit, for a free-for-all HUD |
+| `arena.myteam` | `BLUE`, `RED` or empty for the local player (always empty in Free For All) |
+| `arena.banner`, `arena.banner.visible` | Warmup countdown or the winner (`BLUE TEAM WINS`, `RED TEAM WINS`, `<NAME> WINS` in Free For All, `DRAW`); visible outside the live phase |
+| `arena.winner` | The winner line during results, otherwise empty |
+| `arena.scoreboard.visible` | 1 outside the live phase, so the board shows during warmup and results |
+| `arena.health`, `arena.health.text` | Local health as 0 to 1, and as a whole number |
+| `arena.respawn`, `arena.respawn.visible` | `Respawning in N` while the local player is dead |
+| `arena.feed.0` to `arena.feed.3` | The four newest kill-feed lines, newest first, each shown for 8 seconds. A team kill reads `(team kill)` |
+| `arena.row.N.visible`, `.name`, `.kills`, `.deaths`, `.kd`, `.team` | Scoreboard row N (from 0), sorted by kills, then fewer deaths |
+| `arena.menu.page`, `arena.menu.main`, `arena.menu.queue` | Which menu page is open (1 main, 2 queue) as a number, and 0 or 1 flags for each panel |
+| `arena.anticheat`, `arena.mm.status`, `arena.mm.address`, `arena.mm.available` | Service state, below |
+
+The scoreboard is also published as a collection named `arena.scoreboard` with the fields `name`, `kills`, `deaths` and `team`, for a list widget.
+
+## Menu actions
+
+The Kit registers these screen actions in the MiriGraphics action registry, for buttons in a menu screen:
+
+| Action | Does |
+| --- | --- |
+| `Arena.Menu:<page>` | Sets the menu page; a page other than 0 opens the menu screen, 0 closes it |
+| `Arena.Practice` | Leaves any session and travels to `arena.Map` for an offline match |
+| `Arena.EnterArena` | Travels to `arena.Map`. In a session only the host does this |
+| `Arena.BackToMenu` | Leaves the session and travels to `arena.MenuMap` if set |
+| `Arena.FindMatch`, `Arena.CancelMatch` | Start and cancel matchmaking |
+
+## Optional services
+
+The Kit works alone. When another Feature or module is present it uses it, and it does nothing when it is not. <Source path="Engine/Kits/ArenaKit/Api/ArenaKit/ArenaServices.h" />
+
+| Service | What the Kit does |
+| --- | --- |
+| Replay | When the live phase starts and `arena.Replay` is on, runs `replay.record arena`; it runs `replay.stop` when the phase ends. See [Replays and the kill-cam](/docs/gameplay/replay-and-killcam/) |
+| Matchmaking | `Arena.FindMatch` queues for the `teamdeathmatch` mode. A found match fills `arena.mm.address` with `address:port`, plus `#key` when a join key came with it; join it with Direct Connect. Without the service, `arena.mm.status` reads `Matchmaking is not installed` |
+| Anti-cheat | `arena.anticheat` reads `Anti-cheat: protected` when the service is active, otherwise `Anti-cheat: off` |
+
+## Networking
+
+The host broadcasts the match snapshot twice a second and immediately on every change, and one event per kill for the feed. Both use the session's gameplay event channel. The `ArenaActor` component replicates each participant's id, team, bot flag and alive flag, and a client uses it to dress the replicated players and bots as capsules coloured by team (amber in Free For All). The snapshot carries the mode, the frag limit and the free-for-all winner, so a client's HUD needs nothing else. Damage and kills are decided on the host only; see [Replication](/docs/multiplayer/replication/) and [Sessions and hosting](/docs/multiplayer/sessions-and-hosting/).
+
+## Common problems
+
+- **Nothing happens, no phases.** The level's game mode is not `AArenaGameMode`, or the Kit is off.
+- **No bots.** `arena.Bots` is off, `arena.TeamSize` is already filled by humans, or the level has no player starts to spawn them at.
+- **Bots stand still.** There is no navigation mesh, or the match is in warmup or results; bots act only in the live phase.
+- **Nobody can shoot.** Weapons are off outside the live phase.
+- **Everyone spawns together.** The player starts have no `team1` or `team2` spawn tag.
+- **The pawn has no weapon.** No asset exists at `startingWeapon`.
+- **The timer does not move in warmup.** The warmup clock waits for a human; a dedicated server with nobody connected holds it.
+
+## Related
+
+- [Arena Shooter](/docs/multiplayer/arena-shooter/), the finished game built on the Kit
+- [Weapons and melee](/docs/gameplay/weapons-and-melee/) and [How-to: make a weapon](/docs/gameplay/how-to-make-a-weapon/)
+- [AI](/docs/gameplay/ai/) and [Navigation](/docs/gameplay/navigation/)
+- [Replays and the kill-cam](/docs/gameplay/replay-and-killcam/)

@@ -1,0 +1,279 @@
+---
+title: Mowo Unified World Interaction (MUWI)
+description: One path for physical interactions, from an impact or footstep to sound, effects, destruction and AI, with typed events, per-thread rings and a router.
+order: 7
+status: partial
+sources:
+  - Engine/Source/World/WorldEvents/Api/MUWI/WorldEvent.h
+  - Engine/Source/World/WorldEvents/Api/MUWI/WorldEventChannel.h
+  - Engine/Source/World/WorldEvents/Api/MUWI/WorldEventRouter.h
+  - Engine/Source/World/WorldEvents/Api/MUWI/WorldEventSystem.h
+  - Engine/Source/World/WorldEvents/Api/MUWI/WorldEventTags.h
+  - Engine/Source/World/WorldEvents/Api/MUWI/WorldEventTrace.h
+  - Engine/Source/World/WorldEvents/Api/MUWI/WorldEventReplay.h
+  - Engine/Source/Simulation/Physics/Api/Physics/PhysicsSystem.h
+  - Engine/Source/Simulation/Physics/Api/Physics/Components/ColliderComponent.h
+  - Engine/Source/Gameplay/Game/Api/Gameplay/ImpactEffects.h
+  - Engine/Source/Gameplay/Game/Api/Gameplay/ContactSoundSystem.h
+  - Engine/Source/Gameplay/Game/Api/Game/AVisualScriptActor.h
+  - Engine/Source/Gameplay/Game/Api/Game/Components/FootstepComponent.h
+verifiedAt: f2764f487c
+---
+
+When a wheel hits a wall, a crate falls on a roof or a shotgun burst strikes glass, several systems care: audio, effects, destruction, AI hearing, traffic and the ground. Mowo Unified World Interaction (MUWI) gives them one compact event and one router per world, instead of each system hooking physics on its own. For the player it means the crash is heard, seen and felt in the same frame. For you it means one place to look, and one place to listen, when something physical happens.
+
+<Callout type="warning">
+**Status.** Available now: the 64-byte event record, thirteen built-in channels with capacities and drop policies, lock-free per-thread rings, the router with deduplication, aggregation, retries and never-drop critical events, an early drain right after the physics step so contact reactions land in the same frame, physics contacts and vehicle damage as producers, contact sounds, destruction, breakables, vehicle damage, vehicle audio, impact effects, footsteps, lightning, weather, traffic reactions, the Visual Scripting **On Hit** event, Mowo Unified Detail Field (MUDF), Mowo Temporal Geometry (MTG) and Mowo Simulation Lattice (MSL) as consumers, the `muwi` trace channels, recording and replay, the Interaction Events panel and the **Interaction Events** section of the Physics settings. In development: Visual Scripting nodes for world events (only **On Hit** reads them today), and a vegetation producer for the Vegetation Bend channel (the channel exists; nothing emits on it yet).
+</Callout>
+
+## What you'll see in your game
+
+- **A car meets a wall.** The contact becomes one Impact event in the frame it happens. The contact sound plays at a volume that follows the impulse, the vehicle takes damage, a destructible wall changes state, a script's **On Hit** event fires, and the ground takes damage and dust. If the car was fast enough, a Vehicle Damage event follows, and it is never dropped.
+- **A shotgun burst hits a window.** A hundred pellets do not make a hundred decals and a hundred sounds. Small hits that land on the same 25 cm tile merge into one event with the summed impulse, so the burst makes one decal and one sound.
+- **A guard walks through a puddle.** Each planted foot is a Footstep event. The footstep sound system picks the sound, the AI hearing picks up the noise, and [MUDF](/docs/technology/unified-detail-field/) leaves a brief wet print.
+- **A bridge collapses.** The Destruction event is critical. It reaches Temporal Geometry, the Detail Field's roof tracking and your own code even when the frame is flooded with rubble impacts.
+
+## How it works
+
+### The event
+
+Every interaction is one `FWorldEvent` of 64 bytes: its type (the channel), source and target entities, a position (an integer world cell plus a local offset, so it stays exact far from the origin), a normal, an impulse, a relative speed (to the centimetre up to 655 m/s, to the metre up to 65 km, so a lightning distance several kilometres out fits), a surface type, a tag, the frame it happened in, an importance (Cosmetic, Low, Normal, High, Critical) and flags (aggregated, replayed, saved). The event also says how long its effect should last: Transient (a sound, a spark), Session (a decal or a wet patch, kept until the level unloads) or Saved (a broken fence the save carries).
+
+### Channels
+
+Each type has a channel with a per-frame capacity, a drop policy, a retry count and optional deduplication and aggregation rules.
+
+| Channel | Policy | Capacity | What produces it | What consumes it |
+|---|---|---|---|---|
+| **Impact** | Drop lowest importance | 4096 | Physics contacts (enter, and fast persisted contacts) | Destruction states, breakable interactables, contact sounds, vehicle damage, vehicle audio, Visual Scripting **On Hit**, the Detail Field, Temporal Geometry |
+| **Scrape** | Drop lowest importance | 2048 | Persisted sliding contacts | Contact sounds, Temporal Geometry |
+| **Footstep** | Drop lowest importance | 1024 | Footstep system | Footstep sounds and AI hearing, the Detail Field, Temporal Geometry |
+| **Hit** | Aggregate | 512 | `ImpactEffects::SpawnImpact` | Impact effects, the Detail Field, the Simulation Lattice (combat importance) |
+| **Explosion** | Never | 256 | Your gameplay code | The Detail Field, Temporal Geometry, the Simulation Lattice, your gameplay code |
+| **Destruction** | Never | 512 | Destruction state changes (marked Saved) | Temporal Geometry, the Detail Field's roof tracking, your gameplay code |
+| **Vehicle Damage** | Never | 256 | Vehicle impact damage | Temporal Geometry, your gameplay code |
+| **Lightning Strike** | Never | 64 | Weather | The Detail Field (ground strikes), your gameplay code |
+| **Weather Change** | Drop oldest | 64 | Weather preset changes | Your gameplay code |
+| **Traffic Reaction** | Drop oldest | 512 | Traffic accidents (source and target are the first two cars' entities) | Crowd reactions |
+| **Player Interaction** | Never | 256 | Interaction events | The Simulation Lattice (interaction importance), your gameplay code |
+| **Vegetation Bend** | Aggregate | 1024 | (none yet) | The Detail Field |
+| **Portal State** | Never | 256 | [Mowo Virtual Interiors (MVI)](/docs/technology/virtual-interiors/) doors, windows and openings (source the portal, target the interior, tag the door state, impulse 1 heading open or 0 heading shut, speed the seconds it waited for its interior) | Your gameplay code |
+
+The policies:
+
+- **Drop oldest** keeps the newest events.
+- **Drop lowest importance** keeps the most important ones.
+- **Aggregate** merges what does not fit into one event per tile, with the summed impulse.
+- **Never** delivers everything. When it is over capacity it counts the overflow and logs a warning.
+
+A **Critical** event is never dropped on any channel, and it is never deduplicated or merged.
+
+### Producers
+
+Producers call `Emit` from any thread. Each thread writes into a ring of its own (`muwi.RingCapacity` slots) without locks or allocation after its first event. When the ring is full:
+
+- a non-critical event is refused and counted as a **Ring full** drop;
+- a critical event spills into an overflow list and is kept.
+
+Physics never calls a reaction. During its step it only copies contacts into a buffer: enter contacts, plus persisted contacts sliding faster than 5 cm/s. Vehicles do the same with the damage they took.
+
+### The router
+
+One router per world drains twice a frame:
+
+<Flow steps={["Physics step", "Early drain", "PostPhysics systems", "End-of-phase drain", "Next frame"]} highlight={1} caption="The early drain delivers Impact, Scrape, Explosion and Vehicle Damage, so contact reactions land in the frame of the contact. The end-of-phase drain delivers every channel." />
+
+- **After the physics step**, before any PostPhysics system runs, it turns the physics and vehicle buffers into events and delivers the channels physical reactions wait on: Impact, Scrape, Explosion and Vehicle Damage.
+- **At the end of the PostPhysics phase**, after every PostPhysics system has run, it delivers every channel, including what the PostPhysics systems emitted.
+
+Both drains belong to the same frame and take each channel through these steps:
+
+1. **Canonical order.** The events are sorted by frame and content, so the result never depends on which thread emitted first.
+2. **Deduplication.** One contact pair makes one impact a frame (the strongest), and a traffic reaction repeated near the same spot within its window is dropped.
+3. **Aggregation.** Small events on one tile merge into one with the summed impulse at their impulse-weighted centre. Hits merge below an impulse of 1 on 25 cm tiles, impacts below 0.5 on 50 cm tiles, so one burst makes one decal and one sound.
+4. **Capacity.** The channel's policy is applied.
+5. **Delivery.** Consumers are called in ascending order. A consumer can defer an event with `Retry`, and it then sees that event again first in the next frame, up to the channel's retry count. Critical events wait for as long as they are deferred.
+
+Events a consumer emits during the end-of-frame drain go to the next frame, so a reaction can never loop inside one frame.
+
+Reactions that queue work (destruction, breakables, contact sounds, vehicle audio) see a contact right after the step that made it and act on it in their PostPhysics update of the same frame. Vehicle damage is applied at the vehicle system's next update, before the next step, and its Vehicle Damage event follows after that step. Impact effects spawn when the router delivers the hit.
+
+In the editor, Simulate and the edited level tick the systems by hand rather than through the world update. The scene still drains the router from its tick list, so the Interaction Events panel works in all three.
+
+## Set it up in the editor
+
+MUWI has no switch to turn on. Every world that has physics gets a router, and the systems that react to contacts subscribe to it. What you set up is the content the reactions read.
+
+<Steps>
+<Step title="Give your colliders a surface type">
+Select an actor with a collider and open the Details panel. On the collider component, set **Surface Type** (Concrete, Stone, Metal, Wood, Dirt, Grass, Gravel, Sand, Snow, Ice, Water, Mud, Glass, Carpet or Flesh). Every Impact, Scrape and Footstep event carries the surface of both sides, and contact sounds, impact effects and the Detail Field all choose by it. See [Physics](/docs/gameplay/physics/).
+
+<Screenshot id="technology-muwi-collider-surface" alt="Details panel with a wall actor selected; the Collider component is expanded and the Surface Type field is open on Glass." caption="Surface Type on a collider decides which sound, effect and ground mark a contact gets." />
+</Step>
+<Step title="Author what should react">
+Add the content the consumers read: a contact sound table (`.mcontactsound`) for hits, scrapes and rolls, an impact table (`.impact`) for bullets and melee, a **Footsteps** component on characters, a destruction setup on things that break, and an **On Hit** event graph on any Visual Script actor that should react in script. See [Physics](/docs/gameplay/physics/), [Weapons and melee](/docs/gameplay/weapons-and-melee/), [Audio](/docs/gameplay/audio/) and [Destruction](/docs/gameplay/destruction/).
+</Step>
+<Step title="Tune the router">
+Open **Project Settings ▸ Engine ▸ Physics** and scroll to the **INTERACTION EVENTS** section. The defaults suit most games. Change them only to find out what a channel gives up under load, or to keep more history for the inspector. Each row writes its console variable. See [Settings reference](#settings-reference).
+
+<Screenshot id="technology-muwi-physics-settings" alt="Project Settings window on Engine > Physics, scrolled to the INTERACTION EVENTS section showing Deduplicate, Aggregate Small Events, Channel Capacity Scale, Producer Ring Size and Inspector History." caption="The Interaction Events section of the Physics settings." />
+</Step>
+<Step title="Open the panel and play">
+Choose **Window ▸ Debug & Profiling ▸ Interaction Events**, then press Play or Simulate. Drive into a wall or shoot something and watch the counters move. See [Inspect it while it runs](#inspect-it-while-it-runs).
+</Step>
+</Steps>
+
+## Inspect it while it runs
+
+**Window ▸ Debug & Profiling ▸ Interaction Events** opens the panel for the world that drained last: the running game, Simulate, or the edited level. With no world draining, the panel says so. It has these parts:
+
+- **Status rows:** *Router* (drain number, drain time, producer threads), *Traffic* (events produced and delivered, with the rate), *Merged* (deduplicated, and aggregated with the merge ratio), *Dropped* (by reason: Ring full, Over capacity, Retries exhausted, No channel), *Critical* (critical events delivered over capacity, spilled events and events waiting to retry) and *Physics* (contacts that became events, and contacts lost to a full physics buffer).
+- **Buttons:** **Deduplicate** and **Aggregate** toggle the matching console variables, **Log Channels** runs `muwi.Dump`, and **Reset Counters** runs `muwi.ResetStats`.
+- **Channels:** each channel's policy and rate, with delivered, deduplicated, aggregated, dropped, overflow and retried counts.
+- **Consumers:** every consumer in its order, with what it received, what it deferred and how long its last batch took.
+- **Event inspector:** the last delivered events, newest first, each with its producer, the consumers that received it, its position, impulse, surface, tag, importance and flags. `muwi.InspectorHistory` sets how many are kept.
+
+<Screenshot id="technology-muwi-panel" alt="The Interaction Events panel docked beside the viewport during Play after a car has hit a wall: status rows on top, the Channels table showing Impact and Vehicle Damage with traffic, the Consumers table, and the Event inspector listing the last impacts." caption="The Interaction Events panel during a collision." />
+
+Two console commands print the same data to the log: `muwi.Dump` (one line per channel with traffic, and the consumers) and `muwi.ResetStats`. If an effect is missing, the quickest check is the inspector. Find the event, then look at which consumers received it. If it is not there, the producer did not emit it, or a drop reason in the status rows explains why.
+
+### Mowo Trace
+
+[Mowo Trace (MTR)](/docs/technology/mowo-trace/) records two channels:
+
+- `muwi` holds every event the router collected, in canonical order, before deduplication. This is the input a replay needs.
+- `muwi.Stats` holds per-channel counts for each drain: delivered, deduplicated, aggregated, dropped by reason, overflow and spilled.
+
+The `muwi.Collected` and `muwi.PendingRetries` gauges are on the counters track. Choose the channels in the Profiler's **Channels** menu or with `mtr.Channels`.
+
+<Screenshot id="technology-muwi-trace" alt="Mowo Trace views open on a captured run with the muwi.Stats channel selected, showing per-channel delivered and dropped counts across the frames of a crash, and the muwi.Collected gauge on the counters track." caption="The muwi.Stats channel in a captured trace." />
+
+### Recording and replay
+
+`FWorldEventRecorder` attaches to a router and records what each drain collected. A recording can also be read back from a trace (`FWorldEventRecording::FromTrace`). `FWorldEventReplay` feeds a recording into a router frame by frame, without physics, and the router delivers the same events in the same order. Replayed events carry the replayed flag unless you turn marking off. Tags are remapped by name, so a recording from another session replays correctly. Use it to reproduce a bug a reaction showed once, without the physics that caused it.
+
+## Visual Scripting
+
+There are no general world event nodes yet. One event reads the router today:
+
+- **On Hit** is an event graph named `OnHit` on a Visual Script actor. It fires on the actor for either side of a contact, from the Impact channel, after deduplication, once per contact pair per frame, in the frame of the contact. It sets `PinPayload` (the other actor), `HitLocation`, `HitNormal` and `HitImpulse`.
+
+Example: a glass pane that rings when something hard hits it.
+
+1. Make a Visual Script class for the pane and add an event graph named **OnHit**.
+2. Branch on `HitImpulse` greater than a threshold you pick.
+3. On true, call `PlaySoundAtLocation` (from `MGameplayStatics`) with your shatter sound, `HitLocation` as the position and a volume.
+4. Call `DestroyActor` on self.
+
+Because **On Hit** hears the deduplicated Impact channel, the graph runs once per contact and not once per solver step. For explosions, vehicle damage or footsteps, consume the channel in C++ (below) or react through the systems that already do. See [Visual Scripting](/docs/visual-scripting/) for the node libraries and the self-events table.
+
+## C++
+
+The router and its types are public. A system that consumes events keeps an `FWorldEventSubscription`, adds its consumers in `Initialize` and resets them in `Shutdown`. <Source path="Engine/Source/World/WorldEvents/Api/MUWI/WorldEventSystem.h" />
+
+```cpp title="HeavyImpactSystem.h" nocompile
+#include "ECS/System.h"
+#include "MUWI/WorldEventSystem.h"
+
+namespace Mowo {
+
+// Counts impacts hard enough to matter, once per contact pair per frame.
+class FHeavyImpactSystem : public System {
+public:
+	SystemPhase GetPhase() const override { return SystemPhase::PostPhysics; }
+	const char* GetDebugName() const override { return "FHeavyImpactSystem"; }
+
+	void Initialize(World* world) override {
+		m_events.Add(*world, EWorldEventType::Impact, "Heavy impacts", 500, [this](FWorldEventBatch& batch) {
+			for (const FWorldEvent& event : batch) {
+				if (event.Impulse > 500.0f) {
+					++m_heavy;
+				}
+			}
+		});
+	}
+
+	void Shutdown() override { m_events.Reset(); }
+	void Update(float) override {}
+
+private:
+	FWorldEventSubscription m_events;
+	uint32_t m_heavy = 0;
+};
+
+} // namespace Mowo
+```
+
+The batch holds the events after deduplication and aggregation. Read `GetId` and `GetAttempt` for an event, and call `Retry(i)` to see it again next frame when your reaction cannot run yet.
+
+To produce an event, get the world's router with `FWorldEventSystem::Ensure(world)` from an `Initialize` (never from an `Update`: adding a system rebuilds the world's plan). Fill an `FWorldEvent` and call `Emit` from any thread.
+
+```cpp title="EmitExplosion.cpp" nocompile
+#include "ECS/World.h"
+#include "MUWI/WorldEventSystem.h"
+#include "MUWI/WorldEventTags.h"
+
+using namespace Mowo;
+
+void EmitExplosion(World& world, const Vec3& position, float energy, float radiusMetres) {
+	static const uint16_t producer = FWorldEventProducers::Register("My grenade");
+
+	FWorldEvent event;
+	event.SetType(EWorldEventType::Explosion);
+	event.SetLocalPosition(position, world.GetOriginOffset());
+	event.SetNormal(Vec3(0.0f, 1.0f, 0.0f));
+	event.SetImportance(EWorldEventImportance::Critical);
+	event.Impulse = energy;
+	event.SetSpeed(radiusMetres);
+
+	FWorldEventSystem::Ensure(world).Emit(event, producer);
+}
+```
+
+- **Your own channels:** `RegisterChannel` with a type of your own (values from `kFirstProjectType` = 128 and up) and the rules you want in an `FEventChannelDesc`: policy, capacity, retry count, deduplication key and window, aggregation tile and threshold.
+- **Tags:** `FWorldEventTags::Intern("name")` gives a stable id for the `Tag` field. Pass a producer id from `FWorldEventProducers::Register` so the inspector can name you.
+- **Impact effects:** `FImpactEffects::SpawnImpact(surface, position, normal, tag)` spawns an impact from your impact table and emits the Hit event the effects and the Detail Field read. <Source path="Engine/Source/Gameplay/Game/Api/Gameplay/ImpactEffects.h" />
+
+## Settings reference
+
+Open **Project Settings ▸ Engine ▸ Physics**, section **INTERACTION EVENTS**. Each row sets its console variable; a value typed in the console or passed on the command line wins for the session. See [Console variables](/docs/reference/console-variables/).
+
+| Setting | Console variable | Default | What it does |
+|---|---|---|---|
+| **Deduplicate** | `muwi.Dedup` | On | Turns deduplication on or off for every channel. Off delivers every event a producer emitted. |
+| **Aggregate Small Events** | `muwi.Aggregate` | On | Turns merging of small events on or off. Off delivers them one by one; an Aggregate channel over capacity still merges. |
+| **Channel Capacity Scale** | `muwi.CapacityScale` | 1 | Multiplies every channel's per-frame capacity (0.05 to 16). Lower it to see what each channel gives up under load. Critical channels still deliver everything. |
+| **Producer Ring Size** | `muwi.RingCapacity` | 4096 | Slots per producer thread, rounded up to a power of two (64 to 1048576), for rings made from then on. |
+| **Inspector History** | `muwi.InspectorHistory` | 256 | Delivered events kept for the inspector. 0 keeps none. |
+
+| Console command | What it does |
+|---|---|
+| `muwi.Dump` | Logs the channels of the world that drained last (produced, delivered, deduplicated, aggregated, retried, dropped, overflow) and the consumers in order. |
+| `muwi.ResetStats` | Zeroes that world's counters. |
+
+## Performance and budgets
+
+- Emitting is a copy into a per-thread ring: no lock, and no allocation after a thread's first event. Physics only copies contacts during its step, so a contact-heavy scene costs the drain, not the solver.
+- The drain runs on the main thread twice a frame. The **Router** row of the panel shows the last drain time. Aggregation and deduplication keep a burst of small events from costing one reaction each.
+- Capacities and policies are what bound the work. A flooded frame loses the least important events on Impact, Scrape and Footstep, merges on Hit, and keeps everything on the critical channels. Watch **Dropped** and **Critical** in the panel to see which one a scene hits.
+- MUWI does not move any [Mowo Render Budget Governor](/docs/technology/render-budget-governor/) knob. Its consumers do their own budgeting: contact sounds are limited per time window, and the Detail Field applies stamps under its own per-frame tile budget (see [Unified Detail Field](/docs/technology/unified-detail-field/)).
+
+## Limits and known issues
+
+- The relative-speed field keeps centimetres only below 655 m/s; above that it is whole metres, up to 65 km.
+- A traffic reaction names at most two cars, and a car with no entity (a far, aggregated one) is not named.
+- Nothing produces Vegetation Bend events yet.
+- Visual Scripting has no nodes to emit or consume world events. Only **On Hit** reads the router.
+- Physics keeps a bounded buffer of contacts per step. A frame with more contacts than the buffer holds loses the extra pairs; the **Physics** row of the panel counts them.
+- An event consumer runs on the main thread inside the drain. A slow consumer slows the frame; the Consumers table shows each one's last batch time.
+
+## Related
+
+<CardGrid>
+<Card title="Unified Detail Field" href="/docs/technology/unified-detail-field/" icon="Layers">Footsteps, impacts and explosions leave stains and wet prints on the ground.</Card>
+<Card title="Temporal Geometry" href="/docs/technology/temporal-geometry/" icon="Layers">Scrapes, vehicle damage and destruction dent the terrain.</Card>
+<Card title="Material Intelligence" href="/docs/technology/material-intelligence/" icon="Layers">Which surface takes which mark.</Card>
+<Card title="Mowo Trace" href="/docs/technology/mowo-trace/" icon="Layers">Record and replay what the router delivered.</Card>
+<Card title="Physics" href="/docs/gameplay/physics/" icon="Layers">Surface types, contact sounds and the physics events.</Card>
+<Card title="Destruction" href="/docs/gameplay/destruction/" icon="Layers">Destruction states that react to impacts.</Card>
+</CardGrid>

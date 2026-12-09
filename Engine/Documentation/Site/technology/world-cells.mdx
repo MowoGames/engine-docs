@@ -1,0 +1,295 @@
+---
+title: Mowo World Cells (MWC)
+description: "The cell is the unit of streaming: a grid square or column that loads through a checked lifecycle, owns the entities and scatter inside it, and holds collision."
+order: 2
+status: partial
+sources:
+  - Engine/Source/Simulation/MWC/Api/MWC/WorldCell.h
+  - Engine/Source/Simulation/MWC/Api/MWC/CellCoord.h
+  - Engine/Source/Simulation/MWC/Api/MWC/CellRequests.h
+  - Engine/Source/Simulation/MWC/Api/MWC/CellOwnership.h
+  - Engine/Source/Simulation/MWC/Api/MWC/CellOwnerComponent.h
+  - Engine/Source/Simulation/MWC/Api/MWC/CellTrace.h
+  - Engine/Source/Core/Math/Api/Math/WorldPosition.h
+  - Engine/Source/Gameplay/Game/Api/Streaming/StreamingSector.h
+  - Engine/Source/Gameplay/Game/Api/Streaming/StreamingManager.h
+  - Engine/Source/Gameplay/Game/Api/Streaming/SectorEntityStreamer.h
+  - Engine/Source/Gameplay/Game/Api/Streaming/WorldCellSystem.h
+  - Engine/Source/Gameplay/Game/Api/Streaming/SectorProxy.h
+  - Engine/Source/Gameplay/Game/Api/Streaming/SectorCloudResidency.h
+  - Engine/Source/Gameplay/Game/Api/Game/Components/StreamableComponent.h
+  - Engine/Source/Gameplay/Game/Api/Game/Components/StreamingSourceComponent.h
+  - Engine/Source/Gameplay/Game/Api/Game/MLevelStatics.h
+verifiedAt: f2764f487c
+---
+
+A world cell is one square of a streaming grid, or one column of it when the grid has a cell height. The streaming manager loads the cells near your streaming sources and unloads the ones that fall behind them. Each cell owns the entities, agents, saved changes and scatter inside it, holds a collision proxy and a distant proxy mesh, and reports its state to the rest of the engine, so other systems have a stable thing to attach to. The guides say "cell"; in C++ the coordinate type is `SectorCoord` and a cell's runtime record is `StreamingSector`.
+
+<Callout type="warning">
+**Status.** Available now: grids with their own cell size and height, three-radius hysteresis with an unload grace, the full lifecycle with a Failed state and per-grid failure policies, request ids with generations, cancellation and coalescing, hard and soft cell dependencies, a cell descriptor with CPU and GPU byte estimates, RAM and GPU budgets, a minimum residency time and eviction delay, separate Resident, Visible, Simulated and Interactive flags, single-owner entities, agents, records and scatter, `FWorldPosition`, the `mwc` trace channels, the World Cells panel and debug view, the World Builder viewport mode with dirty cells and a streaming preview from a chosen point, data layers, collision and distant proxies, and the per-cell journal. In development: dependencies written by the cook (today they are set in C++ or in the manifest) and the cell-size benchmark. There are no Visual Scripting nodes for cell state; streaming sources, regions and data layers do have nodes.
+</Callout>
+
+## What you'll see in your game
+
+- **Walking across an open world.** The cells around you load before you reach their edge. Cells behind you unload once you are past the unload radius, after the grace you set. Past the load radius you still see the distant proxy mesh of a cell that is not in memory.
+- **A cell that fails to load.** With the default Retry policy the cell is requested again after one second, then two, then four, up to three failures in a row. With Placeholder it stays failed and its proxy stands in. With Skip it drops out until you retry it.
+- **An enemy that follows you across a boundary.** It belongs to the cell it stands in. When it crosses into the next cell the streamer hands it over, so unloading the old cell does not delete it. When you leave an area, a **Journal** entity is saved and comes back as it was.
+- **Two players far apart.** A cell unloads only when every source is far from it, so both areas stay loaded.
+
+## How it works
+
+### Grids and sources
+
+- Each grid has a cell size (default 256 m), an optional cell height for towers and caves, and three radii. A cell is requested when a source comes inside the load radius, stays while a source is inside the keep-alive radius, and is evicted past the unload radius. The manifest sets a grid's radii; `StreamingManager::SetGridRadii` changes them at run time, for example to size the load radius from a load latency measured on the running machine.
+- Sources (the player, a camera, a vehicle) register with a priority, the data layers they stream and optional regions. Cells can be always loaded or pinned, and C++ can hold a cell with `StreamingManager::RequestCell` (a teleport target, a cutscene's next shot) until `ReleaseCell`.
+- A cell carries its asset set, entity fragments, a collision proxy and its descriptor. Entity fragments spawn under a millisecond budget so a large cell does not stall a frame.
+- A resident cell farther than `wp.HLOD.ResidentDistance` draws its proxy mesh, and a streamed-out cell draws its proxy out to `wp.HLOD.FarRadius`.
+
+### Lifecycle
+
+Every cell moves through one table of legal transitions. A move the table does not allow is refused, counted and reported once in the log.
+
+<Flow steps={["Unloaded", "Requested", "Loading", "CpuReady", "GpuUploading", "Resident", "EvictPending"]} highlight={5} caption="The cell lifecycle. Failed branches from Loading and GpuUploading and applies the grid's failure policy: retry with back-off, stay as a placeholder, or skip." branch={{ from: "Loading", label: "Failed" }} />
+
+- **Requested** opens a request with an id, the cell's generation and a cancellation token. A second requester (another source, a dependency, `RequestCell`) attaches to the open request instead of reading the cell twice.
+- **Loading** is the IO: the cell's asset set through the asset manager's async lanes. **CpuReady** is the CPU half arriving, **GpuUploading** waits until every texture, mesh, material and cubemap of the cell is on the GPU and every hard dependency is Resident. A server, which has no renderer, passes straight through.
+- **Resident** fires the load hook: the entity fragments queue, the point clouds come back.
+- **EvictPending** waits for the eviction slot (`maxUnloadsPerFrame`, farthest first). A source that comes back before it runs returns the cell to Resident.
+- A source that walks away from a cell still in flight cancels it: before IO (nothing was read), during IO (the late completion is dropped) or after the CPU half (what arrived is released). The generation moves with every cancel, eviction and failure, so a completion that arrives after the cell was reloaded is recognised as stale, dropped and counted.
+- A cell can also be requested before any source reaches it, because a source is moving towards it, its route passes it, or a hint names it. Its transitions carry the reason `predicted`, and when the prediction turns or memory runs short, `speculative-cancelled` or `speculative-demoted`. [Mowo Predictive Streaming](/docs/technology/predictive-streaming/) covers the score, the stage limits and the demotion order.
+
+### Failure policies
+
+A load that fails takes the cell to **Failed** and applies its grid's policy (or the project's, see below):
+
+| Policy | What happens |
+|---|---|
+| **Retry** | Requested again after a back-off that doubles per failure (`retry_backoff_seconds`, capped at `retry_backoff_max_seconds`), up to `max_retries` failures in a row; after that the cell stays a placeholder. |
+| **Placeholder** | Stays Failed while a source is near. Its HLOD proxy and collision proxy stand in. Retried only by hand. |
+| **Skip** | Dropped out of streaming, proxy and all, until retried by hand (`mwc.RetryFailed` or the panel's **Retry Failed**). |
+
+A grid can carry its own policy in the manifest (`failure_policy`, `max_retries`, `retry_backoff_seconds` on its `Grid` node).
+
+### Dependencies
+
+A cell's descriptor lists **hard** and **soft** dependencies on other cells (or on a named asset bundle). A hard dependency is loaded with its dependent, the dependent does not become Resident before it, and it is not evicted while its dependent is in flight or Resident: a bridge cell needs the cell its pylons stand in. A soft dependency is loaded and kept with its dependent but behind every cell a source reaches, and nothing waits for it. A dependency that failed for good does not hold its dependents back.
+
+The manifest is validated as it loads: a missing cell, a self reference, a hard dependency across grids, an empty bundle name and a cycle of hard dependencies are each reported, listed in the World Cells panel, and the offending edge is ignored at run time, so a cycle can never keep cells loaded forever.
+
+### Residency flags
+
+A cell has four independent flags, because a cell can be in memory without being drawn, and drawn without being safe to walk on:
+
+- **Resident**: its data is in memory (Resident or EvictPending).
+- **Visible**: its own entities draw this frame (not stood in for by its proxy).
+- **Simulated**: the world's systems have run over its content; with the Simulation Lattice on, a lattice frame has passed since the content went live.
+- **Interactive**: its entities and colliders are all spawned, so a trace, a trigger or a pickup in it finds them.
+
+Visible, Simulated and Interactive are only ever set on a Resident cell; a report for any other cell is refused and counted. Leaving memory clears every flag.
+
+### Time rules
+
+`min_residency_seconds` keeps a cell that just became Resident for at least that long, however fast its source leaves. `min_eviction_delay_seconds` evicts a cell only after it has stayed past the unload radius of every source for that long without coming back, so a player pacing along a boundary does not load and evict the same cell over and over. Both work alongside the frame-based unload grace; 0 turns them off.
+
+### Ownership
+
+Every streamed root, runtime spawn, entity with a **Cell Owner** component and simulation agent belongs to exactly one cell: the one its position falls in. Cells are half-open, so a position exactly on an edge or a corner belongs to the cell on the positive side. Ownership moves only at the commit point after streaming and spawning each frame (`mwc.CommitHz`), never from a worker thread.
+
+When an entity crosses into another cell it is handed over: the entity streamer files it under its new owner, and the journal moves its runtime spawn, overlay and records with it. When its owner unloads, the entity goes by its **Unload Policy** (Cell Owner component; an entity without one is journaled):
+
+| Unload Policy | What happens when the owner cell unloads |
+|---|---|
+| **Journal** | Its state is journaled and it is destroyed. It comes back, as it was, when its owner cell loads again, and the cell it was authored in no longer spawns it. |
+| **Despawn** | Destroyed and forgotten. An authored entity respawns where it was placed. |
+| **Keep** | Stays alive until it enters a resident cell again: a quest companion, the player's vehicle. |
+
+An entity handed to a cell no source wants (not Resident and not on its way in) leaves at once by its policy. Streaming sources never do. Outside the manifest there is no cell, so the last owner keeps it.
+
+Cells also count the Environmental Memory records and the painted scatter instances they own. Each counts against the cell its position or record names.
+
+### World position
+
+`FWorldPosition` is a 64-bit integer cell of 256 m plus a float offset inside it, exact to well under a millimetre at ten thousand kilometres from the origin. Ownership is resolved through it in integers, so the answer never depends on where the floating origin sits. Rendering and physics keep the floating origin: the engine rebases it when the main camera drifts `wp.RebaseDistance` metres away, by a multiple of `wp.RebaseGrid` that is rounded up to whole 256 m cells, so the origin always sits on a cell corner.
+
+## Set it up in the editor
+
+<Steps>
+<Step title="Mark what streams">
+Add the **Streamable** component (Details ▸ Add Component ▸ Gameplay) to every top-level actor that should stream. Its **Layer** and **Grid** fields pick a data layer and a streaming grid by name.
+</Step>
+<Step title="Open the World Partition panel">
+Choose **Window ▸ Level ▸ World Partition** and press **Generate streaming**. It buckets every streamable actor into cells and writes a `.sectors` manifest beside the level. [World building](/docs/editor/world-building/#world-partition) covers the panel.
+
+<Screenshot id="technology-world-cells-partition" alt="The World Partition panel with a streaming grid, loaded cells coloured and the player source marker" caption="The World Partition panel." />
+</Step>
+<Step title="Set radii and budgets">
+Open **Project Settings ▸ Engine ▸ World Partition**. Set the load, keep-alive and unload radii, then the **Memory Budget** and **GPU Memory Budget** if the level is heavier than the machine. The failure policy and the time rules are in the **World Cells** section of the same page.
+
+<Screenshot id="technology-world-cells-settings" alt="Project Settings open on Engine > World Partition, scrolled to the Sector Streaming and World Cells sections with the radii, budgets, Min Residency and Failure Policy fields visible" caption="Streaming and cell settings in Project Settings." />
+</Step>
+<Step title="Add a Cell Owner where you need a policy">
+Cells own every streamed root already. Add a **Cell Owner** component (Details ▸ Add Component ▸ World) to an entity when you want to choose its **Unload Policy** (Journal, Despawn or Keep) or its **Owner Grid**. During Play it shows the owner cell and how many times the entity has been handed over.
+
+<Screenshot id="technology-world-cells-cell-owner" alt="The Details panel of an enemy actor with a Cell Owner component: Unload Policy set to Journal, Owner Grid 0, and the runtime owner cell and hand-over count visible during Play" caption="The Cell Owner component in Details." />
+</Step>
+<Step title="Look at it in the viewport">
+Pick **World Builder** in the level viewport's modes bar. The cells appear as outlines on the ground. See the World Builder section below.
+
+<Screenshot id="technology-world-cells-world-builder" alt="The level viewport in World Builder mode: cells outlined on the ground in state colours, labels on the nearest cells, an orange inner outline on one dirty cell and dependency arrows from the hovered cell" caption="World Builder mode in the level viewport." />
+</Step>
+<Step title="Play and watch">
+Press Play and open **Window ▸ Debug & Profiling ▸ World Cells** to watch cells change state as the player moves.
+</Step>
+</Steps>
+
+Add a **Streaming Source** component (Details ▸ Add Component ▸ Streaming) to anything other than the camera whose surroundings must stay loaded. It has **Enabled**, **Radius Scale** (0.05 to 4), **Priority** and **Predictive**. A player pawn spawned by the network session gets one automatically.
+
+## Inspect it while it runs
+
+**Window ▸ Debug & Profiling ▸ World Cells** opens the World Cells panel: cells per state, the four flags, requests, cancellations at each stage, failures and retries, load and unload times, resident CPU and GPU memory against the budgets, what the running game's cells own, the live cells with their flags, generation, estimates and last error, the recent transitions with their reasons, and every dependency error. Its buttons cycle the viewport debug view (`mwc.Debug`: each cell that is not Unloaded as a box coloured by state, optionally labelled with its flags and owned counts), log the stats, dump the cells and retry failed cells.
+
+The World Partition panel (**Window ▸ Level ▸ World Partition**) shows the grid. See [World building](/docs/editor/world-building/).
+
+### World Builder
+
+Pick **World Builder** in the level viewport's modes bar to see the cells on the level itself. Each registered cell is outlined on the ground in its lifecycle colour (the same colours as `mwc.Debug`). The cells nearest the camera carry a label with their coordinate, state, residency flags, disk size, RAM and VRAM estimates and, during Play, what they own. An orange inner outline marks a cell that needs a recook. A red cross marks a cell with a dependency error. The hovered cell's neighbours are highlighted and its dependencies drawn as arrows, hard in green and soft in yellow.
+
+- **Click** a cell to select it, **Ctrl+click** or **Shift+click** to add or remove one, **Esc** to clear. The selection is shared with the World Partition panel: its map, its **Cells** list and its selected-cell details follow the viewport, and the other way round.
+- **Alt+click** a point to simulate streaming from there. The World Partition preview starts if it is not running, and its source walks from the camera to that point at `mwc.Editor.SimulateSpeed` metres per second. The cells the walk brings in are numbered in the order it reaches them, and the load and unload radii are drawn around the moving source. **Esc** or **Stop Simulation** ends it. The World Partition panel must be open, because its preview is what streams.
+- **Dirty cells.** A root that moved, appeared or was deleted since the last build dirties the cell it was in and the cell it is in now. An edit that keeps the transform (a property such as a material or a light's colour, a mesh swap, a component added or removed, a child created, deleted or reparented), and its Undo or Redo, dirties its root's cell the moment it lands. A root moved back where it was is clean again. A region edit reports the box it changed and dirties the cells the box overlaps, including cells with no actor that the manifest does not hold yet. These cells are listed as **Not built** in the panel's cell list and outlined in the viewport until the next build creates them. Terrain sculpt and paint strokes report their brush footprints with the height range under them. Terrain spline drags report the corridor and its shoulders. Foliage paint, erase and mask strokes report their brush footprints and every instance they touched. Foliage palette, type and Regenerate edits report every instance in the container before and after the edit. If a type is procedural, they also report every surface it regenerates on: the terrains, or the meshes marked Scatter Surface. Texture paint reports where the painted texels show: the UV area of the stroke, mapped through every placed mesh whose material samples the texture. A triangle counts only where its UV area overlaps the painted texels, not wherever its UV box reaches. A tiled UV wraps the way the texture does. The editor keeps a list of which placed meshes use which materials, and it reads which materials sample the texture from the asset references it already holds. A stroke never loads a material or walks the level to find them. A material instance counts when its parent samples the texture. A mesh with no geometry the editor can read counts whole. A PCG run or parameter change reports its volume's box, unless the volume's extents are zero and it covers the whole landscape. Mesh edits name the edited actor and report the mesh's box. A box that covers more than 65,536 cells counts as the whole level. An edit that names neither an actor nor a box, such as a tool's own change, may have changed anything, so the whole level is marked for a recook and **Rebuild Dirty Cells** rebuilds every cell. An edit made while a build runs is not in the manifest that build writes, so its cell stays dirty afterwards. **Rebuild Dirty Cells** (in the mode's card, the panel's toolbar and its selected-cell details) rebuilds the streaming with new HLOD for those cells only. If the level file was newer than its manifest when it opened, the edits from before the session are unknown, and a rebuild with no dirty cells rebuilds every cell.
+
+The selected-cell details in the World Partition panel add **Disk**, **Estimates** (RAM and VRAM), **Owns** (counted in Play), **Neighbours**, **Dependencies**, **Errors**, **Recook** and the **Simulate from here** and **Rebuild dirty** buttons. A cell whose load failed or whose dependency is broken shows in the error colour on the map.
+
+| Variable | Default | What it does |
+|---|---|---|
+| `mwc.Editor.SimulateSpeed` | 40 | Metres per second the simulated source walks; 0 jumps straight to the point. |
+| `mwc.Editor.OverlayRange` | 2048 | Cells farther than this from the camera are not drawn (0 draws every cell). Selected and hovered cells always draw. |
+| `mwc.Editor.OverlayLabels` | 32 | How many cells nearest the camera carry a label; selected and hovered cells always do. |
+
+They are on the World Builder page of **Editor Preferences**.
+
+<Screenshot id="technology-world-cells-panel" alt="The World Cells panel during Play: cells per state, the four residency flags, memory against budgets, and the table of live cells with their flags and generation" caption="The World Cells panel during Play." />
+
+### Console commands
+
+| Command | What it logs |
+|---|---|
+| `mwc.Stats` | Cells per state, flags, requests (issued, coalesced, stale, cancelled), failures, load and unload times, resident memory and hand-overs |
+| `mwc.Dump` | Every cell that is not Unloaded (state, flags, generation, request, failures, estimates, what it owns) and the last transitions |
+| `mwc.RetryFailed` | Requests every failed or skipped cell again from scratch |
+
+The panel's **Log Stats**, **Dump Cells** and **Retry Failed** buttons run the same commands, and its debug button cycles `mwc.Debug` through Off, Cells, and Cells and Labels.
+
+### In Mowo Trace
+
+[Mowo Trace](/docs/technology/mowo-trace/) records three channels: `mwc` (every transition with its reason, request id, generation, bytes and, for loads and unloads, the time it took), `mwc.Residency` (flag changes) and `mwc.Ownership` (entities, agents, records and scatter per cell). With the allocation track on, what a cell's load and spawn allocate is tagged with the cell as its owner.
+
+<Screenshot id="technology-world-cells-trace" alt="The Trace Channels view with the mwc channel picked: its track over 30 frames, one numeric field plotted and the event table listing transitions with their reasons" caption="The mwc channel in the Mowo Trace Channels view." />
+
+## Visual Scripting
+
+There are no nodes for a cell's state or lifecycle. The nodes below, from the level statics, control what streams:
+
+| Node | What it does |
+|---|---|
+| **Add Streaming Source** | Streams the world around a point, as another camera would. Takes a position, a radius scale and a priority. Returns a source id, or 0 when streaming is not running |
+| **Move Streaming Source** | Moves a source made with Add Streaming Source. Returns false for an unknown id |
+| **Remove Streaming Source** | Stops streaming around that source. Its cells unload once nothing else holds them |
+| **Load Streaming Region** / **Unload Streaming Region** | Pins every cell of a named region, or releases it. Returns false when no region has that name |
+| **Is Streaming Region Loaded** | True when every cell of the region is resident |
+| **Set Data Layer Active** / **Is Data Layer Active** | Switches a data layer on or off |
+
+To get the destination of a teleport ready before the player arrives, call **Add Streaming Source** with the destination, a radius scale of 1 and a high priority, keep the id it returns in a variable, and call **Remove Streaming Source** with that id once the player has arrived. [Mowo Predictive Streaming](/docs/technology/predictive-streaming/) adds streaming hints for the same job.
+
+## C++
+
+Public headers: `Streaming/StreamingManager.h`, `Streaming/StreamingSector.h`, `MWC/WorldCell.h`, `MWC/CellCoord.h`, `MWC/CellOwnerComponent.h` and `Math/WorldPosition.h`. <Source path="Engine/Source/Gameplay/Game/Api/Streaming/StreamingManager.h" />
+
+Hold a cell for a teleport target or a cutscene's next shot, and check whether it is ready:
+
+```cpp wrap
+#include "Streaming/StreamingManager.h"
+#include "Streaming/StreamingSector.h"
+
+void HoldCutsceneCell() {
+	Mowo::StreamingManager& streaming = Mowo::StreamingManager::Get();
+
+	Mowo::SectorCoord cell;
+	cell.x = 4;
+	cell.z = -2;
+
+	// Each RequestCell needs one ReleaseCell. 0 means the cell is unknown or skipped.
+	if (streaming.RequestCell(cell) == 0) {
+		return;
+	}
+
+	const Mowo::StreamingSector* sector = streaming.FindSector(cell);
+	const bool ready = sector && sector->state == Mowo::ECellState::Resident;
+	const bool interactive = (streaming.CellFlags(cell) & Mowo::FCellResidency::kInteractive) != 0;
+	(void)ready;
+	(void)interactive;
+
+	// ... later, when the shot is over:
+	streaming.ReleaseCell(cell);
+}
+```
+
+Other calls on `StreamingManager`: `CancelCell`, `RetryFailedCells`, `SetCellDependencies`, `SetGridRadii` (size a grid's radii from a load latency you measured), `SetGridFailurePolicy`, `GetCellStats`, `TransitionHistory`, `DependencyIssues`, and `AddSource`, `UpdateSource` and `RemoveSource` for sources with no entity. `SetLoadExecutor` and `SetClock` swap the IO and the clock. `FWorldPosition::FromAbsolute` turns an absolute position into a cell and an offset, and `ResolveOwnerCell` in `MWC/CellOwnership.h` answers which cell owns a position.
+
+## Settings reference
+
+Open **Project Settings ▸ Engine ▸ World Partition**:
+
+| Section | Settings |
+|---|---|
+| **Origin Rebasing** | **Rebase Distance** (`wp.RebaseDistance`) and **Rebase Grid** (`wp.RebaseGrid`). |
+| **Sector Streaming** | Load, keep-alive and unload radii, unload grace, concurrent loads, **Memory Budget** (CPU, from the cook's estimate) and **GPU Memory Budget** (from the cook's GPU estimate). Over either budget the load queue waits, nearest first, and pinned cells are never held back; nothing is evicted for a budget. A cell with an estimate of 0 (a manifest cooked before the estimates) is never charged. |
+| **World Cells** | **Min Residency**, **Min Eviction Delay**, **Failure Policy**, **Max Retries**, **Retry Back-off**, **Retry Back-off Max**, **Cell Ownership** (`mwc.Enable`), **Ownership Commit Rate** (`mwc.CommitHz`), **Recount Interval** (`mwc.CountSeconds`), **Transition History** (`mwc.HistorySize`) and **Debug View** (`mwc.Debug`). |
+| **HLOD** | **HLOD Proxies** (`wp.HLOD`), **HLOD Far Radius**, **HLOD Resident Distance**, **HLOD Texture Atlas** and **HLOD Atlas Size**. |
+
+The project keys are `streaming.min_residency_seconds`, `streaming.min_eviction_delay_seconds`, `streaming.gpu_memory_budget_mb`, `streaming.failure_policy`, `streaming.max_retries`, `streaming.retry_backoff_seconds` and `streaming.retry_backoff_max_seconds`, read when a streamed world loads. See [Console variables](/docs/reference/console-variables/) for every `mwc.*` and `wp.*` variable.
+
+The collision proxy variables are in the **World Settings** panel (**Window ▸ Level ▸ World Settings**) as **Sector proxies**, **Proxy triangles** and **Resident proxies**. The console commands are listed under [Console commands](#console-commands).
+
+| Variable | Default | What it does |
+|---|---|---|
+| `mwc.Enable` | 1 | Cell ownership. 0 leaves entities with the cell that spawned them |
+| `mwc.CommitHz` | 10 | Ownership commits per second. 0 commits every frame |
+| `mwc.CountSeconds` | 1 | Seconds between recounts of records and scatter per cell |
+| `mwc.HistorySize` | 256 | Transitions kept for the panel and `mwc.Dump`. 0 keeps every one |
+| `mwc.Debug` | 0 | 1 draws every cell that is not Unloaded as a box coloured by state, 2 adds its flags and owned counts |
+| `wp.HLOD` | 1 | Draw a proxy mesh for streamed-out cells |
+| `wp.HLOD.FarRadius` | 6000 m | The farthest a streamed-out cell still draws its proxy |
+| `wp.HLOD.ResidentDistance` | 1000 m | Past this a resident cell draws its proxy instead of its entities. 0 always draws entities |
+| `wp.HLOD.Atlas` / `wp.HLOD.AtlasSize` | 1 / 256 | The baked albedo and normal atlas of a proxy, and its size at cook |
+| `wp.CollisionProxy` | 1 | Keep a coarse collider for every streamed-out cell |
+| `wp.CollisionProxy.MaxResident` | 64 | Cells that keep a collision proxy at once |
+| `wp.CollisionProxy.MaxTriangles` | 2000 | Triangle budget of one cell's collision proxy |
+| `wp.RebaseDistance` / `wp.RebaseGrid` | 8192 / 1024 | When and on what grid the world origin rebases |
+| `mwc.Editor.SimulateSpeed`, `mwc.Editor.OverlayRange`, `mwc.Editor.OverlayLabels` | 40 / 2048 / 32 | World Builder, listed above |
+
+Project defaults: load radius 512, keep-alive 768, unload 1024, unload grace 0 frames, concurrent loads 4, both budgets 0 (no ceiling), min residency and min eviction delay 0, failure policy Retry with 3 retries, back-off 1 s doubling up to 30 s. A cell is unloaded at most `streaming.max_unloads_per_frame` (4) per frame. See [Console variables](/docs/reference/console-variables/) for the generated list.
+
+### Choosing a cell size
+
+Small cells load quickly and waste less memory but add boundaries and bookkeeping. Large cells do the opposite. A benchmark that cooks the same content at 64, 128 and 256 m is planned. Until it exists, keep the default and measure with [Mowo Trace](/docs/technology/mowo-trace/).
+
+## Performance and budgets
+
+- Entity fragments of a cell spawn under a millisecond budget, so a large cell does not stall one frame.
+- At most four cells unload per frame by default, farthest first, so a fast fly-through does not hitch.
+- Both memory budgets hold the load queue back, nearest cell first. They never evict a resident cell.
+- The ownership commit walks every owned entity. With a crowd-heavy world, lower `mwc.CommitHz`.
+- The [Mowo Render Budget Governor](/docs/technology/render-budget-governor/) has a streaming upload knob, but it moves the texture streaming cap (`r.TextureStreaming.MaxUploadBytesPerFrame`), not the cell lifecycle. Cells are limited by the budgets above.
+
+## Limits and known issues
+
+The cook does not derive dependencies yet. The GPU estimate is the on-disk size of a cell's GPU assets, not their uploaded size. Scatter is counted against the default grid. Cell size is never chosen automatically. A cell with an estimate of 0 is never charged to a budget. The World Partition preview only changes cell states in the editor; it does not spawn or unload anything.
+
+## Related
+
+- [Mowo Predictive Streaming](/docs/technology/predictive-streaming/): loads cells before a source arrives.
+- [Mowo Trace](/docs/technology/mowo-trace/): the `mwc` channels.
+- [Mowo Simulation Lattice](/docs/technology/simulation-lattice/) and [Mowo Environmental Memory](/docs/technology/environmental-memory/): what cells own.
+- [World building](/docs/editor/world-building/) and [Large models and scenes](/docs/rendering/large-scenes/).
+- [Mowo World Technologies](/docs/technology/): the whole family.

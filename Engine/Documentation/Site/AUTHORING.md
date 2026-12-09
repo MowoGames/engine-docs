@@ -55,6 +55,8 @@ with those capitals on every mention. Code identifiers stay literal and in
 backticks where the reader has to type or search them: the `MowoEngine.VisualScripting`
 module, `.vscript` files, class names, console variables such as `r.GI.BakedSdf`.
 
+The Mowo World Technologies also have public names. Write the full name with its short name in titles and on first mention in a page, e.g. "Mowo Traffic Intelligence (MTI)", and the short name (MTI) after that: **Mowo Trace** (MTR), **Mowo World Cells** (MWC), **Mowo Predictive Streaming** (MPS), **Mowo Simulation Lattice** (MSL), **Mowo Adaptive World** (MAW), **Mowo Render Budget Governor** (MRBG), **Mowo Unified World Interaction** (MUWI), **Mowo Unified Detail Field** (MUDF), **Mowo Temporal Geometry** (MTG), **Mowo Material Intelligence** (MMI), **Mowo Environmental Memory** (MEM), **Mowo Virtual Interiors** (MVI), **Mowo Traffic Intelligence** (MTI) and **Mowo Animation Scheduler** (MAS). Never write "Neural" in a name, and never describe Material Intelligence or the Animation Scheduler as machine learning: they are not. Code identifiers stay literal (`StreamingManager`, `SectorCoord`). Claims of originality are limited to Mowo's data models, prioritisation, integration, tools and measured behaviour, never the general technique.
+
 ## Frontmatter
 
 ```yaml
@@ -64,7 +66,7 @@ sidebarTitle: Install          # optional shorter sidebar label
 description: One sentence, under 160 characters. Used for SEO and the page lead.
 order: 2                       # sidebar order inside the section (index.mdx orders the section)
 icon: Rocket                   # index.mdx only: Rocket, LayoutDashboard, Sun, Gamepad2, Workflow, PanelsTopLeft, Network, FolderInput, PackageCheck, Hammer, FlaskConical, Braces, Boxes, Layers, FileText
-status: in-development         # optional: shows an "In development" chip under the title
+status: partial                # optional: available, partial or in-development; shows a status badge under the title
 sources:                       # shown on the page: public headers, Engine/Config, Templates, Generated
   - Engine/Source/Gameplay/Game/Api/Game/AActor.h
 tracks:                        # not published: the implementation the claims come from

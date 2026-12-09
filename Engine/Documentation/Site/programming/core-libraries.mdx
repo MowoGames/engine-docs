@@ -6,6 +6,8 @@ sources:
   - Engine/Source/Core/Core/Api/Core/FName.h
   - Engine/Source/Core/Core/Api/Core/TContainers.h
   - Engine/Source/Core/Core/Api/Core/Delegate.h
+  - Engine/Source/Core/Core/Api/Core/FAssertions.h
+  - Engine/Source/Core/Core/Api/Core/IConsoleManager.h
   - Engine/Source/Core/Core/Api/Core/FTime.h
   - Engine/Source/Core/Core/Api/Core/FTimerManager.h
   - Engine/Source/Core/Core/Api/Core/FMemory.h
@@ -23,7 +25,7 @@ sources:
   - Engine/Source/Core/Memory/Api/Memory/MemoryManager.h
   - Engine/Source/Platform/Filesystem/Api/Filesystem/VFS.h
   - Engine/Source/Core/Serialization/Api/Serialization/JsonDocument.h
-verifiedAt: 23111c146
+verifiedAt: 39f5ff6b6e
 ---
 
 The foundation modules sit just above Platform and below everything else. This page shows what each one is for and how to use it; every type is listed in full on its [API page](/docs/api/).
@@ -32,12 +34,15 @@ The foundation modules sit just above Platform and below everything else. This p
 
 Core holds the object model (see [Objects and garbage collection](/docs/programming/objects-and-gc/)) and the plain building blocks around it.
 
-- **`FName`** is an interned string: comparing or hashing two names compares an index. `FName("Light", 3)` builds the numbered form, and `FName::None` is the empty name. <Source symbol="FName" />
+- **`FName`** is an interned string: comparing or hashing two names compares an index. `FName("Light", 3)` builds the numbered form, and `FName::None` is the empty name. Names compare ignoring ASCII case and keep the spelling of the first one made; constructing a name that exists allocates nothing and takes only a shared lock, so building names on worker threads scales. <Source symbol="FName" />
 - **`TArray<T>`, `TMap<K, V>` and `TSet<T>`** are aliases for `std::vector`, `std::unordered_map` and `std::unordered_set`, with Unreal-style helper functions in `Core/TContainers.h`.
-- **`Delegate<R(Args...)>`** and **`MulticastDelegate<Args...>`** are callback holders; `FCoreDelegates` exposes engine-wide events such as the garbage-collection callbacks.
+- **`Delegate<R(Args...)>`** and **`MulticastDelegate<Args...>`** are callback holders; `FCoreDelegates` exposes engine-wide events such as the garbage-collection callbacks. A listener may add or remove listeners, itself included, while the delegate broadcasts: a listener added during a broadcast first runs on the next one, and every listener gets a by-value argument intact. <Source symbol="MulticastDelegate" />
+  - `Add` returns an `FDelegateHandle`; `Remove(handle)` takes that one listener back out, lambdas included.
+  - `AddWeak(object, &T::Method)` and `AddWeakLambda(object, lambda)` bind to an `MObject` weakly: once the object is destroyed the listener is skipped and dropped, so a collected listener is never called. `RemoveAll(object)` removes every listener bound to it. A single `Delegate` has the same `BindWeak` and `BindWeakLambda`, and `IsBound()` reads false once the object is gone.
 - **`Ref<T>`**, **`WeakRef<T>`** and **`Scope<T>`** are the non-garbage-collected owning pointers.
 - **`FPaths`**, **`FParse`**, **`FStringUtils`** and **`AppDataPath`** handle paths, parsing, strings and the per-user data folders.
-- **`IConsoleManager`** registers console variables and commands; see the [console variable reference](/docs/reference/console-variables/).
+- **`IConsoleManager`** registers console variables and commands; see the [console variable reference](/docs/reference/console-variables/). `Get()` is safe from any thread but is not frame-consistent: the render thread draws one frame while the game thread runs the next. Register a cvar that render code reads with `EConsoleVariableFlags::RenderThreadSafe`. Every write to it then reaches the render thread as a render command, behind the frames already queued, and `Get()` on the render thread answers that copy: every pass of a frame sees the value the game thread had when it queued the frame. `GetOnRenderThread()` reads the copy from any thread. The scene renderer's and the render graph's cvars are registered this way. <Source symbol="IConsoleManager" />
+- **`MOWO_CHECK(expr)`**, **`MOWO_CHECKF(expr, format, ...)`** and **`MOWO_CHECK_NO_ENTRY()`** stop the process with a crash report when an invariant fails; `MOWO_CHECKF` puts the values that broke it in the report. **`MOWO_ENSURE(expr)`** and **`MOWO_ENSURE_MSG`** write a report and carry on. <Source path="Engine/Source/Core/Core/Api/Core/FAssertions.h" />
 - **`FTimerManager`** runs timers that the engine ticks once per frame.
 
 ## Math
@@ -109,7 +114,7 @@ jobs.WaitForCounter(batches);
 
 ### Background work and task graphs
 
-Work that must never compete with the frame (imports, thumbnails, cooks, shader compiles, file scans) goes to `FBackgroundPool`, a small set of below-normal-priority threads, pinned to the efficiency cores on a hybrid CPU, that sits beside the job system. It starts on first use with `job.BackgroundThreads` threads (0 = half the logical processors, between 3 and 6). <Source path="Engine/Source/Core/Threading/Api/Threading/BackgroundPool.h" />
+Work that must never compete with the frame (imports, thumbnails, cooks, shader compiles, file scans) goes to `FBackgroundPool`, a small set of below-normal-priority threads, pinned to the efficiency cores on a hybrid CPU, that sits beside the job system. It starts on first use with `job.BackgroundThreads` threads (0 = a quarter of the logical processors, between 2 and 4, because the job system already takes all but two cores). <Source path="Engine/Source/Core/Threading/Api/Threading/BackgroundPool.h" />
 
 ```cpp wrap
 #include "Core/Platform.h"
@@ -124,7 +129,9 @@ std::future<int> result = Mowo::FBackgroundPool::Get().Async([] {
 
 `Async` is `std::async` for background work: the future carries the result or the exception. A job on the pool must not wait for another pool job. `Low`-priority jobs submitted to the job system itself still run on its workers, behind the `job.BackgroundWorkerReserve` cap.
 
-`FTaskGraph` runs tasks with prerequisites and named-thread affinity. A task is handed to its thread only when its last prerequisite completes, so waiting tasks never occupy a worker, and `ENamedThreads::AnyBackground` tasks use the background pool (`job.BackgroundPool 0` sends them back to Low jobs). A `GameThread` task runs the next time the main thread pumps its queue. <Source path="Engine/Source/Core/Threading/Api/Threading/FTaskGraph.h" />
+`FTaskGraph` runs tasks with prerequisites and named-thread affinity. A task is handed to its thread only when its last prerequisite completes, so waiting tasks never occupy a worker, and `ENamedThreads::AnyBackground` tasks use the background pool (`job.BackgroundPool 0` sends them back to Low jobs). A `GameThread` task runs the next time the main thread pumps its queue. Waiting on an event does not idle the thread: the game thread runs main-thread tasks while it waits, and a pool worker runs queued jobs. <Source path="Engine/Source/Core/Threading/Api/Threading/FTaskGraph.h" />
+
+An `FPipe` is a serial queue inside the graph. Tasks launched on one pipe run one at a time in launch order on whatever threads the graph picks, so a subsystem that is not thread safe needs no mutex that makes a worker sleep and no thread of its own. A task waiting on its prerequisites keeps its place; later tasks do not overtake it. <Source path="Engine/Source/Core/Threading/Api/Threading/FTaskGraph.h" />
 
 <Callout type="warning">
 The pool's queues are unbounded and `Submit` never blocks. A producer that can outrun the workers must throttle itself, and only a thread that is not a worker (`JobSystem::IsWorkerThread()` is false) may block waiting for the pool to drain; a worker waiting on its own pool can deadlock it.
@@ -154,9 +161,11 @@ To declare an event, derive from `Event`, add `MOWO_EVENT(Name, EventCategory::G
 
 ## Memory
 
-- **The engine heap.** Global `new` and `delete` in every engine image, Feature or Kit and game module go to one mimalloc heap in Core, so memory allocated in one DLL can be freed in another. `FMemory` exposes it directly. `mbt build --no-mimalloc` keeps the C runtime heap instead.
+- **The engine heap.** Global `new` and `delete` in every engine image, Feature or Kit and game module go to one mimalloc heap in Core, so memory allocated in one DLL can be freed in another. `FMemory` exposes it directly, and the engine returns freed pages to the OS (`FMemory::Trim`) after a scene switch, on the OS low-memory warning and, at most every 30 seconds, after a garbage collection. `mbt build --no-mimalloc` keeps the C runtime heap instead.
 - **The frame allocator.** `MemoryManager::FrameAlloc`, `MOWO_FRAME_NEW` and `FrameVector<T>` hand out scratch memory from a 16 MB arena that resets at the end of every frame. When the arena runs out, allocations fall back to the heap and a warning is logged; nothing fails.
-- **Allocation tags.** `MOWO_LLM_SCOPE(tag)` attributes allocations to a category, which `stat memory` shows. Tracking is compiled out unless you build with `mbt build --memtrack`. See [Profiling](/docs/programming/profiling/).
+- **Allocation tags.** `MOWO_LLM_SCOPE(tag)` attributes allocations to a category, which `stat memory` shows. Tracking is compiled into every configuration but release and off until you run with `-memtrack` (or set `mowo.MemTrack 1`). See [Profiling](/docs/programming/profiling/).
+
+- **The frame-slot arena.** `FFrameSlotArena` is for data that must live until a frame has left the render thread and the GPU, not just the game thread: render-graph nodes, command data. The producer of frame N allocates into slot `N % slots` from any thread (each thread bumps a private block, no lock), and `Retire(slot)` makes the slot reusable once that frame has retired. Only trivially destructible types; nothing is destroyed. <Source path="Engine/Source/Core/Memory/Api/Memory/FrameSlotArena.h" />
 
 <Callout type="warning">
 Never keep a frame allocation past the frame, and never use the frame allocator from code the render thread runs: the game thread resets the arena while the render thread may still be reading the previous frame.
@@ -196,3 +205,33 @@ if (Mowo::JsonDocument::LoadFromFile("MyGame.mproject", doc, &error)) {
 	const std::string startScene = doc.GetString("project.startScene", "");
 }
 ```
+
+## Going deeper
+
+This page is the tour. Each area has a guide that covers it fully, with the rules that cost people bugs.
+
+| Area | Guide | What it adds |
+| --- | --- | --- |
+| Names, strings, containers | [Strings, names and containers](/docs/programming/strings-names-containers/) | The string helpers and their ASCII-only rules, how `FName` interns, the container helpers |
+| Math | [Math and large worlds](/docs/programming/math-and-large-worlds/) | Handedness, matrix and Euler conventions, reverse-Z, and `FWorldPosition` for worlds larger than a float can hold |
+| Time and events | [Events and messaging](/docs/programming/events-and-messaging/) | The event bus, both delegate types, lifecycle hooks and the timer manager |
+| Jobs and threads | [Threading and jobs](/docs/programming/threading-and-jobs/) | Which tool to use, thread checks, the render thread and finding a stall |
+| Memory | [Memory and allocators](/docs/programming/memory-and-allocators/) | The engine heap, the frame allocator, the frame-slot arena and allocation tags |
+| Files | [Files and the VFS](/docs/programming/filesystem-and-vfs/) | Mount points, reading and writing through the VFS, paths and the read cache |
+| Saved data | [Serialization and versioning](/docs/programming/serialization-and-versioning/) | `FArchive`, MDF, JSON and how old data keeps loading |
+| Drawing from code | [Debug draw](/docs/programming/debug-draw/) | Lines, shapes and text in the viewport |
+| Objects | [Objects and garbage collection](/docs/programming/objects-and-gc/) | The collector and the `TObjectPtr` rule |
+
+## Which library for the job
+
+| You want to | Reach for |
+| --- | --- |
+| Compare names cheaply | `FName` |
+| Keep a position exact 10,000 km from the origin | `FWorldPosition` |
+| Run something later, or on a repeat | `FTimerManager`, from the world in gameplay code |
+| Tell many listeners something happened | `MulticastDelegate`, or `TMulticastDelegate` if a graph should bind it |
+| Split work across cores inside the frame | `JobSystem::ParallelFor` |
+| Do slow work without a hitch | `FBackgroundPool` |
+| Read a shipped file | the VFS, never a raw path |
+| Store designer data | MDF, through reflection; JSON only for manifests and tool files |
+| Allocate a lot of short-lived data in a hot loop | the frame allocator, after a profile shows the need |

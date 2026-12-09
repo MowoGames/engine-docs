@@ -1,0 +1,116 @@
+---
+title: Memory and allocators
+description: The engine heap, the per-frame scratch arena, the frame-slot arena, linear allocators and allocation tags - which one to use and what each one forbids.
+order: 14
+sources:
+  - Engine/Source/Core/Core/Api/Core/FMemory.h
+  - Engine/Source/Core/Core/Api/Core/FMemoryTracker.h
+  - Engine/Source/Core/Memory/Api/Memory/MemoryManager.h
+  - Engine/Source/Core/Memory/Api/Memory/FrameSlotArena.h
+  - Engine/Source/Core/Memory/Api/Memory/LinearAllocator.h
+  - Engine/Source/Core/Memory/Api/Memory/Allocator.h
+verifiedAt: 39f5ff6b6e
+---
+
+C++ code in the engine gets four kinds of memory. Almost all of it comes from the engine heap and needs no thought. The other three are scratch arenas for data with a known lifetime, and each one has a rule that you break at your peril. This page lists them in the order you should consider them.
+
+| You need | Use | Lifetime |
+| --- | --- | --- |
+| An object or buffer of any lifetime | `new`, `std::vector`, `FMemory` | Until you free it |
+| Scratch data that dies this frame, on the game thread or a job | `MemoryManager::FrameAlloc`, `FrameVector` | Until the game thread's frame ends |
+| Data that must outlive the game thread's frame because the render thread or the GPU reads it | `FFrameSlotArena` | Until you retire its slot |
+| A block you carve up yourself and reset in one go | `LinearAllocator` | Until `Reset` |
+
+## The engine heap
+
+Global `new` and `delete` in every engine image, Feature, Kit and game module go to one mimalloc heap that lives in Core. Memory allocated in one DLL can therefore be freed in another, which is why you can return a `std::vector` across a module boundary. <Source path="Engine/Source/Core/Core/Api/Core/FMemory.h" />
+
+- `FMemory::Malloc(size, alignment)`, `Realloc` and `Free` use the heap directly. `Free` also accepts a block the C runtime allocated, such as one from a prebuilt third-party DLL. `Realloc` does not: its pointer must be null or a block from this heap.
+- `UsableSize(ptr)` and `OwnsPointer(ptr)` ask about a block; both answer 0 or false for a foreign pointer.
+- `GetStats()` returns committed and peak committed bytes, current and peak resident set size and page faults.
+- `FMemory::Trim()` returns freed pages to the operating system. The engine calls it after a scene switch, on the system low-memory warning and, at most once every 30 seconds, after a garbage collection, so a collection every few frames does not decommit pages that the next frames fault back in. You rarely call it yourself.
+- Building with `mbt build --no-mimalloc` keeps the C runtime heap for `new` and `delete`. `FMemory` stays on mimalloc either way.
+
+<Callout type="warning">
+Do not mix allocators: memory from `new` is freed with `delete`, memory from `FMemory::Malloc` with `FMemory::Free`. An `MObject` is created through the engine's object factory and never deleted by hand; see [Objects and garbage collection](/docs/programming/objects-and-gc/).
+</Callout>
+
+## The frame allocator
+
+`MemoryManager::Get().FrameAlloc(size, alignment)` bump-allocates from a 16 MB arena that resets once per frame, at the end of the game thread's loop. It is for scratch data: a temporary array while you build a result, a work list that exists for one function call. <Source path="Engine/Source/Core/Memory/Api/Memory/MemoryManager.h" />
+
+```cpp wrap
+#include "Core/Platform.h"
+#include "Memory/MemoryManager.h"
+
+Mowo::FrameVector<int> scratch;
+scratch.reserve(256);
+scratch.push_back(42);
+
+struct FHit {
+	float distance = 0.0f;
+};
+FHit* hit = MOWO_FRAME_NEW(FHit);
+hit->distance = 3.0f;
+```
+
+- `MOWO_FRAME_ALLOC(size)` returns raw memory; `MOWO_FRAME_NEW(T, args...)` constructs a `T` in it.
+- `FrameVector<T>` is a `std::vector` that draws from the arena. Freeing is a no-op.
+- **Destructors never run.** A `MOWO_FRAME_NEW` object that owns a heap allocation leaks it. Use frame memory for plain data.
+- The thread that initialised the manager (the game thread) bumps the main arena with no lock. Every other thread bumps blocks of its own, also with no lock, so jobs in `ParallelFor` do not serialise on their scratch.
+- When the arena runs out, an allocation falls back to the heap and a warning is logged once (`frame arena exhausted`). Nothing fails; the fallback blocks are freed at the same reset. The `MemoryStats` from `GetStats()` count `frameFallbacks` and the peak fallback bytes, and `LogMemoryReport()` prints them.
+
+<Callout type="warning">
+The arena resets at the boundary of the game thread's frame. With the render thread running ahead, a frame allocation that the render thread's record job still reads is reused underneath it. Never use `FrameAlloc` or `FrameVector` in code the render thread runs, and never keep a frame allocation past the frame. Do not hand one to a job that can outlive the frame: wait for the job's counter first.
+</Callout>
+
+## The frame-slot arena
+
+`FFrameSlotArena` is the render-safe cousin. It keeps one slot per frame in flight. The producer of frame N allocates into slot `N % slotCount` from any thread, and nothing frees the slot until you call `Retire(slot)`, which you do once the frame has left every thread and the GPU. <Source path="Engine/Source/Core/Memory/Api/Memory/FrameSlotArena.h" />
+
+```cpp wrap
+#include "Core/Platform.h"
+#include "Memory/FrameSlotArena.h"
+
+struct FDrawItem {
+	float depth = 0.0f;
+	int meshIndex = 0;
+};
+
+Mowo::FFrameSlotArena arena(3);
+const uint32_t frame = 7;
+
+FDrawItem* items = arena.NewArray<FDrawItem>(frame, 128);
+items[0].meshIndex = 5;
+
+arena.Retire(frame);
+```
+
+- The defaults are 3 slots (at most `kMaxSlots`, 4) and 256 KB blocks. A slot index may be a raw frame number: it is taken modulo the slot count.
+- Each thread bumps a private block of the slot with no lock and takes the slot's mutex only to fetch a fresh block. `Retire` keeps the blocks, so a steady-state frame does not touch the heap; `GetHeapBlockAllocations()` counts the times it had to.
+- `New<T>` and `NewArray<T>` accept only trivially destructible types, because nothing is ever destroyed. The compiler enforces it.
+- `Retire` is not safe against a concurrent `Allocate` on the same slot: retire a frame only when it is finished.
+- `BytesReserved(slot)` and `BlockCount(slot)` read how much a slot holds.
+
+## Linear allocators
+
+`LinearAllocator(size, start)` is the bump allocator behind the frame arena: it carves a block you supply, has no per-allocation free (`Deallocate` does nothing useful) and resets all at once with `Reset()`. `GetMarker()` and `ResetToMarker(marker)` rewind part of it, and `ScopedLinearAllocation` does that when it leaves a scope. Use one for your own phase-based scratch, such as a generator that builds a result in many small steps and then discards the lot. <Source path="Engine/Source/Core/Memory/Api/Memory/LinearAllocator.h" />
+
+`Allocator` is the abstract base (`Allocate`, `Deallocate`, `GetUsedMemory`, `GetNumAllocations`, `GetFreeMemory`) if you write another strategy, and `FMemAlign` holds the alignment helpers.
+
+## Allocation tags
+
+`MOWO_LLM_SCOPE(EMemoryTag::Textures);` attributes every allocation the scope makes to a tag. The tags are `Unknown`, `Core`, `Textures`, `Meshes`, `Animation`, `Audio`, `Physics`, `Particles`, `RHI`, `Renderer`, `Networking`, `Scene`, `Assets`, `UI`, `Scripting` and `Editor`. Untagged allocations land in `Unknown`; a large `Unknown` figure is a finding, not a bug. <Source path="Engine/Source/Core/Core/Api/Core/FMemoryTracker.h" />
+
+- Tracking is compiled into every configuration except release (`mbt build --memtrack` adds it to a release build) and is **off** until you run with `-memtrack` or set `mowo.MemTrack 1`. In a build without it the macro expands to nothing and every counter reads zero, so a tool must say "not tracked" and not "0 MB". `FMemoryTracker::IsCompiledIn()`, `IsEnabled()` and `IsActive()` answer which case you are in.
+- Counters cover only blocks allocated while tracking was on.
+- Every tracked block carries a 16-byte header, on or off.
+- `memory.budget.<tag>` (for example `memory.budget.textures`) sets a live-heap budget for a tag in megabytes, 0 meaning none; the engine warns for every tag over budget. `memory.report N` logs the per-tag report every N seconds, 0 meaning at shutdown only.
+- `stat memory`, the editor's profiler and the shutdown report read the same counters; see [Profiling](/docs/programming/profiling/).
+
+## Which one, then
+
+1. Default to the engine heap and standard containers.
+2. Reach for frame memory only when a profile shows a heap allocation per frame in a hot loop, and only for plain data on the game thread or its jobs.
+3. Use a frame-slot arena for anything the render thread reads.
+4. Give a large subsystem a tag so that its footprint is visible.
