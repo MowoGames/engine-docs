@@ -110,6 +110,8 @@ Set an emitter's render mode to `Decal` and name a `decalMaterialPath` (a decal 
 
 A `SubEmitter` module listens for `Birth`, `Death` or `Collision` events and spawns `spawnCount` particles into a child emitter at the event position: sparks that burst where a firework dies, puffs where debris lands. The child is another emitter of the same `.vfx` system (`childEmitter`) or a separate asset (`childPath`). It can inherit a share of the parent's velocity and color.
 
+A GPU emitter fires `Death` and `Collision` sub-emitters too: its compute pass records each event into a small buffer (256 per emitter per frame; the rest are dropped) that the engine reads back without waiting, so the child spawns a frame or two after the particle died or hit. A CPU parent reacts the same frame. `Birth` happens on the CPU and needs no readback.
+
 ### Collision
 
 The `Collision` module treats each particle as a sphere of `radius` and bounces it with `bounce` and `friction`. It collides against the scene's distance field when one is available (Medium quality and up), which sees off-screen geometry, and falls back to the depth buffer. `killOnCollide`, `lifetimeLoss` and `restThreshold` shape the response. GPU emitters resolve collision the same way in their compute pass. <Source path="Engine/Source/Simulation/Particles/Api/Particles/ParticleCollision.h" />
@@ -120,9 +122,27 @@ The `Collision` module treats each particle as a sphere of `radius` and bounces 
 | --- | --- | --- |
 | Good for | Mesh particles, small and sorted effects | Large additive bursts: sparks, embers, magic |
 | Mesh render mode | Yes | No, billboards only |
-| Frustum culling and the fill budget | Yes | Distance from the emitter only |
+| Frustum culling and the fill budget | Yes | Cull distance and the emitter's bounds (below); not the fill budget |
+| Death and Collision sub-emitters | Same frame | A frame or two late |
+| Sorting | Per particle by view depth (`fx.Particles.Sort`) | By distance on the GPU (`fx.Particles.Sort` not 0) |
 
 GPU emitters are spawned on the CPU and aged, moved, collided, sorted and drawn on the GPU. Their compute launches are sized from the live particle count, not the pool capacity, so a million-slot pool with 200 live particles costs about what 200 do. Expression scripts run on both paths. CPU emitter trees simulate in parallel (`fx.Particles.Parallel`). <Source symbol="ParticleSystem" />
+
+### GPU emitter bounds
+
+A GPU emitter's particles live in a buffer the CPU cannot see, so it is frustum-culled by an explicit volume: **GPU Bounds** on the emitter picks it. `Computed` (the default) folds the live particle positions on the GPU and reads the box back a frame or two late, never waiting for it; until the first readback lands the emitter is always drawn. `Fixed` is a box of **GPU Bounds Half Extent** around the emitter, for an effect whose spread you know and want culled from the first frame. `Unbounded` keeps the old behaviour, drawn whenever it is inside its cull distance. **GPU Bounds Padding** grows either by the metres a billboard reaches past its centre and the readback's age. A culled emitter is throttled like any off-screen one (`fx.Particles.CulledTickInterval`). `fx.Particles.GpuBounds 0` turns all of it off, including the bounds pass.
+
+### Sorting translucent particles
+
+Alpha-blended emitters draw their particles back to front, because blending is order dependent; additive and multiply are not and never sort. `fx.Particles.Sort` picks the key: `1` (default) is the depth along the camera's forward axis, which is right for camera-facing quads, `2` is the distance to the camera, `0` keeps spawn order. `fx.Particles.SortMaxPerEmitter` skips the sort for an emitter holding more live particles than that. Between emitters the order is by distance, far first.
+
+### Ribbons and mesh particles
+
+**Ribbon** render mode draws one strip through the emitter's live particles, oldest first: each particle is a point of the strip, as wide as its size and tinted by its colour, and the coordinate runs along the strip and repeats **Ribbon UV Tiling** times. Without a material a ribbon draws through the ribbon renderer, vertex-coloured; with a Particle Material it draws as a strip of the particle renderer, so the graph shades it.
+
+A **Mesh** emitter takes a **Particle Material** (any graph material) in place of the mesh's own surface, scales each mesh by the particle's `size.x` (width and depth) and `size.y` (height), and with **Align Mesh To Velocity** points the mesh's +Z along the particle's velocity. A mesh particle draws through the static mesh path and takes the particle's colour as a tint on the material (snapped to six levels a channel, so a fading burst shares a few material instances).
+
+A graph whose output domain is `Particle` is compiled for the particle sprite template as well as for the ordinary mesh passes. A **Billboard** or **Ribbon** emitter with such a **Particle Material** draws each particle through that graph: the Particle Color, Particle SubUV, Particle Relative Time, Particle Random and Particle Velocity nodes read the particle's own values, the sprite is blended like the emitter's blend mode, and the scene depth test and soft fade work as they do for the built-in sprite. Dynamic Parameter nodes read zero for now. A material that is not a Particle-domain graph, or whose shader is still compiling, leaves the emitter on the built-in sprite shader. The low-resolution translucency pass also uses the built-in sprite.
 
 ## Effects scalability
 
@@ -142,6 +162,42 @@ The Low / Med / High / Epic switch over the particle editor's preview applies th
 Emitters the camera cannot see are throttled instead of simulated every frame: one that is off screen, past its cull distance or over the emitter or overdraw budget steps only every `fx.Particles.CulledTickInterval` frames (default 4; twice that past the cull distance; 0 or 1 turns throttling off). The skipped time is banked and replayed as a few sub-steps (at most half a second), so an emitter that comes back on screen is continuous rather than restarting. An emitter with `alwaysRelevant` set is never throttled.
 
 An emitter that alone exceeds the overdraw budget still draws, so an effect never flickers out in front of the player. See [Rendering](/docs/rendering/) for the quality tiers.
+
+## Effect types
+
+A `.vfxtype` asset (VFX Effect Type, in the content browser's data-table style editor) budgets a whole family of effects in one place, the way a Niagara effect type does. Name it in an emitter's `effectTypePath`; every emitter that names the same type shares its budget. Each of the four quality rows (Low, Medium, High, Epic) carries:
+
+| Field | Meaning |
+| --- | --- |
+| `maxDistance` | Past this distance from the camera an instance is culled; 0 is never |
+| `maxInstances` | Instances of the type that run at once; the least significant get the cull reaction. 0 is unlimited |
+| `spawnScale` | Multiplies the emission rate and bursts of every instance |
+| `updatePeriod` | Seconds between re-rankings of the type's instances; 0 is every frame |
+| `cullReaction` | `Deactivate` stops emission and lets live particles finish, `Pause` freezes the simulation, `Kill` removes the particles |
+| `significance` | `Distance` keeps the nearest instances, `Age` keeps the youngest |
+
+An emitter's own `cullDistance` replaces the type's distance, an authored `significance` outranks the type's ranking, and `alwaysRelevant` emitters are never culled and take no slot. The row used follows the scalability tier; `fx.EffectType.Tier` (0 Low to 3 Epic, -1 inferred) forces one. A type that cannot be read is ignored.
+
+## User parameters
+
+A type also declares `User.<Name>` parameters (a float, a vector or a colour) with defaults. An expression script reads them as `User.Heat`, `User.Dir.y` or `User.Tint.r`; they are read-only. Override one per emitter from code or Visual Scripting with `SetFloatParameter`, `SetVectorParameter` and `SetColorParameter` on the particle emitter component; the next tick uses the new value on the CPU and the GPU. The four `param` inputs carry the parameters, so a float takes one, a vector three and a colour four, and at most four components fit per emitter; one past that is dropped.
+
+## Pooled one-shot effects
+
+Hit sparks, muzzle flashes and pickup glints played through gameplay (`SpawnEffectAt` and surface impact effects) run on pooled emitters: an actor per effect is built once, then played by enabling it and restarting it where the effect appears, so playing one adds and removes no entity and no component. A finished effect, with nothing playing and nothing alive, returns to the pool. The pool is per world and per particle asset.
+
+| Console variable | Effect |
+| --- | --- |
+| `fx.Pool.Enabled` | 0 spawns and destroys an actor per effect again |
+| `fx.Pool.PrewarmCount` | Emitters built the first time an effect plays; 0 builds on demand |
+| `fx.Pool.MaxPerPath` | Emitters pooled per effect; at the cap the oldest playing one is taken over |
+| `fx.Pool.ReclaimInterval` | Seconds between sweeps that return finished effects |
+
+These are on the Effects page of the engine settings.
+
+## Data interfaces
+
+The surface, collision, wind and grid queries a module makes are data interfaces: one definition with a CPU function table, the HLSL declarations the GPU path uses and a bind that publishes the values the GPU side reads. The built-in modules (Shape, Collision, Wind Force, Grid) route through them, so the CPU and GPU answers come from the same place. GPU emitters fire Death and Collision sub-emitters through the event buffer their compute pass appends to.
 
 ## Trails, lines and beams
 

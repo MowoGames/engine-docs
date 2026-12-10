@@ -10,7 +10,7 @@ sources:
   - Engine/Source/Gameplay/Game/Api/Game/AVolumetricCloudActor.h
   - Engine/Source/Gameplay/SceneRenderer/Api/Renderer/VolumetricFog.h
   - Engine/Source/Render/Renderer/Api/Renderer/CloudVelocity.h
-verifiedAt: d6595b8426
+verifiedAt: 517425ef58
 ---
 
 The air in a scene is drawn in three layers. **Height fog** is a cheap analytic haze over every opaque surface. **Volumetric fog** is a 3D grid that lets the sun, the sky and local lights scatter through the air, so light shafts and lit fog volumes appear. **Clouds** fill the sky, as a flat layer or as a raymarched volume you can fly through. [Sky, fog and reflections](/docs/rendering/sky-and-reflections/) introduces the actors; this page is the reference for how each layer works and what to tune.
@@ -41,12 +41,20 @@ Add an **Exponential Height Fog** actor (`AExponentialHeightFogActor`). It thins
 | Fog Inscattering Color | 0.447, 0.638, 1.0 | | Fog colour when the atmosphere does not provide it |
 | Directional Inscattering Color | 0.25, 0.24, 0.21 | | Extra glow toward the sun |
 | Directional Inscattering Exponent | 4 | 1 to 64 | Tightness of that glow |
+| Directional Inscattering Start Distance (m) | 0 | 0 to 100000 | The sun glow fades in from this distance, so the near scene stays clear |
+| Second Fog Density, Height Falloff, Height Offset | 0, 0.2, 0 | | A second height layer, added to the first: a ground mist under a high haze, for example |
+| Fog Cutoff Distance (m) | 0 | 0 to 1000000 | Nothing beyond this distance is fogged, so a distant skyline or the sky stays clear. 0 means no cutoff |
+| Volumetric Albedo | 1, 1, 1 | | Colour of the light the froxel fog scatters |
+| Volumetric Extinction Scale | 1 | 0 to 10 | Multiplies the fog's density in the volumetric grid only |
+| Volumetric Emissive | black | | Light the fog gives off on its own |
+| Volumetric Scattering Distribution | 0.6 | -0.99 to 0.99 | Phase `g` for the sun; `r.VolumetricFog.Anisotropy` overrides it when you change it |
+| Volumetric Start Distance, Volumetric Distance (m) | 0, 0 | | Where the volumetric grid begins and ends; 0 takes the defaults |
 
 ## Volumetric fog
 
 <Flow steps={["Inject lights into froxels", "Reproject last frame", "Integrate along the view ray", "Composite over the opaque scene", "Translucents sample it at their depth"]} highlight={0} caption="Volumetric fog in one frame." />
 
-The view frustum is cut into a grid of **froxels** (frustum-aligned voxels). Each frame the renderer fills every froxel with the fog's density and the light that scatters in it: the sun with its cascade shadow, the sky, up to `r.VolumetricFog.MaxLocalLights` point and spot lights (default 32, nearest first), and, when Global Illumination is live, the probe field's ambient. The result blends with the previous frame (`r.VolumetricFog.Temporal`), integrates along each view ray, and composites over the lit opaque scene before translucency. Because it runs after reflections, reflections see unfogged surfaces.
+The view frustum is cut into a grid of **froxels** (frustum-aligned voxels). Each frame the renderer fills every froxel with the fog's density and the light that scatters in it: the sun with its cascade shadow, the sky, the point, spot and rect lights in the clustered light list cell under the froxel (up to `r.VolumetricFog.MaxLocalLights` per froxel, default 32; a rect light scatters through its form factor), and, when Global Illumination is live, the probe field's ambient. Every frame each froxel is sampled at a different jittered position inside itself (a 16-frame Halton sequence), and the result blends with the previous frame (`r.VolumetricFog.Temporal`), so a still camera converges on the froxel's true integral and the grid does not band. After a history reset the weight ramps up from 0, and a froxel with no history yet takes four samples at once. Under a raymarched cloud layer with cloud shadows on, the fog's sun is darkened only by the cloud between the froxel and the sun, and the sky light is dimmed by the cloud overhead. The result integrates along each view ray, and composites over the lit opaque scene before translucency. Because it runs after reflections, reflections see unfogged surfaces.
 
 ### Fog volumes
 
@@ -68,12 +76,14 @@ A light's **Volumetric Scattering** property scales its contribution to the fog,
 | Variable | Default | Meaning |
 |---|---|---|
 | `r.VolumetricFog` | -1 (tier) | -1 follows the tier, 0 off, 1 on |
-| `r.VolumetricFog.Anisotropy` | 0.6 | Henyey-Greenstein phase `g` for the sun; above 0 scatters forward, which sharpens god rays |
+| `r.VolumetricFog.Anisotropy` | 0.6 | Override of the fog component's Volumetric Scattering Distribution: when you change it, it wins. Above 0 scatters forward, which sharpens god rays |
 | `r.VolumetricFog.HeightFalloff` | 0.02 | Exponential height falloff per world unit above the base plane |
 | `r.VolumetricFog.Temporal` | 0.9 | History blend for the injection: 0 none, 0.9 heavy. Heavy hides grid noise and smears fast light changes. |
-| `r.VolumetricFog.MaxLocalLights` | 32 | Point and spot lights injected, nearest first; 0 means sun and ambient only |
+| `r.VolumetricFog.MaxLocalLights` | 32 | Local lights each froxel takes from its light-list cell, nearest first; 0 means sun and ambient only |
 | `r.VolumetricFog.GiAmbient` | 1 | Each froxel takes the radiance the probe field gives its position, so sealed rooms stay dark. 0 uses one constant ambient everywhere |
 | `r.VolumetricFog.Translucency` | 1 | Glass, water and other forward translucents take the integrated fog at their own depth. 0 gives them analytic fog only |
+| `r.TranslucencyVolume` | 1 | The camera-centred translucency lighting volume below, used where the fog's froxel light is not |
+| `r.TranslucencyVolume.CellSize` | 0.75 | Inner cascade voxel size in metres (the outer cascade is 4x) |
 | `r.VolumetricFog.TranslucencyLighting` | 1 | The injection also stores the light each froxel receives as spherical harmonics, and translucents take their diffuse light from it instead of looping over lights themselves |
 | `r.Water.FogMedium` | 1 | Under a water surface, the water below it scatters sun shafts and local lights the way air does |
 | `r.Water.FogMedium.Scattering` | 0.4 | Scattering coefficient of the water medium, per metre |
@@ -97,6 +107,8 @@ Add a **Volumetric Cloud** actor (`AVolumetricCloudActor`). It has two implement
 | Wind Speed | 12 | 0 to 200 | World units per second |
 | Wind Direction | 0 | 0 to 360 | Degrees |
 | Shadow Strength | 1 | 0 to 1 | How much the clouds darken the sun on the scene; see [cloud shadows](/docs/rendering/shadows/#cloud-shadows) |
+
+Cloud light has three parts: the sun, scaled at every sample by the atmosphere's transmittance at that altitude (a low sun reddens its clouds); a sky ambient that blends from the ground's bounce (the sky's irradiance times the ground albedo) at the base of the layer to the sky's own at the top, darkened inside deep cloud; and the multiple-scatter octaves. Aerial perspective and the height fog are applied to the composited clouds at the cloud's own distance, so a far cloud bank sits in the haze rather than on top of it.
 
 The raymarch runs at a fraction of screen resolution and reprojects the previous frame. The sun is marched through the layer for each lit sample, with a powder term that darkens the edges of lit tops. Clouds write their own motion vectors, so temporal anti-aliasing and upscalers follow a drifting cloud (`r.VolumetricClouds.WriteVelocity`, default 1).
 
@@ -132,9 +144,20 @@ With raymarched clouds, a sun-space transmittance map darkens the sun on the sce
 | `r.Clouds.ShadowFootprint` | 4000 | World size of the footprint around the camera, snapped like a shadow cascade |
 | `r.Clouds.ShadowSamples` | 4 | Density samples through the cloud slab, 2 to 8 |
 
+Besides the transmittance the shadow pass writes a detail map (depth to the cloud's top along the sun, mean extinction, maximum optical depth, blended 50% with last frame) that the fog reads to shadow a froxel by only the cloud between it and the sun, and a top-down sky-occlusion map, the layer's vertical transmittance over the ground, that dims the fog's sky light under clouds. Both are produced only while the cloud shadow pass runs, so they need a sun above the horizon and `r.Clouds.Shadows` on.
+
 ### Clouds in the sky light and reflections
 
 The sky light's real-time capture can include clouds, so they shade the ambient light and show in reflections. `r.SkyLight.CaptureClouds`, `r.SkyLight.CaptureVolumetricClouds`, `r.SkyLight.CaptureCloudFaces` and `r.SkyLight.CloudRecaptureSeconds` are described in [Sky, fog and reflections](/docs/rendering/sky-and-reflections/#sky-light).
+
+### Translucency lighting volume
+
+Without volumetric fog the froxel light above does not exist, and a translucent surface would loop over the screen-space clustered lights itself. `r.TranslucencyVolume` (on by default) keeps a camera-centred volume of lit voxels for that case: two cascades of 32 x 32 x 32 voxels, the inner voxel `r.TranslucencyVolume.CellSize` metres wide (0.75 by default, a 24 m cube) and the outer one four times coarser (96 m). Each frame every local light the [world light grid](/docs/rendering/sky-and-reflections/#sky-light) lists for a voxel is projected onto a two-band spherical harmonic, together with the flat ambient when no probe field lights translucents. A forward translucent surface (glass, smoke and other forward materials; water keeps its own shading) reads it with one trilinear lookup, so a lamp off-screen or far away lights it as cheaply as a near one.
+
+- The sun and the secondary directional lights are not in the volume: they keep their per-pixel, shadowed term in the surface shader. Local lights in the volume are unshadowed; the specular lobe of every light is still evaluated per pixel.
+- A material reads the volume only when it asks: turn on **Volumetric translucency lighting** on its Material Output node (`translucency_volume` in the file). It is off by default, so a translucent material keeps looping the clustered lights until it opts in; the lookup is worth it on stacked soft surfaces (smoke, glass layers) where the loop is the cost.
+- Where volumetric fog runs, its froxel SH takes precedence; past the outer cascade a surface falls back to looping the clustered lights.
+- The volume builds from the world light grid, so turning `r.TranslucencyVolume` on also builds that grid (a few thousand cells and one dispatch).
 
 ## Cost and tuning
 

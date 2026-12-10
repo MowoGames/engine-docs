@@ -27,14 +27,14 @@ The post-processing chain turns the lit HDR image into the final frame: depth of
 
 | Effect | Notes | Main controls |
 |---|---|---|
-| Depth of field | Circle of confusion from depth; a separable gaussian below Epic, a circular bokeh disk at Epic and Cinematic. Bright, strongly defocused points are drawn as sprites in the aperture's shape (scatter bokeh, below). With the physical camera on, the blur follows the f-stop, the focal length and the focus distance (see below). | `r.DoF.Bokeh` (-1 tier, 0 gaussian, 1 disk), `r.DoF.Scatter`, `r.DepthOfField.PhysicalCamera` |
+| Depth of field | Circle of confusion from depth, gathered at half resolution in two layers: the far field (the blur behind the focus plane) and the near field (the blur in front of it, kept with a coverage alpha so a defocused foreground covers the sharp background behind it with a soft edge). Both layers are recombined with the sharp image at full resolution. A gaussian falloff over the blur disc below Epic, a flat circular bokeh disk at Epic and Cinematic. Bright, strongly defocused points are drawn as sprites in the aperture's shape (scatter bokeh, below). With the physical camera on, the blur follows the f-stop, the focal length and the focus distance (see below). | `r.DoF.Bokeh` (-1 tier, 0 gaussian, 1 disk), `r.DoF.Scatter`, `r.DepthOfField.PhysicalCamera` |
 | Motion blur | Tile-based; uses per-object velocity when available. Off at Low. Skipped on a view's first frame, on a camera cut (a jump of more than 25 m or a turn past 90 degrees) and on the frame after a stall of more than 0.25 s, so a teleport or a load hitch never smears the picture. A moving object that also turned by more than `r.MotionBlur.Rotational.MinAngle` degrees since the last frame (a wheel, a propeller, a rotor) is blurred along the arc it swept about its pivot, not along the straight chord, up to `r.MotionBlur.Rotational.MaxAngle` degrees on each side. A still camera blurs nothing: the velocity comes from the motion-vector pass, which excludes the temporal anti-aliasing jitter. | `r.MotionBlurObject` (default 1), `r.MotionBlur.Rotational` (default 1) |
 | Auto-exposure | Runs before bloom, so the bloom threshold works on exposed luminance. Meters the resolved image when a temporal upscaler ran, not the jittered one, so exposure does not follow the jitter | `r.AutoExposure.*` |
 | Local exposure | Lifts shadows and holds highlights locally after lighting. It compares each pixel with its neighbourhood after exposure, so the result does not drift while eye adaptation settles | `r.LocalExposure` (-1 scene, 0 off, 1 on) |
 | Bloom | A mip chain of 4 to 6 levels depending on tier, or a convolution with a whole-screen lens kernel (below). Both are built from the temporal resolve's output so small bright objects far away do not flicker with the jitter. Off at Low. | `r.Bloom.Mips`, `r.Bloom.Method` |
 | Tonemap | See below, including the tone curve | `r.Tonemap` |
 | Translucency | Glass, water and soft-blended meshes composite onto the depth-of-field result, so in-focus glass stays sharp over a blurred background. Particles still draw before depth of field. Materials and emitters that opt in draw at a reduced resolution (below). | `r.Translucency.AfterDoF` (default 1; 0 restores the old order), `r.Translucency.SeparateResolution` |
-| Color grading | Contrast, saturation, white balance, lift-gamma-gain, a 3D LUT, chromatic aberration, film grain | `r.ColorGradingLUT` (a `.cube` path; 1D and 3D files both load, a 1D curve is expanded to a 33-cube) |
+| Color grading | Contrast, saturation, white balance, lift-gamma-gain, a 3D LUT, chromatic aberration, film grain (a tileable blue-spectrum noise, strongest in the midtones, that moves once per rendered frame) | `r.ColorGradingLUT` (a `.cube` path; 1D and 3D files both load, a 1D curve is expanded to a 33-cube) |
 | Vignette | Darkens the frame edges before the tonemap, like a lens. Intensity scales the darkening and is bounded, so the corners never fall below half brightness; the default is subtle. | Volume and scene settings |
 | Post-process material | An ordered, weighted list of PostProcess-domain materials at four points (see below) | `r.PostProcessMaterial` for the single After Tonemap path |
 | Lens flare | Screen-space ghosts and halo | Volume and scene settings |
@@ -97,6 +97,18 @@ The variables below override the scene's values for testing:
 
 The exposure limits belong on volumes in a real scene: a dark room can raise the minimum and release it outdoors.
 
+Adaptation runs in stops (EV), not in the linear multiplier. While the exposure is more than 1.5 stops from its target it moves at a constant pace, Speed Up or Speed Down stops per second, so a 10-stop change (stepping out of a cave) is a steady ramp rather than a long hold and a late jump; inside 1.5 stops it settles exponentially and independent of the frame rate. A long frame never carries it past the target.
+
+The **Curve at EV** rows of the Auto Exposure group (16 samples, in stops, spread over the metered average's range of -10 to 20 EV and interpolated between) add a compensation that depends on how bright the scene is: hold dim scenes a little darker, lift bright ones. All zero, the default, is off. The curve is a scene setting; a volume does not blend it.
+
+### Local exposure
+
+Local exposure compresses a base layer of the frame and keeps the detail on top of it. The base is a blend of two estimates: a heavily blurred log-luminance chain, which is smooth but leaks a bright area's average across its edge (a dark halo on the dim side of a window), and a bilateral grid built on the GPU (screen divided into 32-pixel cells, 32 one-stop log-luminance bins) that only averages neighbours of similar brightness, so it holds an edge. `r.LocalExposure.BlurredLuminanceBlend` (default 0.6) sets how far the base leans on the blurred chain: 0 is the grid alone, with no halo, and 1 is the blurred chain alone. `r.LocalExposure.Grid` 0 skips building the grid and falls back to the blurred chain whatever the blend.
+
+### Per-range grading
+
+Color Grading's Contrast and Saturation are the global range. **Shadows**, **Midtones** and **Highlights** Saturation and Contrast layer on top of them by display luminance, after the tone curve and before lift, gamma and gain. The shadow range fades out from black to **Shadows Max** (default 0.09) and the highlight range fades in from **Highlights Min** (default 0.5) to white; the midtones are what is left, and the three weights always sum to 1, so equal values in all three are exactly that grade. 1 is neutral everywhere.
+
 ### Depth of field from the camera
 
 With the physical camera on and **Physical Depth Of Field** enabled (the default), the blur is the thin-lens circle of confusion of the camera's f-stop, the focal length the field of view implies on the **Sensor Width** (36 mm is full frame) and the focus distance. f/1.4 and f/16 then change the blur as well as the exposure. Max Blur still caps the blur radius, at 16 pixels per unit. With the physical camera off, or Physical Depth Of Field off, depth of field uses Focus Range and Max Blur as before. `r.DepthOfField.PhysicalCamera 0` forces the artistic path.
@@ -116,6 +128,12 @@ The aperture is a polygon of **Aperture Blades** (default 6; below 3 is a circle
 The mip chain adds up blurred copies of the bright pass, so a highlight gets a round glow. **Method: Convolution** (in the Bloom section of the scene's post-process settings and of a volume profile) convolves the bright pass with a whole-screen lens kernel instead, so a highlight takes the kernel's whole shape: by default a tight core, a long halo that reaches further in red than in blue, and a faint six-ray star. **Kernel** names an image of the lens's response to one bright point, centred, to use instead; **Kernel Size** is the kernel's radius as a fraction of the screen's longer side (default 0.25). The kernel's energy is normalised, so Intensity keeps its meaning.
 
 The convolution runs as a forward FFT of the bright pass, a multiply by the kernel's spectrum and an inverse FFT on the GPU, in a grid of `r.Bloom.FFT.Resolution` texels (256, 512 or 1024, default 512) that the picture fills half of. It costs more than the chain; use it where the highlights carry the shot. `r.Bloom.Method` overrides the scene's choice for every scene (-1 follows it, 0 chain, 1 convolution).
+
+### Bloom shaping and lens dirt
+
+The mip chain can be shaped per level. In the Bloom group of the scene's post-process settings, **Level 0 to 5 Size** scales the filter radius of that level's blend (1 is the unshaped chain; level 0 is the fine glow, higher levels the wide halo) and **Level 0 to 5 Tint** colours the light scattered into it. Because the chain composes upward, a tint carries into every wider level behind it, so tint a high level for a coloured halo and a low one for a coloured glow. The convolution method ignores both.
+
+**Dirt Mask** names an image of the lens's smudges (white where dirt catches light), **Dirt Tint** colours it and **Dirt Intensity** (0 is off) sets its strength. The tonemap multiplies the bloom it adds by `1 + mask x tint x intensity`, so the smudges light up only where bloom already is. Dirt intensity, tint and mask are also slots of a volume profile; the per-level arrays are scene settings.
 
 ### Reduced-resolution translucency
 
@@ -238,11 +256,11 @@ The renderer reads the blended `ScenePostProcess` at `BeginScene`, so it needs n
 | Group | Slots |
 |---|---|
 | Tonemap and exposure | Tonemap on/off, exposure; the tone curve (on/off, slope, toe, shoulder, black and white clip); exposure method, auto-exposure metering, compensation, minimum and maximum EV100, adaptation speeds, low and high percentiles |
-| Bloom | On/off, intensity, threshold, clamp, method, convolution kernel and kernel size |
+| Bloom | On/off, intensity, threshold, clamp, method, convolution kernel and kernel size, lens dirt intensity, tint and mask |
 | SSAO | On/off, radius, intensity, bias |
 | SSR | On/off, intensity, max distance, max steps, thickness, roughness cutoff |
 | Anti-aliasing | Scene AA mode. It suspends the upscaler the quality tier picked for None, FXAA and SMAA, never one somebody chose. |
-| Color grading | Contrast, saturation, temperature, lift, gamma, gain, LUT path and strength, post-process material path |
+| Color grading | Contrast, saturation (the global range), per-range saturation and contrast for shadows, midtones and highlights with the Shadows Max and Highlights Min range edges, temperature, lift, gamma, gain, LUT path and strength, post-process material path |
 | Post-process materials | The list of materials with their point, priority and weight; a volume adds entries instead of replacing the list |
 | Vignette, chromatic aberration, film grain | On/off and their parameters |
 | Depth of field | On/off, focus distance, focus range, max blur, auto focus, aperture blades, blade rotation, bokeh shape |

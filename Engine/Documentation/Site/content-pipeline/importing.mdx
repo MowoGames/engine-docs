@@ -16,7 +16,7 @@ sources:
   - Engine/Source/Gameplay/AssetSystem/Api/AssetSystem/ProgressiveTexture.h
   - Engine/Source/Core/Core/Api/Core/ProjectLayout.h
   - Engine/Source/Simulation/ML/Api/ML/OnnxSession.h
-verifiedAt: d6595b8426
+verifiedAt: 19a53ecfe6
 ---
 
 Importing turns a file from a content tool into a project asset. The editor builds the file, from where it lies, into [asset packages](/docs/content-pipeline/asset-formats/) in the `Assets/` folder you import into: a model into mesh, skeleton, animation, texture and material packages, a texture into a `.tex`, a sound into a `.sound`. Each package records its source and the options you chose, so a reimport replays them.
@@ -279,6 +279,13 @@ Setting `editor.ImportModelsAsPackages 0` (models) or `editor.ImportAsPackages 0
 Opening a project with thousands of models and textures queues a lot of background work: models whose cache entries are missing are built, textures are compressed, distance fields are baked and thumbnails are rendered. The editor keeps that work from taking over the machine:
 
 - Background builds share one pool of helper threads, half the CPU cores by default, and run below normal priority, so the editor's own threads always get the CPU first.
+- A model's textures compress as many short jobs, not one long job per texture. Each texture is decoded, its mip chain is built, and every mip is encoded in slices of `asset.TextureEncodeSliceBlocks` blocks that spread over the background workers. Only `asset.TexturePrepareInFlight` textures are decoded and held in memory at a time, and each one's image is released as soon as its chain is built, so a model with hundreds of 4K textures no longer holds a decoded copy of all of them. The encoded bytes do not depend on the slice size or on how busy the machine is.
+- A model appears before its textures finish. The editor shows it as soon as its geometry and materials are ready, with a flat colour or a small version of each texture in every slot, and swaps the compressed texture in as each one finishes, a few per frame. The status bar shows one **Compiling assets (N)** chip while any background work is still going: textures encoding, mesh bakes for distance fields and global illumination cards, and material shaders compiling. Hover it to see the parts ("3 textures, 2 shaders"). A model that is loaded by a script, a test or a build waits for its textures as before.
+- A material whose texture is still importing shows a neutral texel in that slot (white colour, a flat normal, no emission) instead of the missing-texture look, and the real texture replaces it when it uploads. Slots with no safe neutral value (detail, mask and height maps) stay empty until their texture arrives.
+- The bake that follows a model, and the model's own import, run in the order the viewport scores them: what is in view and large on screen goes first. Waiting on a set of assets (starting Play In Editor, or a cook) finishes exactly the work for those assets and nothing else.
+- Textures compress on the graphics card when the editor has one. A 4K texture that takes seconds of CPU as BC7 takes a few milliseconds on the GPU, so a first open of a texture-heavy level stops pinning every core. The GPU encodes each mip as short dispatches that the render queue interleaves with the frame, never in one long submit; the result is cached like any other. It is a speed tier: within about a decibel of the editor's CPU fast encode for BC7 and about one and a half for BC1, BC3, BC4 and BC5, which is what a cook and a final-quality encode never use (they always run the CPU encoders). Mips under `tex.GpuEncodeMinBlocks` blocks stay on the CPU, and a device that refuses the work falls back to it.
+- A model's roughness texture that is paired with a normal map is cached under both files, so reopening a level decodes nothing for it either. Editing either file rebuilds it.
+- Import loader threads run their texture and LOD work as background jobs, and each import in progress takes one of the background slots, so imports, bakes and the viewport share a fixed number of busy threads instead of adding up.
 - Finished work is applied to the scene a few milliseconds per frame, not all at once, so the viewport and panels keep a steady frame rate while the queue drains.
 - What the viewport sees loads first. While imports are pending, every model, material and texture of the open level is ranked by whether it is in view and how large it is on screen, and the import queue, the GPU uploads and the texture refinements below all follow that order.
 - A large texture appears at once at low resolution. Its smallest mips (256 pixels and below) upload first, so the material draws straight away; the full-resolution chain follows a few frames later on the GPU's transfer queue, without holding the frame. The same applies to textures a model brings with it.
@@ -290,6 +297,17 @@ Opening a project with thousands of models and textures queues a lot of backgrou
 | Console variable | Default | Effect |
 |---|---|---|
 | `asset.BuildHelperThreads` | `0` | Helper threads all background builds share. `0` uses half the CPU cores |
+| `asset.TextureEncodeSliceBlocks` | `512` | Blocks (4x4 texels) one texture-compression job encodes. Smaller means finer scheduling and more overhead; the output never changes |
+| `tex.GpuEncode` | `1` | Compress imported textures on the GPU when a device exists. `0` keeps every encode on the CPU. Cook and final-quality encodes are always CPU |
+| `tex.GpuEncodeMinBlocks` | `1024` | Smallest mip, in 4x4 blocks, the GPU encodes; smaller mips are cheaper on the CPU than a dispatch and readback |
+| `tex.GpuEncodeDispatchBlocks` | `32768` | Blocks one GPU encode dispatch covers. A mip is cut into dispatches of this size so the render queue interleaves between them |
+| `asset.TexturePrepareInFlight` | `0` | Model textures decoded and held at once, counted over every model that is loading. `0` uses a quarter of the workers, between 2 and 6 |
+| `asset.StreamModelTextures` | `1` | Show a model with placeholders while its textures compile in the background. `0` makes every model wait for its textures |
+| `asset.TextureStreamQueuedMB` | `512` | Compressed texture data, in MB, waiting for the main thread before more textures start compiling |
+| `asset.CompileMemoryBudgetMB` | `1024` | Memory, in MB, the background compiles may hold at once. A compile that does not fit waits for a running one, unless you are waiting on it. `0` or less is unbounded |
+| `asset.SharedTextureCache` | `0` | `1` makes models that import the same image share one GPU texture while any of them uses it, instead of one copy each |
+| `tex.FastBc7ModeMask` | `0x60` | BC7 modes the interactive (editor) encode may pick, as a bit mask over modes 0-7. `0x60` is modes 5 and 6; `0x62` adds mode 1 for sharper colour edges at about 2.5 times the encode time. The cook always searches every mode. Needs a restart |
+| `tex.FastBc7Partitions` | `16` | Partition patterns (of 64) the interactive encode tries for mode 1, when the mask includes it |
 | `asset.FinishBudgetMs` | `4` | Milliseconds per frame spent applying finished background work. At least one item always applies |
 | `asset.TextureTailFirstSize` | `256` | A texture larger than this on a side uploads its smaller mips first and its full chain afterwards. `0` uploads the whole chain at once |
 | `asset.MaxPendingUploadMB` | `1024` | Imported data waiting for the GPU, in MB, past which only what the viewport needs keeps loading. `0` or less is unbounded |

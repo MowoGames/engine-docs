@@ -6,7 +6,7 @@ sources:
   - Engine/Source/Gameplay/SceneRenderer/Api/Renderer/LodCrossfade.h
   - Engine/Source/Gameplay/SceneRenderer/Api/Renderer/ScalabilityTiers.h
   - Engine/Source/Assets/AssetFormats/Api/AssetFormats/MmodelBuilder.h
-verifiedAt: d6595b8426
+verifiedAt: 5bee6971b4
 ---
 
 A distant object does not need its full triangle count. Mowo keeps several representations of the same thing and switches between them by how much of the screen it covers: discrete mesh levels of detail (LODs) for ordinary meshes, camera-facing impostor cards for foliage, a continuous quadtree for terrain, a cluster hierarchy for [Virtualized Geometry](/docs/rendering/virtual-geometry/), and low-poly proxies for whole streamed-out sectors.
@@ -15,7 +15,7 @@ A distant object does not need its full triangle count. Mowo keeps several repre
 
 LODs are part of the cooked model. The import dialog builds them (see [Importing](/docs/content-pipeline/importing/)):
 
-- **Auto-generate** reduces LOD0 to a target triangle fraction. LOD1 keeps 35 % of the triangles and LOD2 keeps 12 % by default; `r.LOD1TriangleRatio` and `r.LOD2TriangleRatio` set the project defaults, and the import dialog overrides them per model.
+- **Auto-generate** reduces LOD0 to a target triangle fraction. LOD1 keeps 35 % of the triangles and LOD2 keeps 12 % by default; `r.LOD1TriangleRatio` and `r.LOD2TriangleRatio` set the project defaults, and the import dialog overrides them per model. The reduction is a quadric edge collapse that moves each surviving vertex to its best-fit position and keeps normal and UV seams, with a deviation budget of about 2 % of the mesh size per level (4 % for the coarser ones). A level that cannot reach its triangle target inside that budget, a mesh made of small disconnected cards for example, is left out and the chain gets shorter; the engine never substitutes a vertex-clustered level, which reads as a blob. Only the merged distant proxies of large worlds and collision stand-ins may take the clustered result.
 - **Use authored LODs** folds meshes named `Name_LOD1`, `Name_LOD2` and so on into `Name`. FBX LOD groups and glTF `MSFT_lod` import the same way, and a glTF `MSFT_screencoverage` value sets where a level takes over.
 - A mesh whose simplifier recorded its measured error carries that error with it, so the renderer can place its boundaries individually instead of using one global number.
 
@@ -25,8 +25,8 @@ Each frame the renderer computes the fraction of the screen a mesh's bounding sp
 
 | Tier | LOD1 coverage | LOD2 coverage | Mesh LOD bias |
 |---|---|---|---|
-| Low | 0.12 | 0.045 | +2 |
-| Medium | 0.10 | 0.035 | +1 |
+| Low | 0.12 | 0.045 | 0 |
+| Medium | 0.10 | 0.035 | 0 |
 | High | 0.08 | 0.025 | 0 |
 | Epic | 0.06 | 0.02 | 0 |
 | Cinematic | 0.04 | 0.015 | 0 |
@@ -35,11 +35,15 @@ Each frame the renderer computes the fraction of the screen a mesh's bounding sp
 
 A mesh that carries its own error uses `r.LOD.PixelError` (default -1: follows the view-distance quality tier, 1 pixel at High): the coarser level is allowed to show at most that many pixels of simplification error before the finer one takes over. 0 ignores the per-mesh error and uses the global boundaries.
 
+Those pixels are counted at the output height, not the height the frame renders at. Under temporal upscaling or dynamic resolution the pick therefore stays where it is as the render scale changes (the same rule the meshlet cut and the terrain nodes follow; `r.MeshletLodError.UpscaleBiasMin`, default 0.5, bounds it for a very deep drop). The render budget governor moves `r.LOD.PixelError` by at most 0.1 pixel per evaluation, so the scene's levels slide rather than jump, and the meshlet cut ignores any value above 2.
+
 `r.MeshLOD` is the master switch (-1 code default, 0 off, 1 on). With it off every mesh draws LOD0.
 
 ### Crossfade
 
 A level change would pop, so both levels draw during the switch with complementary screen-door masks, and temporal anti-aliasing smooths the pattern. `r.LODCrossfadeTime` is the window in seconds (default 0.2); 0 switches at once. The fade state is kept per entity and submesh, so a mesh with several sections fades each section on its own.
+
+A draw that renders through the meshlet cluster hierarchy never crossfades: the dithered fade is two draws, which the meshlet path does not take, so a fade would have pulled the mesh out of the hierarchy for the whole window and drawn two classic levels instead. Its level still switches (with the same hysteresis) for shadows, ray tracing and wind foliage, and terrain splat, wind foliage and skinned meshes without a skinned meshlet pipeline keep the fade.
 
 ### Residency
 

@@ -8,7 +8,9 @@ sources:
   - Engine/Source/RHI/RHI/Api/RHI/RenderGraph.h
   - Engine/Source/RHI/RHI/Api/RHI/ProjectRenderFeatures.h
   - Engine/Source/Gameplay/SceneRenderer/Api/Renderer/ShadingPath.h
-verifiedAt: d6595b8426
+  - Engine/Source/Gameplay/SceneRenderer/Api/Renderer/RenderScene.h
+  - Engine/Source/Gameplay/SceneTypes/Api/SceneTypes/Components/MeshRendererComponent.h
+verifiedAt: 36437f246d
 ---
 
 `SceneRenderer` is a deferred renderer. Opaque geometry writes a G-Buffer, lighting runs once per pixel over it, translucent surfaces are drawn forward afterward, and post-processing finishes the frame. It records a whole frame in `SceneRenderer::RenderFrame`, after the host has called `BeginScene`, submitted its draws and called `EndScene`. This page walks through that function in the order the passes run. Use it to find where an effect happens, what it depends on, and what replaces it on another tier.
@@ -17,7 +19,9 @@ Some passes also need their project switch (Project Settings > Rendering > Featu
 
 ## Where the frame sits in the engine loop
 
-Every host runs the same loop: `Renderer::BeginFrame`, then the host's `Tick` (which records scene rendering into the frame's command buffer), then `Draw` for the UI, then the swapchain pass that presents. Nothing renders after the swapchain pass.
+Every host runs the same loop: the game thread opens the frame (`Renderer::BeginGameFrame`: the frame's token, the low-latency sleep, the simulation-start marker), samples input and marks it, then `Renderer::BeginFrame` (on the render thread under overlap, adopting that token), then the host's `Tick` (which records scene rendering into the frame's command buffer), then `Draw` for the UI, then the swapchain pass that presents. Nothing renders after the swapchain pass.
+
+Frames are paced by fences, not by draining the queues each frame. With the render thread on, the game thread produces frame N+1 while the render thread records frame N, and the thread that records a frame waits only for the previous frame's present to have run on the RHI thread before it takes the next frame slot. The game thread never waits on the whole GPU in a steady state; a frame that does (a resize, a shader reload) says so in its `[Stall]` line. Two console variables control it, both under Performance > Frame Pacing in the editor's settings: `t.FrameFence` (1 = fences, 0 = drain the RHI queue at the top of every frame, for comparison) and `t.RhiFrameLag` (0 = the previous frame's present must have run, 1 = one frame further back).
 
 ## Overview
 
@@ -27,7 +31,7 @@ Four facts shape the order:
 
 - The Global Illumination volume builds and the shadow passes come first, because lighting samples both.
 - Reflections are traced before translucency, so glass and particles composite over the resolved reflections instead of appearing inside them.
-- With dynamic resolution on (the game by default, the editor viewport while the project has Global Illumination or ray tracing), every pass before the upscaler runs at the scaled resolution and only the upscaler output is at output size.
+- With dynamic resolution on (the game by default, the editor viewport while the project has Global Illumination or ray tracing), every pass before the upscaler runs at the scaled resolution and only the upscaler output is at output size. The scale moves in proportion to how far the GPU frame is from its target (pixel cost follows scale squared, so it aims at `scale * sqrt(target / gpuMs)`, at most 0.15 down or 0.05 up per move), and `r.DynamicRes.TargetMs` -1, the default, targets 95% of the frame the lower of `t.MaxFPS` and the display refresh allows.
 - Temporal upscalers resolve before tonemapping, on the linear HDR image, and ahead of motion blur, auto-exposure and bloom, which then work on the resolved image. Built-in TAA and the spatial upscaler run after it.
 
 The six [render-pass extension](/docs/rendering/extending-the-renderer/) points are marked in the tables below.
@@ -72,6 +76,12 @@ Only the view target draws to the screen, plus each split-screen pane, each came
 | GTAO | Ground-truth AO. Writes the AO term and a bent normal, the average unoccluded direction, which the Global Illumination composite uses for cone occlusion. Ray-traced AO fills this slot when `r.RTAO` is active. Off at Low. |
 | Capsule shadows | Soft shadows from skinned meshes that have capsule shadows turned on (`r.CapsuleShadows`). |
 | Hi-Z | Builds the depth pyramid that the next frame's occlusion cull reads. |
+
+### Retained render scene
+
+By default the world is described to the renderer again every frame. With `r.RenderScene.Retained` on (Rendering > GPU Scene > Culling and Draws), the renderer keeps every mesh in a persistent scene: a new mesh, a removed one or a moved one sends one small update instead of a rebuild, and spawning a mesh among thousands touches one entry. Each mesh has a 128-byte record on the GPU with its bounds, flags and up to 32 custom floats. The picture is the same with the setting on or off; it is off by default.
+
+Set a mesh's **Custom Primitive Data** (Rendering category of the Mesh Renderer, or `SetCustomPrimitiveData(index, value)` in code) to give a material per-object numbers without making a material instance per object. Meshes that differ only in these values still share one material and one instanced draw. It needs the setting on.
 
 ### Dead-pass culling
 
@@ -122,7 +132,8 @@ The albedo target is the one sRGB-format entry of the G-Buffer, and a graph reso
 | Virtual texture | The virtual-textured ground surface, when enabled. See [Virtual texturing](/docs/rendering/virtual-texturing/). |
 | SSR | Screen-space reflections: trace, temporal filter and resolve. A ray that leaves the screen can continue into the SDF or, with `r.RTReflections`, into the ray-tracing scene. |
 | Volumetric fog | Froxel fog, after SSR so reflections see unfogged surfaces. Epic and up. The same inject pass writes a two-band SH of the sun, ambient and local light per froxel, which the transparent pass reads (`r.VolumetricFog.TranslucencyLighting`). |
-| World light grid | Built during the cluster cull when `r.WorldLightGrid` is on: the lights near the camera by world position, outside the frustum too. Read by the ray-traced reflection hit shading and the froxel SH. |
+| World light grid | Built during the cluster cull when `r.WorldLightGrid` or `r.TranslucencyVolume` is on: the lights near the camera by world position, outside the frustum too. Read by the ray-traced reflection hit shading, the froxel SH and the translucency lighting volume. |
+| Translucency lighting volume | Two camera-centred cascades of lit voxels (`r.TranslucencyVolume`) injected from the world light grid, right after it. A forward translucent surface reads its local lights from one lookup instead of looping the clustered lights; the sun keeps its shadowed per-pixel term. Where the fog's froxel SH runs, that wins. See [Translucency lighting volume](/docs/rendering/volumetric-fog-and-clouds/#translucency-lighting-volume). |
 | VDB volumes | Sparse volumes such as smoke and clouds from VDB files. |
 | Light coronas | A small soft glow for each point or spot light the camera is beyond the range of. See [Post-processing](/docs/rendering/post-processing-and-volumes/). |
 | Translucency front layer | The depth and normal of the nearest reflective glass, and a screen-space reflection traced from it against the lit opaque image, which the transparent pass reads (`r.Translucency.FrontLayer`). Main view only; on WebGPU only when the device allows the forward pass its two extra textures. See [Sky, fog and reflections](/docs/rendering/sky-and-reflections/#glass-reflections). |

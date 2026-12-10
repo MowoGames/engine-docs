@@ -10,7 +10,7 @@ sources:
   - Engine/Source/Gameplay/SceneRenderer/Api/Renderer/CapsuleShadows.h
   - Engine/Source/Gameplay/Game/Api/Game/APointLightActor.h
   - Engine/Source/Gameplay/Game/Api/Game/MPointLightComponent.h
-verifiedAt: d6595b8426
+verifiedAt: 8b49e8b493
 ---
 
 Every light is a `LightComponent` on an entity, or one of the light actors that wrap it: `ADirectionalLightActor`, `APointLightActor`, `ASpotLightActor` and `ARectLightActor`. The Details panel builds its UI from the component's reflected fields, so what you see there is what this page describes. The renderer reads each light every frame; there is no light baking step.
@@ -24,7 +24,7 @@ Every light is a `LightComponent` on an entity, or one of the light actors that 
 | Spot | The entity's forward axis | Range window and cone | One tile in the local shadow atlas |
 | Rect (area) | Forward, with width along the right axis | Area integral and range window | One tile in the local shadow atlas, projected from the centre |
 
-Lights are culled into a froxel grid (clustered lighting), so a scene can hold many local lights; each pixel only evaluates the lights whose radius reaches it. Lights outside the view are culled before the grid is built. A froxel holds at most 128 lights. When one overflows, it keeps the lights nearest the camera and drops the most distant ones, and the renderer logs the count of overflowing froxels. Shadows are covered on the [Shadows](/docs/rendering/shadows/) page.
+Lights are culled into a froxel grid (clustered lighting), so a scene can hold many local lights; each pixel only evaluates the lights whose radius reaches it. Lights outside the view are culled before the grid is built, and a light past its **Max Draw Distance** is dropped before shadows or the grid see it. A froxel has no light count limit of its own: all froxels share one light-index list per frame (about 64 entries per froxel on average, at least 262144), so a crowded spot borrows what quiet ones leave. Only when that whole list is full does a froxel keep the lights nearest the camera and drop the most distant ones, and the renderer then logs how many froxels lost lights. The grid has 32 depth slices. See [The light grid](/docs/rendering/shadows/#the-light-grid) for how it is culled. Shadows are covered on the [Shadows](/docs/rendering/shadows/) page.
 
 A point, spot or rect light added to an actor as a component (a lamp's bulb, a car's headlight) sits at its place in the actor's component tree: the offset goes through the actor's world matrix, parents and scale included, and the light's rotation applies after the actor's. A light that is the actor's own entity sits at the entity. Forward is -Z.
 
@@ -59,15 +59,21 @@ When a level has no directional light, Play adds a default white sun so the scen
 | Intensity Units | All | Legacy, Lumens, Candela, EV100 or Lux. See below. |
 | Color Temperature | All | Blackbody temperature in Kelvin (1000 to 15000) that tints the color. 0 turns it off. |
 | Radius | Point, spot, rect | The range of the light. The lit volume ends at the radius. |
-| Source Radius | Point, spot | Physical size of the emitter. Widens the specular highlight and softens the shadow penumbra. 0 is a point. |
-| Source Angle | Directional | Angular diameter of the sun disc in degrees. The default 0.5357 is the real sun. Drives the soft-shadow penumbra. |
+| Source Radius | Point, spot | Physical size of the emitter. Moves the specular highlight to the point of the sphere nearest the reflection and softens the shadow penumbra. The highlight keeps the surface's roughness and is scaled down by the sphere normalisation `(a / saturate(a + R / 2d))^2` (a is roughness squared, R the radius, d the distance), so a large bulb never adds energy; the diffuse cosine wraps over the horizon for a sphere. 0 is a point. |
+| Source Length | Point, spot | Makes the emitter a capsule: a segment of this length through the light, across a spot's aim (across a point light's IES axis). The diffuse looks at the point of the segment nearest the surface and the highlight at the point nearest the reflection. 0 is a sphere or point. |
+| Max Draw Distance, Max Distance Fade Range | Point, spot, rect | Camera distance past which the light is dropped before shadows and the light grid, and the band below it over which it dims linearly to nothing. 0 distance is no limit; a range of 0 is a hard cut. |
+| Specular Scale, Diffuse Scale | Point, spot, rect | Multipliers (0 to 8) on the two lobes. Read by the deferred pass; translucent surfaces, MegaLights, fog and ray-traced hits shade at 1. |
+| Shadow Amount | Point, spot, rect | 0 ignores the light's shadow, 1 applies it fully. Deferred pass only. |
+| Contact Shadow Casting Intensity, Contact Shadow Non-Casting Intensity | Point, spot, rect | How dark the contact shadow gets for a light that casts shadow maps and for one that does not. Deferred pass only. |
+| Source Angle | Directional | Angular diameter of the sun disc in degrees. The default 0.5357 is the real sun. Drives the soft-shadow penumbra and widens the specular highlight: the sun is shaded as a disc of this size, not a point, so a normal map's sub-pixel glints under the sun hold still instead of switching with the anti-aliasing jitter. 0 shades the sun as a point. |
 | Inner Angle, Outer Angle | Spot | Cone angles in degrees. |
 | Cast Shadows | All | On by default. |
 | Contact Shadow Length | All | Length of a screen-space contact shadow ray in metres. 0 is off. |
 | IES Profile | Point, spot, rect | A photometric profile from an `.ies` file or a built-in preset. The vertical curve and the horizontal planes of the file are both kept (16 azimuth planes per profile), so an asymmetric fixture such as a wall washer throws its own pattern. A point light's profile points along the light's own down axis, so rotating the light turns the pattern (an unrotated light points the profile at the ground, azimuth zero along world X); a spot's points along its aim axis and a rect light's along its forward axis, both with azimuth zero world-up-referenced, because a light has no roll. Volumetric fog has no rect lights, so a rect light's profile shapes the surfaces only. By default the profile only shapes the light's own Intensity (the curve is divided by its peak); **Use IES Intensity** on the light uses the file's measured candela instead, so set the light's Intensity to 1 for the luminaire's own brightness. |
 | Light Cookie | Point, spot, rect | A texture projected through the light. |
 | Light Function | Point, spot, rect | A material evaluated every frame and projected through the light. |
-| Light Channels | All | A bitmask that limits which meshes the light affects. |
+| Light Channels | All | A bitmask that limits which meshes the light affects. Opaque and translucent surfaces both honour it. |
+| Cascade Distribution Exponent, Cascade Count, Cascade Transition Fraction, Shadow Distance Fadeout Fraction | Directional | The primary light's cascade layout. Exponent 0 keeps the practical split; above 0 the splits follow range × (i / count)^exponent. Count 0 uses the quality tier's, otherwise at most the tier's. `r.Shadow.CascadeExponent` and `r.Shadow.CascadeCount` override both. The transition and fade-out fractions are stored with the light; the shadow sampling still blends over the fixed 15% and fades over the last 30%. |
 | Volumetric Scattering | Point, spot | How strongly the light scatters in volumetric fog and [VDB volumes](/docs/rendering/sky-and-reflections/#vdb-volumes). 0 removes it from both. |
 
 The shadow fields (bias, resolution bias, near plane) are described on the [Shadows](/docs/rendering/shadows/#per-light-shadow-settings) page.
@@ -111,7 +117,7 @@ A Rect light is an area emitter of **Source Width** by **Source Height** metres 
 
 Diffuse and specular both integrate over the emitter's real shape with linearly transformed cosines, so a long strip light gives a long highlight and a disc gives a round one. Area-light intensity is radiance: a bigger emitter at the same intensity is brighter. Area lights also light the extended material lobes (clear coat, anisotropy, hair, subsurface).
 
-A shadow-casting area light renders its shadow as a spot-style projection from its centre with a 120° field of view, and uses its size for the soft-shadow penumbra. Receivers outside that cone are unshadowed.
+A shadow-casting area light renders its shadow from its centre into six views, one per cube face, so everything it lights (both sides when two-sided) is shadowed, and it uses its size for the soft-shadow penumbra.
 
 ## Cookies and light functions
 
@@ -122,7 +128,7 @@ A **light function** is a material instead of a texture, evaluated every frame. 
 - A material graph whose Output **Domain** is **Light Function** contributes its **Emissive**, evaluated over the light's projection with `Time` and the material's parameters, so it can animate.
 - Any other material contributes its base color times its albedo texture, like a tinted cookie.
 
-The result is clamped to 0 to 1: a light function filters light and never adds it. A light function replaces the light's cookie; sample the texture inside the function to combine them. Lights shaded by MegaLights apply their IES profile, cookie and light function like any other. A surface with an extended lobe (clear coat, cloth sheen, anisotropy, subsurface, hair) keeps that lobe under a light MegaLights owns: the lobe is shaded inline, with a depth-march shadow where the base lobe uses the ray-traced one, so a light losing its shadow tile does not drop the surface back to plain GGX.
+The result is clamped to 0 to 1: a light function filters light and never adds it. A light function replaces the light's cookie; sample the texture inside the function to combine them. Lights shaded by MegaLights apply their IES profile, cookie and light function like any other. A surface with an extended lobe (clear coat, cloth sheen, anisotropy, subsurface, hair) keeps that lobe under a light MegaLights owns: the lobe is shaded inline, with a depth-march shadow where the base lobe uses the ray-traced one, so a light losing its shadow tile does not drop the surface back to plain GGX. Which point and spot lights MegaLights owns is `r.MegaLights.Scope`: only those that lost the shadow-atlas budget by default, every shadow-casting light, or every light including the ones without a shadow (see [Shadows](/docs/rendering/shadows/)).
 
 ### Directional light functions
 

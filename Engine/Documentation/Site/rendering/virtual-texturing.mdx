@@ -24,6 +24,23 @@ Pages stream under a byte budget per frame, not a page count. A block-compressed
 |---|---|---|
 | `r.VirtualTexture.UploadKBPerFrame` | 1024 | Kilobytes of virtual-texture pages each cache streams in per frame (about 113 BC1 terrain pages or 14 RGBA8 ones). 0 is unbounded. |
 
+### Stochastic feedback
+
+A surface that streams pages does not need every pixel to say which page it wants. A material's pixel shader gates its feedback store with `VT_FeedbackSelected` from `VirtualTexture.hlsli`: one pixel in N (a hash of the pixel and the frame, so a different set each frame) records its page request, and the rest skip the store. A static view still reports every page it shows within a few frames, at one store in N instead of one per pixel. `VT_WriteFeedbackStochastic` is the gate and the existing coarse-block store together. The page arithmetic a shader and the CPU both apply (page-table rows, the page and atlas texel a UV resolves to, the mip a footprint picks) is `FVirtualTextureAddressing` in `Renderer/VirtualTextureAddressing.h`, pinned against the shader by the `vt-addressing-*` and `vt-feedback-*` rows.
+
+## Virtual textures in material graphs
+
+A **Texture Sample** node in a material graph has a **Virtual Texture** row (Off or Streamed pages). With it on, the node reads its texture through a page table instead of the texture's resident image, as long as the texture has **Virtual Texture Tiles** on in its import settings and its `.mvtiles` file is cooked beside it. Any other case (no tile file, the node using a non-UV projection, anti-tiling or a mip bias, `r.VirtualTexture.Material 0`, a backend without 64-bit shader integers or raw buffer handles) samples the resident image the node always keeps, so the material never renders black.
+
+The G-buffer pass does the paging. One raw table lists every streamed texture the frame's graph draws name: its page-table words, atlas slot in the bindless table and a slice of a shared feedback buffer. The sample finds its texture by a key the graph bakes in (a hash of the texture's identity), resolves the page, walks to a coarser resident mip when the page it wants is not streamed in yet, and blends the two mips around the footprint. One pixel in `r.VirtualTexture.FeedbackDivisor` (default 16, a different set every frame) stores the page it wanted into the texture's slice. The host reads that back a frame or two later without waiting for the GPU, decodes each slice into its texture's page cache and streams a budget of pages in (`r.VirtualTexture.UploadKBPerFrame`). A texture no draw names for a few hundred frames gives its atlas back.
+
+Forward and translucent passes do not page: they sample the resident image. The layout of the table and the feedback slices is `FMaterialVirtualTextureTable` in `Renderer/MaterialVirtualTextureTable.h`, pinned by the `material-vt-*` rows.
+
+| Console variable | Default | What it does |
+|---|---|---|
+| `r.VirtualTexture.Material` | 1 | Lets Texture Sample nodes marked Virtual page; 0 samples every one's resident image. |
+| `r.VirtualTexture.FeedbackDivisor` | 16 | One pixel in this many stores a page request. Lower streams faster for more stores. |
+
 ## Terrain runtime virtual texture
 
 From High up, terrain bakes its layer blend into virtual-texture pages and samples the composite per pixel, instead of blending every layer at every pixel (`r.Terrain.RVT`, -1 tier, 0 off, 1 on).

@@ -5,10 +5,11 @@ order: 26
 sources:
   - Engine/Source/RHI/RHI/Api/RHI/GpuCapture.h
   - Engine/Source/RHI/RHI/Api/RHI/GpuTextureDump.h
+  - Engine/Source/RHI/RHI/Api/RHI/GpuTimings.h
   - Engine/Source/RHI/RHI/Api/RHI/DebugDrawRenderer.h
   - Engine/Source/Render/DebugDraw/Api/Tools/DebugDraw.h
   - Engine/Documentation/Generated/console.json
-verifiedAt: d6595b8426
+verifiedAt: eb7d9f5745
 ---
 
 A rendering bug is a chain: content, then a pass, then the GPU. This page is the order to work down it. Start with the cheap tools that need nothing installed (view modes, console variables, texture dumps), move to validation when the picture is wrong in a way that smells like a mistake, and only then open a capture tool. [Debug views](/docs/rendering/debug-views/) is the reference for the view modes and each tool's commands; this page is the workflow that ties them together.
@@ -75,6 +76,12 @@ For a repeatable capture without the editor, a development build of the game ren
 MowoGame.exe --project=MyGame.mproject --scene=Assets/Maps/MyMap.mmap --screenshot=out.png --screenshot-frame=90 --cvar=r.ViewMode=14
 ```
 
+## Profile where the GPU time goes
+
+`profilegpu [frames]` (default 60) averages the GPU pass tree over that many frames and writes it to the Output Log and to a `GpuProfile-<timestamp>.txt` file in the project's `.Mowo/Saved/Profiling` folder, next to the Profiler's captures. In the editor, **Tools > GPU > Profile GPU (120 Frames)** runs it. The report opens with a header (graphics API and device, `r.Quality`, every `sg.*` pin, the project's render features, `r.DynamicRes`, and for each renderer its output size, render size, render scale and upscaler), then the frame total, the scene's share and the editor's share (the editor UI, thumbnails and asset previews, zero in a game). Each pass row gives its average and worst time, the draw and dispatch calls it recorded, the resolution of the largest texture it writes, and pixel and compute shader invocations in millions where the device counts them. Indented rows are passes nested inside the one above. A pass that opens no render-graph scope shows `-` for counts.
+
+The `stat gpu` panel shows the same render size, output size and upscaler above its ranked passes, because a frame time means little without the resolution behind it. Counting draws and dispatches only runs while pass timings are on, so a normal frame pays nothing for it.
+
 ## 7. Capture the frame
 
 `gpu.Capture` captures the next GPU frame with the first tool that is available: Xcode on Metal, RenderDoc on Direct3D 11, Direct3D 12 and Vulkan, PIX on Direct3D 12. `gpu.Capture renderdoc`, `pix` or `native` picks one, and `gpu.Capture.Status` reports the request and the saved path under `.Mowo/Saved/GpuCaptures`. RenderDoc and PIX only hook a device created after they load, so launch the editor or game from the tool, or set `gpu.Capture.Preload` to 1 (RenderDoc; the folder in the `MOWO_RENDERDOC_PATH` environment variable is searched) or 2 (PIX) before the device is created.
@@ -87,7 +94,7 @@ On Metal, `r.Metal.CaptureFrame 1` writes the next frame to a `.gputrace` under 
 
 A device-lost error means the GPU stopped answering, usually because a shader ran too long or touched memory it should not have. Gather evidence in this order:
 
-- **Breadcrumbs.** `--gpu-crash-debugging` records GPU breadcrumbs on Direct3D 12 for the device-lost report. Pass names appear there because of `r.RDG.PassScopes`.
+- **Breadcrumbs.** `--gpu-crash-debugging` records GPU breadcrumbs on Direct3D 12 for the device-lost report. Pass names appear there because of `r.RDG.PassScopes`. With `r.RHI.GpuBreadcrumbTree` (on by default; it costs two extra GPU marker writes per pass) the report also lists the tree of passes that began and never finished, one tree per queue, outermost first, for example a frame, its G-buffer pass and the culling step inside it. The last of the chain is where the GPU stopped; the passes above it say what it was part of. If the tree is empty, no pass was open when the device was lost.
 - **NVIDIA crash dumps.** **Project Settings > Performance > GPU Crash Dumps > NVIDIA Aftermath** (`r.GpuCrashDump.Aftermath`) writes a `.nv-gpudmp` file to `GpuCrashDumps` under the project's crash folder; open it in Nsight Graphics. Value 2 also records call stacks and shader debug info at a GPU cost, so turn it on only while chasing one crash, and restart after changing it. The row is greyed out when the build has no Aftermath SDK.
 - **Narrow it.** Repeat with the switches from step 3 and with `r.GpuDrivenCull 0`; a hang that goes away names the path.
 - **Report it.** Run `diag.Report` after the crash (or start with `--diagnostic-report`) for a report with the log tail, frame stats and hardware tags; see [Crash reporting](/docs/shipping/crash-reporting/).

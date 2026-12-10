@@ -11,7 +11,7 @@ sources:
   - Engine/Source/Render/Renderer/Api/Renderer/MaterialShaderCompileService.h
   - Engine/Source/Gameplay/SceneRenderer/Api/Renderer/HairVelocityHistory.h
   - Engine/Source/Gameplay/SceneRenderer/Api/Renderer/HairSelfShadow.h
-verifiedAt: d6595b8426
+verifiedAt: 640234487b
 ---
 
 A Mowo material is a physically based parameter set: base color, metallic, roughness, normal, emissive, ambient occlusion and opacity, plus a shading model and flags for clear coat, anisotropy, subsurface, hair, detail maps and parallax. You author it as a node graph in the Material Editor and save it as a `.mat` file. Material instances (`.matinst`) override a parent's parameters, and material functions (`.matfunc`) are reusable sub-graphs. The renderer draws opaque materials in the G-Buffer pass and translucent ones in the forward pass.
@@ -47,6 +47,8 @@ On save the editor also writes the graph's evaluator next to the asset (`<name>.
 
 ## The Material Output node
 
+The G-Buffer stores a roughness widened by the curvature of the mesh's own vertex normal (geometric specular anti-aliasing), so a curved silhouette or a dense mesh does not shine in sub-pixel sparkles the temporal passes can never settle. The normal map's own detail is not part of that term: it would change with the sub-pixel position of the pixel and make the highlight shimmer on a still camera. A normal map's fine detail widens roughness at import instead, through the normal variance folded into the roughness texture's mips (see [Importing](/docs/content-pipeline/importing/)), which is a property of the texture and so does not move from frame to frame.
+
 The output node has one pin per channel: **Base Color**, **Metallic**, **Roughness**, **Normal**, **Emissive**, **AO** and **Opacity**, plus **Substrate**. It also stores a fallback value for every channel, the shading model, and flags for clear coat, anisotropy, subsurface, hair, double-sided and alpha-masked.
 
 Its **Domain** decides where the graph runs (<Source symbol="MaterialGraph" />):
@@ -74,9 +76,21 @@ Its **Domain** decides where the graph runs (<Source symbol="MaterialGraph" />):
 | Utility | Fresnel, Normal Map, Mask, Custom HLSL, Material Function Call |
 | Layers | Make Material Attributes, Material Layer Blend |
 | Substrate | Substrate Slab, Substrate Layer Blend |
+| Per Object | Per Instance Custom Data, Per Instance Random, Object Position, Object Bounds |
+| Switches | Quality Switch, Shading Path Switch, If |
+| Texture Objects | Texture Object, Sample Texture Object |
+| Math Utility | Transform, Append, Pixel Depth, Scene Color |
+| Particles | Particle Color, Dynamic Parameter, Particle SubUV, Particle Relative Time, Particle Random, Particle Velocity |
 | Function Pins | Function Input, Function Output |
 
 What the larger features give you:
+
+- **Quality Switch**: one pin per tier (Low, Medium, High, Epic), chosen when the shader is compiled from `r.Material.QualityTier`. Only the chosen branch emits code or takes a texture slot. A tier you leave unwired uses the nearest lower wired one. The node adds two permutation axes to the material, and only while it is present; the cook builds every tier. Recompile materials after changing the tier.
+- **Shading Path Switch**: the Deferred pin in the deferred passes, the Forward pin in the forward pass.
+- **Per Instance Custom Data, Random, Object Position and Object Bounds** read per-primitive data. In a pass that does not carry it they read zero, so a graph that uses them still compiles everywhere. Per Instance Random is a stable 0 to 1 value per primitive.
+- **Texture Object** names a texture (and, when named, makes it a parameter); **Sample Texture Object** samples it, so several samples share one slot.
+- **Transform** changes a vector between world, object and view space; a pass without the matrix passes it through. **Scene Color** reads the scene behind a translucent surface and **Pixel Depth** the distance to the camera. **If** picks one of three pins by comparing two values; **Append** packs two values into one vector.
+- **Particle nodes** read per-particle values in a material whose Output domain is **Particle**. In any other pass they read a neutral value (white for Particle Color, zero for the rest). **Dynamic Parameter** reads one of the four custom-attribute vectors an emitter writes; **Particle SubUV** returns a flipbook frame's UV, the next frame's, or the blend between them.
 
 - **Layers**: whole surfaces blended under a mask. All layers compile into one shader and one draw. Wire a height (a texture's height channel, or a **Vertex Color** channel for meshes painted per vertex) into **Height** and the top layer wins where it stands proud instead of crossfading; **Height Transition** on the blend sets how wide that transition is.
 - **Blend Normals**: combines two tangent-space normals so the second (a detail map, or the upper layer) follows the slopes of the first. **Reoriented** rotates the detail onto the base exactly; **Whiteout** is cheaper and keeps more of the detail's strength. A Lerp or Add of two normals flattens both, which is why this node exists.
@@ -213,6 +227,12 @@ glass->SetBlendMode(Mowo::EMaterialBlendMode::Alpha);
 glass->SetReflective(true);
 ```
 
+### Dynamic material instances
+
+A mesh component can give one of its material slots a private copy to drive from gameplay, the way Unreal's dynamic material instances work. On a Static Mesh component (slot 0 is the first submesh) call `CreateDynamicMaterialInstance(slot)`, then `SetScalarParameterValue`, `SetVectorParameterValue` and `SetTextureParameterValue` with a slot and a parameter name. They are available in Visual Scripting like every reflected function. The setters create the instance on first use, and return false for a slot the mesh does not have or a name the graph does not declare.
+
+The copy keeps the compiled graph, so writing a parameter never recompiles a shader and never changes another mesh wearing the same material. A texture parameter is a **Texture Sample** (or **Texture Object**) node with a name in its Details; the setter takes the texture asset's path and swaps that one image.
+
 <Callout type="warning">
 An instance does not own its parent. Whoever holds the parent's reference, usually its asset, must outlive the instance. In-place hot reload replaces a material's internals, so hold the `Ref` and never cache a raw `Material*`.
 </Callout>
@@ -269,6 +289,7 @@ A **Texture Sample Array** node samples one layer of a texture array asset (see 
 
 An array fixes what an atlas cannot: every layer has its own mip chain, so a tile never bleeds into its neighbour in the distance, and tiles need no gutter. Pair it with a Nearest filter and a [nearest upscale](/docs/content-pipeline/importing/#filtering-and-pixel-art) for crisp pixel art at any angle.
 
+- A graph samples at most eight textures. With `r.Material.SharedSamplers` on the compiler accepts up to sixteen, the ninth onward reading through the first slot's sampler; the extra slots need pass templates that declare them, so leave it off unless your build ships them.
 - An array takes one of the graph's eight texture slots like any texture, but never the Height slot (slot 6); the compiler leaves it free for a plain texture.
 - It works in the opaque (G-Buffer), translucent (forward) and masked-shadow paths on Direct3D 12, Vulkan and Direct3D 11. In the Decal, Post Process and Light Function domains the node reads white.
 - It cannot feed World Position Offset, as no texture can.

@@ -14,7 +14,7 @@ sources:
   - Engine/Source/Core/Threading/Api/Threading/FThreadPhase.h
   - Engine/Source/Core/Threading/Api/Threading/DeferredDeleteQueue.h
   - Engine/Source/Core/Threading/Api/Threading/FRenderingThread.h
-verifiedAt: 39f5ff6b6e
+verifiedAt: 21a3d6f364
 ---
 
 The engine runs a game thread, a render thread, an RHI thread (the thread that submits GPU work) and a pool of workers. This page helps you choose where your code runs and shows the API for each choice. The short examples of `JobSystem` and `FBackgroundPool` are also in [Core libraries](/docs/programming/core-libraries/); this page is the full guide.
@@ -62,6 +62,7 @@ jobs.WaitForCounter(done);
 - `WaitForCounter` does not sleep while it can help: it runs the counter's own queued jobs on the calling thread. A job that throws still counts as finished, and the first exception is rethrown on the thread that waits, like `std::future`.
 - `SubmitToMainThread(job)` queues work the game thread runs once per frame, for anything that touches the scene or the UI.
 - `JobSystem::IsWorkerThread()` tells you whether you are on a pool worker.
+- A wait that stalls logs `Wait stalled` every five seconds and says what it waits on: who created the counter, and for each of its jobs whether it is queued, parked on a dependency or running, on which worker, for how long and under which label. Name your work with `FJobLabelScope scope("Area.What")` (a string literal) around the code that creates the counter and submits the jobs; jobs a labelled job submits inherit the label. `JobSystem::DescribeCounter(counter)` returns the same text.
 
 <Callout type="warning">
 A worker that waits for its own pool to drain can deadlock it. Block on the pool only from a thread for which `IsWorkerThread()` is false. A producer that can outrun the workers must throttle itself: the queues are unbounded and `Submit` never blocks.
@@ -70,6 +71,12 @@ A worker that waits for its own pool to drain can deadlock it. Block on the pool
 ### Low priority is not background
 
 A `Low` job still runs on an engine worker. `job.BackgroundWorkerReserve` (default 3) caps how many workers `Low` jobs hold at once, so `High` and `Normal` work always finds a free worker; 0 removes the cap. A `Low` job cannot be interrupted once it runs, so keep each one short. For long work use the background pool.
+
+The priority class follows the thread. Work submitted at `Normal` from a background pool thread, from the thread that bakes derived model data, or from inside a `Low` job is queued `Low` instead, so a bake's `ParallelFor` stays under the cap rather than fanning out beside the frame. A worker that runs a `Low` job asks the OS for below-normal priority until the job ends. When a foreground thread waits on a counter that holds `Low` jobs, those jobs are raised to `Normal`: the frame is waiting for them.
+
+Background work that runs on a thread of its own instead of as a job (an import loader parsing a file) holds one of the same slots for as long as it works: construct an `FBackgroundWorkSlot` around it. The constructor waits for a free slot for up to two seconds and then goes ahead without one, so a thread can never deadlock behind jobs that wait on it.
+
+`JobSystem::TakeJobDurationStats()` returns the longest worker job since the last call, its label, and how many ran past 100 ms, then resets them. A job that waits inside its body is timed with the wait, so a long number points at a job to slice into shorter ones. The model texture load logs it after each prefetch.
 
 ## The background pool
 
