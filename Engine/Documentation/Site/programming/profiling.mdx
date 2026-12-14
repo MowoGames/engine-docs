@@ -20,7 +20,7 @@ sources:
   - Engine/Source/Core/Core/Api/Core/TraceQuery.h
   - Engine/Source/Core/Core/Api/Core/AllocationTrace.h
   - Engine/Source/Core/Core/Api/Core/TraceViewModel.h
-verifiedAt: 49abb39b42
+verifiedAt: 53c5970e69
 ---
 
 The profiling tools work the same in the editor, a development game and a dedicated server. There is no separate profiling build. Start with `stat unit` to see where a frame goes, then narrow down with counters, a capture or a trace.
@@ -54,9 +54,12 @@ Type them in the editor's Output Log console or the game console, or call `ICons
 | --- | --- |
 | `frame` | The whole loop iteration |
 | `game` | `Tick`: gameplay, systems, scene update |
-| `draw` | Everything after `Tick`: `Draw`, the overlay, submission and present |
-| `rhi` | Frame setup before `Tick` |
-| `gpu` | GPU time of the last resolved frame; `n/a` when the backend has no timers |
+| `draw` | The render thread's busy time, as in Unreal's `stat unit`: its commands minus the time spent waiting on the swapchain and the present (the GPU and vsync), not wall time |
+| `rhit` | The RHI thread's busy time, present wait excluded |
+| `gpu` | The GPU frame time of the last resolved frame: first timestamp to last across the graphics and async-compute queues, idle gaps included; `n/a` when the backend has no timers |
+| `draws`, `tris` | The primary view's draw and triangle counts, taken at the end of its last finished scene frame (GPU-driven meshlet draws included) |
+
+The viewport's stat block and the editor's status bar read the same numbers, so the three agree. A render thread that is blocked inside a pass (a readback that waits on the GPU) still counts as busy; when `gpu` is close to `frame`, the frame is GPU bound whatever `draw` says.
 
 `stat.FrameStats <N>` logs averaged CPU stage times and the GPU frame time every N frames, without the overlay.
 
@@ -66,17 +69,18 @@ Stat groups are declared in `Core/EngineStats.h`: `Game`, `Render`, `RHI`, `Phys
 
 ```cpp
 #include "Core/EngineStats.h"
+#include "Core/Profiler.h"
 
 MOWO_DEFINE_LOCAL_CYCLE_STAT(SpawnWave, AI);
 
 void SpawnWave() {
-	MOWO_SCOPE_CYCLE_COUNTER(SpawnWave);
+	MOWO_PROFILE_STAT("AI.SpawnWave", SpawnWave);
 }
 ```
 
 To share a counter between files, declare it in a header with `MOWO_DECLARE_CYCLE_STAT(MYGAME_API, TickAI, AI)` and define it in one `.cpp` with `MOWO_DEFINE_CYCLE_STAT_API(MYGAME_API, TickAI, AI)`. A scope records inclusive time, self time and a call count, per thread. With its group disabled a scope costs one atomic load.
 
-`MOWO_PROFILE_SCOPE("Name")` marks a profiler zone instead; zones feed Tracy, the CSV profile, the editor's Profiler panel and traces.
+`MOWO_PROFILE_STAT` is the one way to open a counter's scope: it also opens the profiler zone, so a stat is always on the same timeline as Tracy, the CSV profile, the editor's Profiler panel and traces. The counter runs whether or not the profiler records. `MOWO_PROFILE_SCOPE("Name")` marks a zone with no stat.
 
 ## Per-zone CSV capture
 
@@ -86,7 +90,7 @@ The capture turns on the profiler, which takes a lock per scope and changes thre
 
 ## Tracy
 
-Tracy is compiled in by default in `dev` and `profile` builds on Windows and macOS, idle until a viewer connects. Elsewhere it is opt-in with `-o MOWO_ENABLE_TRACY=true`, and `=false` turns the default off. Run `tracy-profiler` on the same machine and connect to the running game or editor. The client listens on loopback only, so it opens no port to the network and the viewer must run locally.
+Tracy is compiled in by default in `dev` and `profile` builds on Windows and macOS, idle until a viewer connects. Elsewhere it is opt-in with `-o MOWO_ENABLE_TRACY=true`, and `=false` turns the default off. Run `tracy-profiler` 0.15 (the engine embeds the 0.15.0 client, and Tracy only guarantees a matching viewer and client) on the same machine and connect to the running game or editor. The client listens on loopback only, so it opens no port to the network and the viewer must run locally.
 
 On Direct3D 12 and Vulkan the GPU zones sit where the GPU ran them, not at the CPU's frame begin: the timers read the device's calibrated clock pair and walk back to the frame's first timestamp, so a deep frame queue no longer shifts every GPU zone by the frames in flight. Other backends place them at the CPU frame begin.
 
@@ -280,7 +284,7 @@ The editor's Profiler panel keeps a ring of recent frames you can scrub after a 
 
 **Process commit is not heap.** The OS charges a process's commit for its heap and for the GPU memory its driver backs with system pages, so a task manager's number can be several gigabytes above what `stat memory` counts. `--metrics=<file>` records the split under `memory`: `commitMB` and `peakCommitMB` (what the OS charges), `workingSetMB`, `heapReport` (the allocator's own books: reserved, committed and purged bytes, segments and threads), `gpuRegisteredMB` with `gpuMB` per category (the same categories as the Memory Viewer), `staging` (every upload and readback allocation by name, with its count and size) and `deferredDeletePending` (GPU releases still waiting for their frame). A cold load that settles far above a warm one shows up here as a category that did not come back down.
 
-`stat memory` reads the memory tracker. Every configuration but release compiles it in, and it is off until you run with `-memtrack` (or set `mowo.MemTrack 1` in the console, which takes effect within two seconds). On, it shows live bytes, peak and allocation counts per tag, in `stat memory`, the editor's Profiler and the tag report logged at shutdown (`memory.report N` also logs it every N seconds). Tag your own allocations with `MOWO_LLM_SCOPE(tag)`; the engine tags the CPU side of Vulkan and D3D12 buffers and images `RHI`.
+`stat memory` reads the memory tracker. Every configuration but release and profile compiles it in, and it is off until you run with `-memtrack` (or set `mowo.MemTrack 1` in the console, which takes effect within two seconds). On, it shows live bytes, peak and allocation counts per tag, in `stat memory`, the editor's Profiler and the tag report logged at shutdown (`memory.report N` also logs it every N seconds). Tag your own allocations with `MOWO_LLM_SCOPE(tag)`; the engine tags the CPU side of Vulkan and D3D12 buffers and images `RHI`.
 
 What it costs: off, every block carries a 16-byte header and a scope is one flag read. On, each allocation also updates a few atomic counters, and `MOWO_LLM_SCOPE` pushes onto a per-thread stack. Only blocks allocated while it is on are counted, so switch it on at startup for a complete picture. A release build has no tracker unless it was built with `mbt build --memtrack`.
 

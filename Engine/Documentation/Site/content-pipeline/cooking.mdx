@@ -6,7 +6,7 @@ order: 16
 sources:
   - Engine/Source/Assets/AssetFormats/Api/AssetFormats/AssetPackageCook.h
   - Engine/Source/Gameplay/AssetSystem/Api/AssetSystem/PrimaryAssetManager.h
-verifiedAt: d6595b8426
+verifiedAt: c1d732322a
 ---
 
 Cooking turns a project's `Assets/` folder into the bytes a shipped game reads. Asset packages are built for the target, text MDF becomes binary MDF, loose source textures, meshes and audio become `.mtex`, `.mmodel` and `.maudio`, and everything is packed into `.meaf` [archives](/docs/content-pipeline/archives/). `mbt package` runs the same cook as part of building a release; see [Shipping](/docs/shipping/).
@@ -29,7 +29,7 @@ The cook runs native tools from the engine build: `MowoGame` (validation, packag
 
 ## What happens during a cook
 
-<Flow steps={["Validate assets", "Resolve cook rules", "Cook per asset", "Cook packages", "Write the asset registry", "Pack .meaf", "Split into chunks"]} highlight={3} caption="Each stage can fail the cook. Chunking runs only when Config/Chunks.ini exists." />
+<Flow steps={["Validate assets", "Resolve cook rules", "Cook per asset", "Cook packages", "Write the asset registry", "Hide reflected names", "Pack .meaf", "Split into chunks"]} highlight={3} caption="Each stage can fail the cook. Chunking runs only when Config/Chunks.ini exists." />
 
 <Steps>
 <Step title="Validate">
@@ -46,6 +46,9 @@ Binary asset packages are cooked in a staging folder by `MowoGame --cook-package
 </Step>
 <Step title="Write the asset registry">
 `MowoGame --cook-deps --cooked-registry` reads the finished staging folder and writes `AssetRegistry.mdfb`, which the archive carries so references by id resolve when it runs on its own. It lists only what the archive holds, and it does not need the editor's index: a machine that never opened the editor writes the same file. The cook fails when it cannot be written, so it needs a dev or debug `MowoGame` build even with `--raw-assets`.
+</Step>
+<Step title="Hide reflected names">
+A release or profile player keeps the names of reflected classes, properties, enumerators and functions only as hashes, so `mbt package` rewrites the cooked levels, actor files, prefabs and Visual Scripts the same way: with the engine's reflection tables loaded (a dev or debug `MowoGame`), every class name and every property key a class owns becomes its hash spelling, and keys that are not reflected stay as you wrote them. The data loads exactly as before, and a dev build reads the hashed form too. The cook loads your project's `Code/` modules, so your own game classes hash too (`mbt package` builds them first), and Visual Script classes hash through the scripts staged beside them; compiled Visual Script programs, `.data` assets and data tables are rewritten the same way. A name no loaded module defines stays readable. `mbt cook --for-config release` applies the same rewrite to a cook you package yourself (also with `--scenes`), as `package-android`, `package-web` and `package-ios` do on their own.
 </Step>
 <Step title="Pack">
 `MeafBuilder` packs the staged tree into the archive. Every key is prefixed with `Assets/`, or `Features/<Name>/` or `Kits/<Name>/` for an enabled Feature or Kit's content, so keys read exactly like the paths levels store.
@@ -195,6 +198,38 @@ By default a reference that resolves to nothing only warns, so a project in prog
 ```bash
 ./mbt.cmd cook --strict-refs
 ```
+
+## Cook on the fly
+
+During development a device or a second machine can run the project with no cook and no archive. Start the cook server in the project folder:
+
+```bash
+./mbt.cmd cook-server
+```
+
+Then start the game with the server's address:
+
+```bash
+MowoGame --cook-server=127.0.0.1:8381
+```
+
+The game mounts the server's `Assets/` above its archives. Each file is cooked the first time the game opens it, with the same cookers `mbt cook` uses (MDF to binary, audio, textures and meshes through `MowoGame`), kept under `.Mowo/Intermediate/CookedAssets/OnTheFly/` and served again until the source or its sidecar changes. A key the server does not have falls through to the game's own content.
+
+| Option | Meaning |
+|---|---|
+| `--port` | TCP port, 8381 by default (0 picks a free one) |
+| `--bind` | Address to listen on. Loopback by default; `0.0.0.0` serves the network |
+| `--token` | Shared secret the game passes as `--cook-token=<secret>`. Required when `--bind` is not loopback. It is never sent: it keys the encrypted connection |
+| `--allow-plaintext` | Also accept a game without the encrypted channel (an older build). Off by default |
+
+A few limits to know:
+
+- The address is an IP address, not a host name.
+- The connection is encrypted and authenticated by the token: the game and the server run an X25519 key exchange whose keys also depend on the token, then every request and every cooked file travels as XChaCha20-Poly1305 records, so neither the assets nor the token are readable on the network and a peer without the token cannot connect. A server started with no token (loopback only) still encrypts, but cannot tell who is talking; give it a token whenever the machine is shared. A server started with `--allow-plaintext` and a game started with `--cook-plaintext` skip all of this, for a build that predates the channel.
+- The server serves only `Assets/`, never a hidden folder, a path that leaves it or an import sidecar.
+- Release and profile builds ignore `--cook-server`: a shipped game reads its signed archives and nothing from a socket.
+- A cooked file is reused while it is newer than its source, its sidecar and every asset a text asset (material, scene, prefab) names, transitively: edit a texture and the material that uses it is cooked again on its next request. The server also tracks every key it served, and a running game asks it every half second what went stale (a `Poll` request, after the token check like every other); the files named are dropped from the game's cache and the VFS's, so an edit reaches a running game without a restart. A server that predates `Poll` is served as before, without change notices.
+- Textures and meshes need a `MowoGame` build (`mbt build -c dev -t MowoGame`) on the server's machine.
 
 ## Split the archive into chunks
 

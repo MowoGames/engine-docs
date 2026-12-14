@@ -18,7 +18,7 @@ sources:
   - Engine/Source/Core/Core/Api/Core/TObjectPtr.h
   - Engine/Source/Gameplay/Game/Api/Streaming/TextureStreamer.h
   - Engine/Source/RHI/RHI/Api/RHI/GpuUploadQueue.h
-verifiedAt: df1cfd44c1
+verifiedAt: 1838e24d74
 ---
 
 The asset system loads, caches and tracks every asset a game uses: levels, prefabs, materials, meshes, textures, audio, UI and data. Assets are identified by id and addressed by project-relative path, they load in two phases (CPU, then GPU), and the asset manager evicts what nothing uses when memory runs short.
@@ -129,12 +129,13 @@ Both are in **Project Settings > Engine > Content & Import** under **LEVEL STREA
 Every asset loads in two phases <Source symbol="Asset" />:
 
 1. **`Load()`** reads and decodes the CPU-side data. It runs on worker threads and creates no GPU objects. For a mesh this is the heavy part: decoding, LODs, meshlets and texture payloads.
-2. **`CreateGPU()`** creates GPU resources on the main thread. The asset manager drains these uploads in `Update()`, a limited number per frame, so a burst of loads finishing together does not hitch one frame.
+2. **`CreateGPU()`** creates GPU resources on the main thread. The asset manager drains these uploads in `Update()`, a limited number per frame and a limited number of bytes, so a burst of loads finishing together does not hitch one frame. A large texture uploads its coarse tail first and draws at once; the finer levels follow in later frames, nearest the camera first. A big model builds across frames the same way, and while the video memory budget is nearly spent only one upload lands per frame.
 
 | Cvar | Default | Meaning |
 |---|---|---|
 | `asset.UploadsPerFrame` | `8` | GPU uploads drained per frame. `0` or less is unbounded. |
 | `asset.UploadMBPerFrame` | `32` | Megabytes of GPU uploads per frame. The first upload of a frame always goes, so an asset larger than the budget is never starved. |
+| `asset.GpuWorkPerFrame` | `24` | Meshes and materials one large model builds per frame. `0` or less builds it in one go. |
 
 ### One upload budget per frame
 
@@ -157,7 +158,7 @@ In the editor's background import an upload may leave an asset ready at reduced 
 
 ## Memory and eviction
 
-The manager keeps resident assets under a memory budget <Source symbol="AssetManager::SetMemoryBudget" />. Over budget, it unloads the least recently used assets that are not pinned and that nothing else references. `asset.MemoryBudgetMB` sets the budget; `0` keeps the current one (4 GB out of the box). The editor and the game set it at startup from the GPU's dedicated memory unless config or the command line set it. `PinAsset(id, true)` keeps an asset resident whatever the budget.
+The manager keeps resident assets under a memory budget <Source symbol="AssetManager::SetMemoryBudget" />. Over budget, it unloads the least recently used assets that are not pinned and that nothing else references. `asset.MemoryBudgetMB` sets the budget; `0` keeps the current one (4 GB out of the box). The editor and the game set it at startup from the GPU's dedicated memory unless config or the command line set it: 63 % of the card (512 to 8192 MB), a share the texture and mesh streaming pools are sized to fit inside. An asset used in the last 120 frames is never evicted: a load that just finished waits that long for the code that asked for it to take it. When everything resident is in use, the manager evicts nothing and logs once a minute that the assets in use exceed the budget. `PinAsset(id, true)` keeps an asset resident whatever the budget.
 
 In the editor, closing a level or an asset editor releases the assets no open document still uses, a few frames later. This never happens during Play.
 

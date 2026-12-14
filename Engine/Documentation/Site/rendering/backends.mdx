@@ -8,11 +8,12 @@ sources:
   - Engine/Source/RHI/RHI/Api/RHI/RendererTypes.h
   - Engine/Source/RHI/RHI/Api/RHI/RhiFeatures.h
   - Engine/Source/RHI/RHI/Api/RHI/ShaderPlatform.h
+  - Engine/Source/RHI/RHI/Api/RHI/RtDenoiser.h
   - Engine/Source/RHI/RHI/Api/RHI/GraphicsApiChoice.h
   - Engine/Source/RHI/RHI/Api/RHI/RenderPassAttachments.h
   - Engine/Source/RHI/RHI/Api/RHI/GpuLifecycle.h
   - Engine/Source/Gameplay/Game/Api/Game/MRenderingStatics.h
-verifiedAt: d6595b8426
+verifiedAt: 788bf7aefd
 ---
 
 Mowo has four rendering backends behind one RHI: <Fact id="rhiBackends" />. A fifth, WebGPU for the browser, is in development. The renderer, Global Illumination, the editor and the tests run the same code on each. What changes between them is the feature ceiling, and which one starts by default on each platform.
@@ -145,20 +146,25 @@ This is the API ceiling from `FRHIApiCeiling`. A specific GPU can support less.
 |---|---|---|---|---|
 | Ray query (inline ray tracing) | Yes | Yes | Yes | No |
 | Ray-tracing pipelines and shader binding table | Yes | Yes | No | No |
-| Mesh shaders (meshlet path) | Yes | Yes | Experimental, off by default (`r.Metal.MeshShaders`) | No |
+| Mesh shaders (meshlet path) | Yes | Yes | Experimental, on when the shader archive carries the Metal Shader Converter blobs (`r.Metal.MeshShaders`) | No |
 | Bindless resources | Yes | Yes | API allows it; reported off today | No |
-| 64-bit shader integers | Yes | Yes | API allows it; reported off today | No |
+| 64-bit shader integers | Yes | Yes | Yes on Metal 3 GPUs (`r.Metal.ShaderInt64`) | No |
 | Async compute queue | Yes | Yes | Yes | No |
-| Vendor upscalers | DLSS, FSR, XeSS | DLSS, FSR, XeSS | MetalFX | DLSS, XeSS |
-| Low latency | Reflex, Anti-Lag 2, XeLL | Reflex | None | Reflex |
+| Vendor upscalers | DLSS, FSR, XeSS | DLSS, FSR, XeSS | MetalFX | DLSS, XeSS (FSR 1 only, as Spatial) |
+| Low latency | Reflex, Anti-Lag 2, XeLL | Reflex, Anti-Lag 2 | None | Reflex, Anti-Lag 2 |
 | Frame generation <Status /> | FSR3, DLSS-G, XeSS-FG | FSR3, DLSS-G | MetalFX | No |
 
 Notes on the table:
 
 - Metal traces through `intersection_query`, so it has ray query but no ray-tracing pipeline objects. A feature that needs a shader binding table checks `SupportsRayTracingPipeline`, which is true only for Vulkan and D3D12.
-- Metal reports bindless and 64-bit shader integers as unavailable (). These are engine gaps, not API limits.
-- On D3D11, XeSS uses its native D3D11 path and DLSS and Reflex go through Streamline. FSR and every frame-generation backend need D3D12 or Vulkan ().
+- Metal's mesh stages go through the Metal Shader Converter, whose shaders have no pointers, so a skinned meshlet reads its skinned vertices and refit bounds through a raw-buffer slot table (the same scheme as D3D12) instead of the device addresses the compute kernels take. Mac-unverified.
+- Async compute on Metal is a third queue ordered by two events, one per direction, so the global illumination lane and the render graph's async passes can read what the graphics queue wrote earlier in the frame. The graphics command buffer signals in place, so Metal needs no command-buffer split. Mac-unverified.
+- A device without mesh shaders (Metal by default, a Vulkan device without `VK_EXT_mesh_shader`) still gets the meshlet path: compute culls the clusters and draws them through the vertex-pulled indirect path, and sub-pixel clusters go to the compute software rasterizer when the device reports compute and 64-bit shader integers. Both are Mac-unverified, and the automatic quality tier no longer caps such a device at High for lacking mesh shaders.
+- Metal reports bindless as unavailable (). That is an engine gap, not an API limit. It reports 64-bit shader integers on Metal 3 family GPUs (Apple7 and newer, Mac2), which turns on the path tracer, ray-traced reflections, ReSTIR GI and the material virtual texture; 64-bit buffer atomics have no Metal lowering, so the shaders that need them stay off. Mac-unverified.
+- Metal also reports dual-source blending (thin glass skips the scene-copy compose, as on D3D12 and Vulkan), hardware video decode through VideoToolbox, host image copy and the GPU upload heap on unified memory, and pipeline binaries when the `MTLBinaryArchive` cache is available. File streaming and GPU loads go through Metal IO (`FMetalAsyncGpuLoader`, reported as fast resource loading; compressed ranges keep the CPU decode, since Metal IO has neither GDeflate nor zstd). `r.Metal.PresentWait` holds a frame until the present `r.Metal.MaxFrameLatency` back has reached the display, from the drawable's presented handler (off by default, main window only, not with frame generation). Rasterization-rate maps are a separable warped-viewport model (one rate per screen column zone and row zone, the render target shrinks) that a per-tile rate image cannot drive, so variable-rate shading of the G-buffer stays D3D12 and Vulkan. `r.Metal.RasterizationRate=1` reports `SupportsRasterizationRateMap` and enables `FMetalRasterizationRate`, which builds a map from a profile (`FRasterRatePlanner`: projected from a tile rate image, or a foveated falloff), attaches it to a render pass and expands the physical target back to screen space with a compute kernel that decodes through the map; a colour-only pass can use it today. The G-buffer does not: its depth attachment cannot be expanded by a compute copy (it needs a render pass that writes depth), so `r.VRS` ignores the bit. `r.Metal.Atomic64Image=1` reports `SupportsAtomic64Image` on an Apple9 GPU with MSL 3.1 (macOS 14, iOS 17); no engine shader reads it, because the visibility and point rasterisers use 64-bit buffer atomics (`r.Metal.Int64Atomics`). Metal 4 tensors and flexible pipeline state have no shader or renderer consumer and are reported off. All of it is Mac-unverified: the `metal-rate-map-test` and `metal-atomic64-image-test` rows prove it on a device.
+- On D3D11, XeSS uses its native D3D11 path and DLSS and Reflex go through Streamline. The only FSR on D3D11 is FSR 1 (the Spatial upscaler, shader-only); FSR 2 and later and every frame-generation backend need D3D12 or Vulkan ().
 - XeSS frame generation only exists as a DXGI proxy swapchain, so it can never run on Vulkan.
+- On Windows, FSR on Vulkan is the same FSR SDK 2.4.0 as on D3D12: FSR 4.1 upscaling where the GPU supports it and the 4.0 frame-generation swapchain. On Linux, Vulkan keeps FSR 3.1 and its frame generation from SDK 1.1.4, since AMD publishes no 2.4.0 Linux library. The FSR 4 upscaler and frame-generation 4 on Vulkan are not verified on hardware.
 - The D3D12 async-compute lane is on by default; `r.D3D12.AsyncCompute 0` records every async candidate on the direct queue instead.
 - Frame generation is written for every listed backend but has not been verified on hardware. Treat it as in development.
 - WebGPU <Status />, the browser's API, has D3D11's column: no ray tracing, mesh shaders, bindless, 64-bit integers, async compute, vendor upscalers, low latency or frame generation. On a desktop it runs through Dawn as a testing backend (`-webgpu`), present only in an engine built with Dawn; the web player renders the test project's main scene in Chrome, but is not finished; see [Ship to the web](/docs/shipping/web-platform/).
@@ -180,8 +186,15 @@ Shaders are written once in HLSL and compiled per API. Three device features cha
 | Wave (subgroup) operations: one atomic per wave instead of one per lane | `WAVE_OPS` | `WaveOps` | `r.Shader.WaveOps 0` |
 | Native 16-bit shader math | `FP16`, compiled with 16-bit types | `Float16` | `r.Shader.Float16 0` |
 | Shader model 6.7 compute | `cs_6_7` blob | `ShaderModel` of 67 or more on Direct3D 12 | none; the shader is skipped on older devices |
+| Shader model 6.10 | `SM610`, compiled at 6.10 for Direct3D 12 only; the screen-probe integrate pass counts its rays with wave sums and the group wave index instead of shared atomics | `SupportsShaderModel610` | none; the base variant runs elsewhere |
 
 `FShaderPlatform::WaveOpsPermutation` and `FShaderPlatform::Float16Permutation` return the permutation a pass asks for (empty when the device or the variable says no). Direct3D 11 compiles through FXC at shader model 5 and has neither, so it always runs the base variant. The foliage instance cull is the first engine pass on `WAVE_OPS`: it appends its survivors with one atomic per wave and gives the same instance list as the lane-atomic version.
+
+### AMD FidelityFX ray-tracing providers
+
+On Direct3D 12 the AMD FidelityFX denoiser and neural radiance cache can stand behind the engine's ray-traced denoising and its Global Illumination radiance cache. Both load through the FidelityFX loader and need their DLL beside it (`amd_fidelityfx_denoiser_dx12.dll`, `amd_fidelityfx_radiancecache_dx12.dll`); a game package carries them only when its project opts in (see Package a game). `r.RT.Denoiser` and `r.GI.RadianceCache.Provider` choose between the engine's own (0, the default) and AMD's (1); the Ray Tracing Providers page of Project Settings lists both. The device reports `SupportsFidelityFxDenoiser` and `SupportsFidelityFxRadianceCache` in `RendererCapabilities`, and `FRtProviders::ResolveDenoiser` falls back to the engine's own on Vulkan, Metal, Direct3D 11 and any device where the DLL is absent or refuses the query, with the reason in `ERtProviderReason`.
+
+With `r.RT.Denoiser 1` the renderer denoises the reflection signal with the provider: SSR_Temporal writes the raw trace (as it does when DLSS Ray Reconstruction owns the frame), SSR_SpatialFilter converts the engine's targets into the guide buffers the SDK documents (signed linear depth, motion as previous minus current UV, an octahedral normal with roughness, the split-sum specular albedo the DLSS guides carry), hands the radiance in physical units with the reflected ray's hit distance to the provider, and merges its output back with the trace confidence, so Reflection_Resolve reads the result as it reads the engine's own filter. A frame the provider refuses, or any frame while DLSS Ray Reconstruction or MetalFX denoises the resolve, keeps the engine's filter, and a context that faults stays off until the cvar changes. Ambient occlusion, the ray-traced sun shadow and diffuse Global Illumination run through it the same way, each in the place of the engine's temporal stage with its own context ([Ray tracing: AMD FidelityFX denoiser](/docs/rendering/ray-tracing/#amd-fidelityfx-denoiser)). The radiance cache works on the world probe rays instead: with `r.GI.RadianceCache.Provider 1` it trains on their hits and answers them before the probes integrate (see Global Illumination).
 
 ### Vulkan 1.4
 
@@ -192,6 +205,8 @@ The instance asks for Vulkan 1.4 when the loader offers it and reports the negot
 On a device that reports enhanced barriers the renderer records image transitions as enhanced barriers: each names the pipeline stages it waits on and releases, the access it makes visible and the exact texture layout, instead of draining the pipe the way a legacy resource barrier does. Images placed over aliased memory and the copy queue keep legacy barriers. The async-compute lane (`r.D3D12.AsyncCompute`, on by default) works beside them: the lane keeps legacy barriers on its own queue, and the graphics queue returns every resource the lane uses to the shared layout that both queue types accept before the lane starts, so a render target or depth layout never crosses between queues. `r.D3D12.EnhancedBarriers 0` returns every image to legacy barriers.
 
 CPU-written dynamic buffers (uniform, dynamic vertex and dynamic index) go to the GPU upload heap on a device with resizable BAR, so the GPU reads them from video memory; `r.D3D12.GpuUploadHeap 0` puts them back in system memory.
+
+Vulkan does the same on a resizable-BAR device: the same three kinds of buffer are allocated in host-visible device-local memory, and `r.Vulkan.DeviceLocalUploads 0` puts them back in system memory. When the driver cannot map the device-local type for a buffer (the BAR heap is full), that buffer is made in system memory.
 
 ### Attachments that never leave the pass
 
@@ -225,14 +240,22 @@ A few variables tune one backend. They are listed with the rest at [Console vari
 | `r.D3D12.EnhancedBarriers` | 1 | Record image transitions with enhanced barriers where the device reports them. 0 uses legacy resource barriers. |
 | `r.D3D12.Residency.Evict` | 0 | Page out streaming textures the streaming system has marked idle, once the card is over about 90% of its video memory budget. Experimental. |
 | `r.D3D12.Residency.EvictAfterSeconds` | 10 | How long a streaming texture must stay idle before it can be paged out. |
-| `r.RHI.KickAfterPasses` | 0 | Submit the frame's GPU work in pieces, once this many render-graph passes have run since the last submit, so the GPU starts earlier. 0 submits once per frame. Direct3D 12 and Vulkan. |
+| `r.Vulkan.PresentWait` | 1 | Throttle Vulkan on `vkWaitForPresentKHR` (the device needs `VK_KHR_present_id` and `VK_KHR_present_wait`), the counterpart of the D3D12 frame-latency waitable. Off for an immediate present mode and under a frame-generation or Streamline proxy swapchain. |
+| `r.Vulkan.MaxFrameLatency` | 2 | Presents Vulkan may queue ahead of the display when `r.Vulkan.PresentWait` is on. 1 is lowest latency; 0 uses the frames in flight. |
+| `r.Vulkan.Residency.Priority` | 1 | Lower the memory priority of a finished streaming texture that is out of view, so the driver pages it out before a render target (`VK_EXT_pageable_device_local_memory`). Only textures with their own memory allocation take it, and there is no eviction as with `r.D3D12.Residency.Evict`. |
+| `r.RHI.KickAfterPasses` | 40 | Submit the frame's GPU work in pieces, once this many render-graph passes have run since the last submit, so the GPU starts earlier. 0 submits once per frame. Direct3D 12 and Vulkan. |
 | `r.D3D12.GpuUploadHeap` | 1 | Place dynamic uniform, vertex and index buffers in the GPU upload heap (resizable BAR). 0 uses system memory. |
 | `r.Shader.WaveOps` | 1 | Use the wave-operation shader variants on devices that report wave operations. Read when a pipeline is created. |
 | `r.Shader.Float16` | 1 | Use the native 16-bit shader variants on devices that report them. Read when a pipeline is created. |
 | `r.D3D11.RenderThread` | 1 | Run D3D11 with the render and RHI threads. Read at startup. |
+| `r.Metal.RenderThread` | 1 | Run Metal with the render and RHI threads: the render thread records, the RHI thread submits and presents, and the next frame waits for the previous present (`t.RhiFrameLag` stays 0 on Metal). 0 keeps recording and submitting on the game thread. Read at startup. Not yet run on a Mac. |
+| `r.Metal.PresentWait` | 1 | Hold the main window's next frame until the present `r.Metal.MaxFrameLatency` back has reached the display, so the loop stays at the display's refresh instead of running ahead until the drawable pool is full. Only with vsync on and without MetalFX frame generation. A window that shows nothing stops being waited for after one 250 ms timeout. |
+| `r.Metal.MaxFrameLatency` | 2 | Presents Metal may queue ahead of the display when `r.Metal.PresentWait` is on. 1 is lowest latency; 0 uses the frames in flight. |
 | `r.LiveAPISwitch` | 0 | Let the Graphics API picker switch the backend without a restart when no holder blocks it. |
+| `r.Vulkan.DeviceLocalUploads` | 1 | Place dynamic uniform, vertex and index buffers in host-visible device-local memory (resizable BAR). 0 uses system memory. |
 | `r.Vulkan.PipelineReuse` | 1 | Share one `VkPipeline` between identical pipeline specs. |
-| `r.Metal.MeshShaders` | 0 | Report mesh-shader support on Metal. Experimental. |
+| `r.Metal.MeshShaders` | -1 | Report mesh-shader support on Metal: -1 follows the shader archive (on when it carries the converter-built mesh blobs), 0 off, 1 on. Experimental. |
+| `r.Metal.ShaderInt64` | 1 | Report 64-bit shader integers on Metal 3 family GPUs. Read at device creation. |
 | `r.Metal.MTL4` | 0 | Use the Metal 4 command model where the OS supports it. |
 | `r.GpuMarkers` | 1 | Name every GPU scope for PIX, RenderDoc, Nsight or Xcode captures. |
 

@@ -10,7 +10,7 @@ sources:
   - Engine/Source/RHI/RHI/Api/RHI/BlasCompaction.h
   - Engine/Source/RHI/RHI/Api/RHI/ProjectRenderFeatures.h
   - Engine/Source/RHI/RHI/Api/RHI/RayTracingCapability.h
-verifiedAt: d3a727bfe3
+verifiedAt: 788bf7aefd
 ---
 
 Mowo uses hardware ray tracing to improve four real-time effects: reflections, ambient occlusion, sun shadows and the Global Illumination gather. MegaLights also traces its shadow rays against the same scene. Every one is optional: when the device has no ray query, or the ray-tracing scene is not ready, each falls back to its raster or screen-space version for that frame. A progressive path tracer uses the same scene as a reference.
@@ -91,11 +91,8 @@ Ray-traced reflections share the screen-space reflections' inputs, output and de
 | `r.RTReflections.HitLighting` | 1 | How a hit is shaded: 0 flat per-instance data, 1 the Global Illumination radiance cache with a near-hit blend |
 | `r.RTReflections.Pipeline` | -1 | Trace through a ray-tracing pipeline with per-material hit shaders instead of inline ray query. -1 (auto) uses the pipeline wherever `r.RTReflections` and `r.Reflections.Continuation` are on and the device has ray-tracing pipelines (D3D12 and Vulkan); 0 forces the inline query, 1 forces the pipeline. Read once when the graph is built. |
 | `r.RTReflections.SecondBounce` | 1 | With the pipeline, a smooth metal hit traces one more reflection ray |
-| `r.RTReflections.HitShading` | 1 | With the pipeline, shade a hit from its real material, real lights and the hash radiance cache (below); 0 keeps the earlier flat shading |
-| `r.RTReflections.HashCache` | 1 | The world hash radiance cache behind the hit's indirect light |
-| `r.RTReflections.HashCache.FeedRate` | 8 | One in this many reflection hits adds a bounce to the cache each frame |
+| `r.RTReflections.HitShading` | 1 | With the pipeline, shade a hit from its real material, real lights and the Global Illumination caches (below); 0 keeps the earlier flat shading |
 | `r.WorldLightGrid` | 0 | Shade a hit from the lights near its world position, including lamps outside the view frustum, instead of the frustum-culled cluster list |
-| `r.RTReflections.HashCache.Decay` | 0.92 | Per-frame survival of a cache cell's samples |
 | `r.RT.HitTextures` | 1 | Make each opaque instance's albedo, normal and metallic-roughness maps reachable from a ray-traced hit |
 | `r.RTReflections.HitReservoir` | 1 | Local lights beyond the two strongest stream through one reservoir |
 | `r.RTReflections.Checkerboard` | -1 | Trace half the pixels per frame with alternating parity. -1 (auto) turns it on at a render height of 1440 or more; 0 off, 1 on |
@@ -106,7 +103,7 @@ Through the pipeline path a reflected hit is shaded in three layers instead of a
 
 - **Material.** The texture's albedo is read at a mip chosen by a ray cone: the cone starts as the camera pixel's footprint, widens with the surface's roughness and curvature and with distance, and so a far brick wall reflects filtered instead of shimmering. The material's albedo, normal and metallic-roughness maps are sampled at the hit, each at its own mip: albedo times the material's base colour, roughness from the map's green channel and metalness from its blue, and the normal map applied in the frame built from the mesh's vertex tangents (a mesh without tangents keeps its vertex normal). Emission comes from the instance's record. Each distinct material takes up to three slots in the bindless texture table; `r.RT.HitTextures 0` skips them and shades from the flat colour and scalars instead.
 - **Direct light.** The sun and the two strongest local lights at the hit (by unshadowed contribution) each trace a shadow ray; every other local light streams through one weighted reservoir and costs one more ray in total, so a many-light scene costs the same per hit. Only lights that survived the view-frustum cull take part, IES profiles are honoured, and cookies and light functions are not sampled in a reflection.
-- **Indirect light.** A world-space hash cache holds the diffuse light a hit receives. It has 2^18 cells, 0.25 m near the camera and doubling in size past 12.5 m, one cell for each signed normal axis so the two sides of a wall never mix. Each cell stores the accumulated bounced radiance, the direct light and its **sky openness**, the share of feeding rays that escaped to the sky, so a reflected interior does not receive the sky's ambient. One reflection hit in `FeedRate` adds a cosine-sampled bounce per frame and cells decay over a few frames. Where the ray cone spans four cells or more the hit reads the cache alone and traces no shadow ray. The hash cache is the last layer. A hit first reads the mesh-card surface cache (one card per face, so the two sides of a thin wall never share a value), then the near cascade's six-face voxel radiance, which weighs each face by how directly it looks back at the ray; only a hit neither covers takes the hash cache, and the single-valued 0.25 m voxel cascades fill whatever weight those layers leave.
+- **Indirect light.** A hit reads the same world caches the diffuse Global Illumination reads, so a reflection and the surface it shows agree about the bounce: the mesh-card surface cache first (one card per face, so the two sides of a thin wall never share a value), then the world radiance under it, with the sky's irradiance where neither reaches.
 
 The inline path (Metal, D3D11, or `r.RTReflections.Pipeline 0`) keeps the earlier flat shading. With the checkerboard the untraced half is rebuilt in the reflection temporal pass from the reprojected history and the traced neighbours; it is off while DLSS Ray Reconstruction replaces the engine's denoisers.
 
@@ -129,6 +126,23 @@ These are covered on their own pages:
 - [Shadows: ray-traced sun shadows](/docs/rendering/shadows/#ray-traced-sun-shadows)
 - [Shadows: ray-traced shadows for local lights](/docs/rendering/shadows/#ray-traced-shadows-for-local-lights)
 - [Global Illumination: hardware ray-traced gather](/docs/rendering/global-illumination/#hardware-ray-traced-gather)
+
+## AMD FidelityFX denoiser
+
+On Direct3D 12 with `amd_fidelityfx_denoiser_dx12.dll` beside the executable, `r.RT.Denoiser 1` swaps the engine's temporal and spatial stages for AMD's FidelityFX Denoiser on four signals: reflections, ray-traced ambient occlusion, ray-traced sun shadows and diffuse Global Illumination. Every other device, and every signal on a frame the provider refuses, keeps the engine's own stage; DLSS Ray Reconstruction and MetalFX keep the frame when they denoise it. Each signal has its own denoiser context, because the SDK keeps the temporal history inside the context and the signals meet the frame at different points. A context that faults or cannot be created turns that signal back to the engine's filter until `r.RT.Denoiser` changes, and the log says so.
+
+Every signal gets the same guides, converted from the engine's targets: signed linear depth, motion as previous minus current UV, an octahedral normal with roughness, and where the SDK asks for them the diffuse and specular albedo the DLSS Ray Reconstruction guides carry. The signals differ in what they hand over:
+
+| Signal | Where it replaces the engine | What the denoiser reads | What the engine feeds it |
+|---|---|---|---|
+| Reflections | the reflection spatial filter | radiance in physical units and the reflected ray's hit distance | the trace, with its confidence merged back afterwards |
+| Ambient occlusion | the RTAO temporal blend | R = AO in 0 to 1 | the blurred trace, which is full resolution whatever `r.AO.Divisor` is |
+| Sun shadow | the sun-shadow temporal and spatial passes | R = one ray's hit distance, 65504 for a ray that escaped; the sun's direction, emission and angular radius | the cone average, drawn per pixel and frame as one ray whose chance of escaping is the visibility |
+| Diffuse Global Illumination | the Global Illumination temporal, a-trous and filtering composite | indirect radiance, divided by the diffuse albedo inside the denoiser, and a hit distance | the gathered field, which the composite then adds 1:1 |
+
+Two inputs are stand-ins, because the engine's passes do not keep them. The sun trace averages several cone rays, so it has no blocker distance: an occluded draw reports 5 m, which sets the penumbra width the denoiser reconstructs (2 × distance × tan of half the sun's angle). The gathered diffuse light has no ray length either, and the denoiser reads 10 m for it. Both are constants in `SceneRendererRtProviders.cpp`. A signal's engine history restarts when the engine takes the signal back.
+
+The AMD neural radiance cache is not part of this. `r.GI.RadianceCache.Provider 1` puts it behind the Global Illumination world probe rays instead, where it trains on their hits and answers them (see Global Illumination).
 
 ## Turn on ray tracing for your project
 
@@ -179,6 +193,7 @@ Use **Project Settings > Engine > Path Tracer** or the cvars below.
 | `r.PathTracer.MaxSamples` | 4096 | Samples per pixel after which the converged image is held; 0 never stops |
 | `r.PathTracer.MaxBounces` | 8 | Bounces per path, 1 to 32 |
 | `r.PathTracer.Denoise` | 1 | Edge-aware denoiser over the accumulation; 0 shows the raw reference |
+| `r.PathTracer.Denoiser` | 1 | 1 filters the accumulation with Intel Open Image Denoise on the CPU: the radiance is divided by the first-hit albedo, filtered with the albedo and normal as guides, and multiplied back, so texture detail stays sharp. It runs off the render thread on a snapshot, and the denoised image is refreshed each time the sample count doubles and once at convergence; the edge-aware filter above shows until the first result, and whenever the library is not installed beside the editor (`mbt thirdparty --libs OpenImageDenoise` builds it). 0 uses the edge-aware filter only. Images wider than 5461 pixels keep the edge-aware filter. |
 | `r.PathTracer.FireflyClamp` | 256 | Per-sample brightness limit; 0 is unbounded. Raise it for very bright skies. |
 | `r.PathTracer.Sampler` | 1 | 1 draws the leading dimensions of each path (camera jitter, light and lobe choices) from a per-pixel Owen-scrambled Sobol sequence, so the image converges faster with less grain; 0 is the white-noise legacy reference. |
 | `r.RT.TemporalVarianceGate` | 3 | Ray-traced AO and sun shadows fade a history that sits further than this many standard deviations of its neighbourhood from the current frame, so a moved shadow edge stops trailing; 0 turns it off. |

@@ -7,6 +7,7 @@ sources:
   - Engine/Source/Assets/AssetFormats/Api/AssetFormats/AssetPackageTypes.h
   - Engine/Source/Assets/AssetFormats/Api/AssetFormats/MaudioImportSidecar.h
   - Engine/Source/Assets/AssetFormats/Api/AssetFormats/ExrDecode.h
+  - Engine/Source/Assets/AssetFormats/Api/AssetFormats/ImageCodec.h
   - Engine/Source/Platform/Filesystem/Api/Filesystem/ModelFormats.h
   - Engine/Source/Gameplay/AssetSystem/Api/AssetSystem/AssetDisplayInfo.h
   - Engine/Source/Gameplay/AssetSystem/Api/AssetSystem/TextureImportSidecar.h
@@ -16,7 +17,7 @@ sources:
   - Engine/Source/Gameplay/AssetSystem/Api/AssetSystem/ProgressiveTexture.h
   - Engine/Source/Core/Core/Api/Core/ProjectLayout.h
   - Engine/Source/Simulation/ML/Api/ML/OnnxSession.h
-verifiedAt: 19a53ecfe6
+verifiedAt: ddf1c1a43c
 ---
 
 Importing turns a file from a content tool into a project asset. The editor builds the file, from where it lies, into [asset packages](/docs/content-pipeline/asset-formats/) in the `Assets/` folder you import into: a model into mesh, skeleton, animation, texture and material packages, a texture into a `.tex`, a sound into a `.sound`. Each package records its source and the options you chose, so a reimport replays them.
@@ -30,11 +31,11 @@ Keep source files outside `Assets/`, in a `SourceArt/` folder beside it at the s
 | Kind | Extensions | Imported as |
 |---|---|---|
 | Model | `.fbx`, `.gltf`, `.glb`, `.obj` | Static Mesh (`.mesh`) or Skeletal Mesh (`.skmesh`), with `.skel`, `.anim`, `.tex` and `.mat` packages |
-| Texture | `.png`, `.jpg`, `.jpeg`, `.tga`, `.bmp`, `.hdr`, `.exr` | Texture (`.tex`) |
+| Texture | `.png`, `.jpg`, `.jpeg`, `.webp`, `.avif`, `.ktx2`, `.dds`, `.tga`, `.bmp`, `.hdr`, `.exr` | Texture (`.tex`) |
 | Scene (Feature or Kit) | `.usd`, `.usda`, `.usdc`, `.usdz`, `.abc` | Same packages as a model; enable the USD Importer or Alembic Importer Feature or Kit. See [USD](/docs/content-pipeline/importing-usd/) and [Alembic](/docs/content-pipeline/importing-alembic/) |
 | Audio | `.wav`, `.ogg`, `.mp3`, `.flac` | Sound Wave (`.sound`) |
 
-The model list comes from the file-type table. An `.exr` is decoded by the engine's own reader and treated like `.hdr`: linear, HDR group, BC6H. An `.exr` or `.hdr` whose texture group is Normal or Linear (set in its import settings, or named like `rock_normal.exr` or `rock_rough.exr`) holds data rather than light, so it is compressed like the same map saved as a PNG: BC5 for a normal map, BC7 for a mask. A normal map stored in the signed -1 to 1 range is converted to the usual 0 to 1 encoding first. Deep and multi-part EXR files are refused with a message asking for a single-part export.
+The model list comes from the file-type table. Images decode through the reference library for each format: PNG, JPEG, WebP (the first frame of an animated file), AVIF, KTX2 (including Basis Universal payloads, transcoded to RGBA) and OpenEXR. Corrupt or truncated files are refused with the decoder's reason instead of importing a partial picture. A 16-bit PNG is rounded to the nearest 8-bit level when it cooks; a file that declares a linear transfer (a PNG with gAMA 1.0, a linear AVIF or KTX2) is imported as linear even when the import settings say sRGB. `.tga`, `.bmp`, `.gif`, `.psd` and Radiance `.hdr` use stb_image. A library that is not built into your copy of the engine refuses its format by name. `.dds` is passed through block-compressed on every platform; a DDS in a layout only DirectXTex reads (uncompressed 16-bit float, 10-bit, cube or array layouts) imports on Windows only. `.tif` and `.tiff` stay with the landscape heightmap importer. An `.exr` is decoded with OpenEXR (every compression including HTJ2K, tiled and scanline, multi-part files by their first image part, half, float and uint channels) and treated like `.hdr`: linear, HDR group, BC6H. An `.exr` or `.hdr` whose texture group is Normal or Linear (set in its import settings, or named like `rock_normal.exr` or `rock_rough.exr`) holds data rather than light, so it is compressed like the same map saved as a PNG: BC5 for a normal map, BC7 for a mask. A normal map stored in the signed -1 to 1 range is converted to the usual 0 to 1 encoding first. Deep EXR files are refused with a message asking for a flattened export.
 
 ## Import a file
 
@@ -87,7 +88,7 @@ Reimporting the same source into the same folder keeps every package's id, so re
 | LOD generation | **Auto-generate** | Builds reduced levels of detail from LOD0 |
 | | **LOD count**, **LOD1 / LOD2 reduction** | Total levels including LOD0 (up to 6) and the target triangle ratio of LOD1 and LOD2 (35% and 12% by default, the same as the `r.LOD1TriangleRatio` / `r.LOD2TriangleRatio` cvars and the LOD groups). Levels past LOD2 keep shrinking by the LOD1-to-LOD2 step. |
 | | **Use authored LODs** | Meshes named `Name_LOD1`, `Name_LOD2`, ... fold into `Name` as its cooked levels instead of staying separate meshes |
-| | **Hard-edge angle** | When the source has no normals, faces meeting at more than this angle (60 degrees by default) keep a hard edge; the rest are smoothed. FBX smoothing groups and OBJ `s` groups are honoured, and glTF without normals is faceted as its specification requires. |
+| | **Hard-edge angle** | When the source has no normals, faces meeting at more than this angle (60 degrees by default) keep a hard edge; the rest are smoothed. FBX smoothing groups (each group kept apart, so a hard edge between two smooth groups stays hard) and OBJ `s` groups are honoured, and glTF without normals is faceted as its specification requires. An OBJ part where some faces name a normal and others do not is treated as having none and shaded from its geometry. |
 | | **Max bone influences** | Per-vertex influence cap (1 to 4); the strongest are kept and renormalized |
 | | **Optimize vertex order** | Reorders LOD0 for the vertex cache, overdraw and vertex fetch, as generated LODs always are |
 | | **Build meshlets** | Clusters the mesh for the mesh-shading path |
@@ -115,9 +116,15 @@ The engine target is **Y-up, right-handed, 1 unit = 1 meter**. The defaults are 
 
 A glTF `COLOR_0` attribute is dropped on import: most kits keep a dirt or wear mask there for their own shaders, and the base pass multiplies vertex colour into the albedo, which stained such pieces red. A mesh whose colours you want (a Vertex Color node in a material, painted tint) opts in with `vertex_colors=1` in its translator options (`translator_options` in the mesh sidecar's Import block).
 
+glTF files are read with the reference parser cgltf and validated first: a file with an out-of-range index or accessor is refused with the reason instead of importing garbled geometry. `KHR_mesh_quantization` and `EXT_meshopt_compression` files import, `KHR_draco_mesh_compression` files import when the Draco decoder library is built (`mbt thirdparty --libs Draco`; without it the file is refused and says so), and a texture whose image comes from `KHR_texture_basisu`, `EXT_texture_webp` or `EXT_texture_avif` resolves to that image. `KHR_lights_punctual` lights import as lights. A glTF `KHR_texture_transform` (offset, rotation, scale and a `texCoord` override) is baked into the primitive's UVs, using the first textured slot of each UV set as the reference; a material whose slots disagree about one UV set's transform keeps the first and the import reports a warning, because the material has one UV transform per set rather than one per texture. Material extensions the material model has no input for (`KHR_materials_ior`, `_specular`, `_volume`, iridescence, diffuse transmission, dispersion) are recorded and reported as import warnings, and `KHR_materials_unlit` imports as an emissive material with a black base.
+
 The glTF material extensions for emissive strength, clear coat, sheen, transmission and anisotropy carry into the generated materials. A material is marked **masked** (alpha-tested) when the source says so (glTF `alphaMode` MASK), has an opacity texture, or its base color alpha is clearly two-valued (`import.AutoCutoutAlpha`), so foliage and fences do not render as solid quads. glTF `alphaMode` BLEND imports as an alpha-blended (translucent) material whose coverage comes from the base color texture's alpha, and the glTF sampler wrap (`REPEAT`, `MIRRORED_REPEAT`, `CLAMP_TO_EDGE`) of the base color texture sets how the material's textures wrap; a texture with no sampler repeats. Materials without a declared wrap repeat their textures.
 
-A glTF that lists an extension under `extensionsRequired` the importer does not implement (Draco or meshopt compression, for example) is refused with an error naming it, instead of importing garbled geometry; re-export it without that extension.
+A glTF that lists an extension under `extensionsRequired` the importer does not implement is refused with an error naming it, instead of importing garbled geometry; re-export it without that extension.
+
+An `.obj` is read with the same reader as FBX (ufbx), so its axes, units and triangulation match. `d` and `Tr` set the material's opacity (a value under 1 makes it alpha blended), `Ns` becomes roughness when the library names no `Pr`, and the PBR extension keys (`Pr`, `Pm`, `Pe`, `Pc`, `Pcr`, `aniso` and their `map_` forms) are read. Polygons with more than three corners are triangulated by ear clipping on their best-fit plane, so a concave polygon (an L-shaped face, say) keeps its outline instead of folding; the same triangulation applies to USD and Alembic meshes.
+
+FBX in-between blend shapes import as corrective targets on top of the channel's final shape, and the weight a blend channel is saved with is applied when no animation drives it. An FBX with no normals but per-edge smoothing flags is shaded from those flags. Two nodes sharing a name (in FBX or glTF) are told apart by a `_2`, `_3` suffix in the skeleton and animation tracks. A rig with more than 256 bones is imported with a warning naming the limit, since bones past it are dropped by GPU skinning.
 
 A `.gltf` or `.obj` names other files: buffers, images and `.mtl` libraries. Keep them beside the source at their relative layout so the import resolves them.
 
@@ -142,7 +149,7 @@ The settings are stored in the `.tex` package, and the cook honors them when it 
 
 BC7 and BC6H are the slow encoders, so the editor encodes them in a fast mode when it imports a texture or builds one for the cache: a reduced mode and partition search that takes seconds on a 4K map, for a little more error than the full search. The cook (`MowoGame --cook-deps`, `--cook-packages`, `--import-asset`, and so `mbt cook` and `mbt package`) always runs the full search, so a shipped texture never carries the fast encode. The speed is part of the cache key, so the two never share an entry. Set `tex.ForceFinalEncode 1` to make the editor encode at cook quality too, for judging a texture's final look; a 4K map then takes minutes. BC1, BC3, BC4 and BC5 encode the same either way.
 
-**Alpha coverage** keeps alpha-tested foliage, fences and hair cards from thinning out with distance: each mip's alpha is rescaled so the same share of texels passes the alpha test as in mip 0. Match it to your material's cutoff. A model import sets it for you on the base color texture of every alpha-masked material, at that material's cutoff; a model's textures loaded straight from its source file get it at 0.5 whenever their alpha is a cutout (clear and solid texels both present). Textures imported before this behaviour keep what their settings say: set **Alpha coverage** on them in the texture editor.
+**Alpha coverage** keeps alpha-tested foliage, fences and hair cards from thinning out with distance: each mip's alpha is rescaled so the same share of texels passes the alpha test as in mip 0. Match it to your material's cutoff. A model import sets it for you on the base color texture of every alpha-masked material, at that material's cutoff; a model's textures loaded straight from its source file get it at 0.5 whenever their alpha is a cutout (clear and solid texels both present). A cook does the same for a color texture left on Off whose alpha is a cutout, so foliage that was never set up still keeps its leaves in the distance. Textures imported before this behaviour keep what their settings say: set **Alpha coverage** on them in the texture editor.
 
 ### Mip filtering, resizing and tiling
 
@@ -302,10 +309,11 @@ Opening a project with thousands of models and textures queues a lot of backgrou
 | `tex.GpuEncodeMinBlocks` | `1024` | Smallest mip, in 4x4 blocks, the GPU encodes; smaller mips are cheaper on the CPU than a dispatch and readback |
 | `tex.GpuEncodeDispatchBlocks` | `32768` | Blocks one GPU encode dispatch covers. A mip is cut into dispatches of this size so the render queue interleaves between them |
 | `asset.TexturePrepareInFlight` | `0` | Model textures decoded and held at once, counted over every model that is loading. `0` uses a quarter of the workers, between 2 and 6 |
+| `asset.ExtractModelTextures` | `1` | A model imported from inside the project writes the textures embedded in it as image files in `<Model>_Textures/` beside it. The project registers each as a texture asset with its own sidecar and UUID, and the model's materials name those files, so they stream with the texture pool like any texture. A file already there is never overwritten, so you can re-author it. `0` keeps embedded textures inside the model, uploaded without a source file |
 | `asset.StreamModelTextures` | `1` | Show a model with placeholders while its textures compile in the background. `0` makes every model wait for its textures |
 | `asset.TextureStreamQueuedMB` | `512` | Compressed texture data, in MB, waiting for the main thread before more textures start compiling |
 | `asset.CompileMemoryBudgetMB` | `1024` | Memory, in MB, the background compiles may hold at once. A compile that does not fit waits for a running one, unless you are waiting on it. `0` or less is unbounded |
-| `asset.SharedTextureCache` | `0` | `1` makes models that import the same image share one GPU texture while any of them uses it, instead of one copy each |
+| `asset.SharedTextureCache` | `1` | `1` makes models that import the same image share one GPU texture while any of them uses it, instead of one copy each (a shared texture is counted once, under the cache, not in each model's memory); `0` gives every model its own copy |
 | `tex.FastBc7ModeMask` | `0x60` | BC7 modes the interactive (editor) encode may pick, as a bit mask over modes 0-7. `0x60` is modes 5 and 6; `0x62` adds mode 1 for sharper colour edges at about 2.5 times the encode time. The cook always searches every mode. Needs a restart |
 | `tex.FastBc7Partitions` | `16` | Partition patterns (of 64) the interactive encode tries for mode 1, when the mask includes it |
 | `asset.FinishBudgetMs` | `4` | Milliseconds per frame spent applying finished background work. At least one item always applies |

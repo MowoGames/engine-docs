@@ -10,6 +10,7 @@ sources:
   - Engine/Source/Network/Networking/Api/Networking/Replication/VehicleNetDriver.h
   - Engine/Source/Network/Networking/Api/Networking/Replication/VehiclePrediction.h
   - Engine/Source/Network/Networking/Api/Networking/Replication/ReplicationManager.h
+  - Engine/Source/Network/Networking/Api/Networking/Replication/LagCompensation.h
   - Engine/Source/Network/Networking/Api/Networking/Replication/ReplicationPackets.h
   - Engine/Source/Network/Networking/Api/Networking/Session/HitManifest.h
   - Engine/Source/Simulation/Physics/Api/Physics/CustomMovementMode.h
@@ -17,7 +18,7 @@ sources:
   - Engine/Source/Simulation/Physics/Api/Physics/Components/CharacterMovementComponent.h
   - Engine/Source/Gameplay/Game/Api/Game/MCharacterMovementComponent.h
   - Engine/Source/Gameplay/Game/Api/Game/Components/AbilitySystemStateComponent.h
-verifiedAt: d6595b8426
+verifiedAt: 55c5fb2c28
 ---
 
 Two problems appear as soon as there is latency between a client and the host. Your own movement feels late if the client waits for the host to answer, and your shots miss if the host checks them against where targets are now rather than where you saw them. Mowo solves the first with **client prediction and reconciliation**, and the second with **server rewind**.
@@ -74,6 +75,7 @@ Everything the character movement step simulates predicts and reconciles, becaus
 - **Every movement mode**: walking, falling, flying, swimming, mantling, ladders, and custom modes. Register a custom mode with `FCustomMovementModes::Register(id, fn, name)` <Source symbol="FCustomMovementModes" /> and enter it with `MCharacterMovementComponent::SetCustomMovementMode(id)`. The step function must read only the character's own components and the move's time.
 - **Root-motion sources**: `ApplyDash`, `ApplyJumpForce` and `ApplyMoveTo` on `MCharacterMovementComponent` <Source symbol="MCharacterMovementComponent" /> add a source that every movement step advances, in every movement mode including flying, swimming and ladders. Apply it on the client when the ability is predicted and on the host when it activates.
 - **Root-motion montages**: a montage that moves the capsule (an animator with root motion from montages only) predicts on the owner and is sampled by the host through the same fixed-step root-motion stepper, so a lunge felt on the owner is not a correction. Register the montage on the pawn's `NetAnimationState` on both ends; moves that carry a montage are never combined. The first blend-in frames are sampled at full weight on the host, so they can differ from the owner's by centimetres, well inside `net.PredictionTolerance`.
+- **Gliding**: turn on `canGlide` (`glideEnabled` on the CharacterMovement component) and a jump press in the air, once no air jump is left and coyote time has passed, opens the glider; another press, or landing, closes it. The glider is a step of the shared movement code (the reserved custom mode `FCustomMovementModes::kGlide`, which a game cannot register over), so the host and a client's replay glide the same path: speed closes on `glideSpeed`, the descent on `glideDescentSpeed`, the heading turns toward the input at no more than `glideTurnRate`, and holding crouch dives at `glideDiveSpeedMultiplier` and `glideDiveDescentSpeed`. Only velocity and the mode carry between steps, and both replicate, so a correction in mid-glide restores it. `IsGliding()` and `GetMovementModeName()` ("Glide") tell animation and UI.
 - **Jumps**: `maxJumpCount` (air jumps), `jumpHoldTime` (variable height while the button is held; `StopJumping` releases) and `coyoteTime` (a ground jump just after walking off a ledge) on the character movement component.
 
 ### Predicting something other than a character
@@ -180,6 +182,8 @@ The tick a client sends is bounded before anything moves <Source symbol="ClampLa
 - An older tick is clamped to the oldest allowed one, not refused.
 - A tick one ahead of the server's is clamped to the server's tick. A tick further in the future, or none at all, is rejected: the shot is tested against the present world.
 
+The history keeps more than the root pose. Each tick it also records the character's stance (crouched or standing) and, when the game installs the bone hooks, the world transform of every hitbox (`ReplicationManager::SetLagCompBoneHooks`: one function captures a character's hitboxes, the other places them). A rewind, `RewindTo` or `RewindForShot`, puts the rewound stance into the character's movement state and calls the apply hook with the rewound hitboxes; `RestorePresent` puts both back. The Game module installs the bone hooks itself (`FNetLagCompBoneHooks`): for a character with an animator it records the world transform of the hit-region bones (head, neck, spine, pelvis, arms and legs; not fingers, toes, twist helpers or sockets) and the rewind writes them back into the animator's global pose, which the server's scan BVH reads for the character's bone capsules. A hit test therefore judges a crouching target by the pose the shooter saw even when the target has stood up since. `GetLagCompHitState(networkId, tick, state)` reads the same record without rewinding. A key is stored only when the pose, the stance or a bone changed, so a still character costs nothing.
+
 `RewindTo(tick)` applies the server maximum as well, so a trusted caller cannot be talked into a half-second rewind by a stale claim. `GetLagCompClampedCount()` and `GetLagCompRejectedCount()` count both outcomes; a client that is clamped or rejected often is worth a look.
 
 ## Hit manifests
@@ -190,7 +194,7 @@ A shooter can also send a **hit manifest**: the origin, the tick it was looking 
 
 Hitscan weapons build and send a manifest themselves. When a client fires, `FWeaponSystem` records each entity its local trace hit with a replicated id through `FHitManifestBuilder`, classifies the hit height into a region and submits the manifest with `FNetSession::SubmitHitManifest`. The host validates it on arrival and never relays it. The host still decides damage by tracing the rewound world; the manifest is the cheat signal.
 
-Regions are offsets above the target's replicated root, held in `FHitRegionTable` (body, head, torso and legs by default, each with an up offset and a radius). The lag-compensation history stores root transforms only, so the regions follow the root rather than individual skeleton bones. Replace the table with `FNetSession::SetHitRegionTable` for a character of another size.
+Regions are offsets above the target's replicated root, held in `FHitRegionTable` (body, head, torso and legs by default, each with an up offset and a radius). A crouching target has its own, lower shapes (`SetCrouched`; a region with none keeps its standing shape): the host reads the target's crouch from its `NetMovementState` and the shooter's weapon does the same from the ghost it hit, so a head shot on a crouching player is judged at crouching height. The stance is the target's at the shot's view tick, read from the lag-compensation history (`GetLagCompHitState`); a tick the history does not hold falls back to the present stance. The regions follow the root, not individual skeleton bones. Replace the table with `FNetSession::SetHitRegionTable` for a character of another size.
 
 The limits are console variables: `net.HitManifest.MaxTicksBack`, `net.HitManifest.PositionTolerance`, `net.HitManifest.MaxRange`, `net.HitManifest.MaxOriginDistance`, `net.HitManifest.StrikeDecayPerSecond` and `net.HitManifest.FlagStrikes`. A flagged shooter is logged; `net.HitManifest.KickOnFlag 1` also kicks them.
 

@@ -4,9 +4,11 @@ description: Build, run and package MowoServer, the headless authoritative serve
 order: 7
 sources:
   - Engine/Source/Network/Networking/Api/Networking/PlatformInit.h
+  - Engine/Source/Network/Networking/Api/Networking/Session/BotBackfill.h
+  - Engine/Source/Network/Networking/Api/Networking/Session/BotRoster.h
   - Engine/Features/DiscordPlatform/DiscordPlatform.mfeature
   - Engine/Features/MowoOnlinePlatform/MowoOnlinePlatform.mfeature
-verifiedAt: d6595b8426
+verifiedAt: 55c5fb2c28
 ---
 
 `MowoServer` is the headless dedicated server. It loads a scene, runs the full runtime simulation with no window and no renderer, and hosts through the same `FNetSession` layer a listen server uses, with no host pawn. Listen-server co-op stays the default for shipped games; the dedicated server is the option for standalone hosting, and it is the process multiplayer Play in Editor starts in **Dedicated Server** net mode.
@@ -67,6 +69,21 @@ With `platform.steamEnabled` on in the project, the server logs on anonymously a
 
 With the Mowo Matchmaking Feature or Kit enabled for the project, `--allocator <url>` registers the server with a matchmaker, reports its state, players and capacity on every heartbeat and takes the matches the matchmaker offers it. The whole flow, the extra `--allocator-*` options and `--allocator-oneshot` for one-match containers are on the [Matchmaking](/docs/multiplayer/matchmaking/) page.
 
+## Fill empty slots with bots
+
+A match that formed short runs anyway. When the allocation carries the bot rules (`bots.enabled` and friends, set by the matchmaker's mode, see [Matchmaking](/docs/multiplayer/matchmaking/)), or when you fill `FNetSessionSettings::botBackfill` yourself, the server starts the match as soon as `minHumans` players are in, and fills every empty slot up to the target size with bots:
+
+- A bot is a normal pawn spawned on the server through the same pawn host as a player's, with an AI controller the game attaches (`INetPawnHost::AttachBotController`). It replicates like a player's pawn: always relevant, the players' net priority, transform replicated. It has no connection, so no client input ever moves it, and it is not in the player roster.
+- Ask a player state whether it is a bot with `APlayerState::IsABot()` (Visual Scripting: **Is A Bot**; `AController::IsABot()` reads the same through the controller). The session marks every backfill bot's state; a game that runs its own AI players marks them with `SetIsABot(true)`. Bot player ids start at `FBotRoster::kBotPlayerIdBase`, and `FBotRoster::IsBotPlayerId` tells the id range, but game code should ask the player state.
+- Bots and joining players are placed with `AGameMode::ChoosePlayerStart`: the least recently used start whose player index fits, so a hundred bots spread over the level's player starts. Override it to choose by team or by distance to enemies.
+- A human who joins inside the backfill window takes a bot's slot at once, so humans plus bots always equal the target. A human who leaves inside the window is replaced by a bot.
+- After the window (the drop) the roster is fixed: a leaver is not replaced, and a join is refused unless a slot is free.
+- Set the session's `maxPlayers` to the target size: the cap counts humans, and the backfill rule keeps the total at the target.
+
+Without a matchmaker, turn the same fill on yourself for a local soak run: `--bots` on the command line, with `--bots-target <n>` (default: max clients plus one), `--bots-min-humans <n>` (default 1, 0 starts a match of bots alone), `--bots-window <seconds>` (default 60) and `--bots-fill-delay <seconds>`; or the console variables `server.Bots.Enabled`, `server.Bots.Target`, `server.Bots.MinHumans`, `server.Bots.BackfillWindow` and `server.Bots.FillDelay`. An allocation that carries `bots.*` attributes replaces these for the match it allocates.
+
+The server runs 100 bots as ordinary AI, so size the machine for them: they cost AI and replication time but no bandwidth for input. The `net-replication-soak-100` case measures the replication side.
+
 ## Read the server's status
 
 Set `server.StatusPort` to a port and the server answers `GET /status` on `http://127.0.0.1:<port>/` with one JSON object: `hosting`, `uptimeSeconds`, `tickRate`, `tickMs` (`mean`, `p95`, `max` over the recent frames), `players`, `maxClients`, `workingSetBytes` and `scene`. `GET /healthz` returns `{"status":"ok"}`. It is off by default (0), read when the server starts hosting, bound to loopback only and read-only: a monitoring agent on the same machine reads it, nothing else can. Expose it beyond the machine through a reverse proxy you control, not by changing the bind address.
@@ -95,7 +112,7 @@ The server logs to stdout, so a supervisor or a terminal sees it directly. These
 | `Game mode initialized: <class> (dedicated — no local player)` | The game mode is running with no local player |
 | `Authoritative world up — scene '<name>'` | The scene is loaded and simulated |
 | `Hosting on port <n> (max <n> clients) through FNetSession` | The session is up |
-| `Join authentication ENABLED (<n> verifier(s) configured)` or `DISABLED — all connections accepted without auth` | Whether an identity provider is configured |
+| `Join authentication ENABLED (<n> verifier(s) configured)` or `DISABLED — all connections accepted without auth` (only with `net.auth.RequireOnDedicated=false`), or `REQUIRED but no identity provider is configured` (every connection is refused) | Whether an identity provider is configured |
 | `Player <id> connected` / `disconnected` | A peer joined or left |
 
 Lines that mean something is wrong: `Failed to load scene '<path>' — starting an empty world` (a bad `--map`), `Game mode class '<name>' is not a registered MCLASS — falling back to AGameMode`, `Failed to open project`, `Failed to host on port <n>` (the port is in use), and `--allocator <url> could not start; the server runs unlisted`. `Disconnecting peer <id> — <reason>` names why the server dropped a client, for example an anti-cheat gate that requires trusted clients.
@@ -107,6 +124,12 @@ Pass any of these with `--cvar=<name>=<value>`, or set them in the project's con
 | Variable | Default | Meaning |
 |---|---|---|
 | `server.StatusPort` | `0` (off) | Serve `/status` and `/healthz` as JSON on loopback |
+| `server.Bots.Enabled` | `false` | Fill empty slots with bots without a matchmaker allocation (`--bots`) |
+| `server.Bots.Target` | `0` | Humans plus bots to aim for; 0 is the max players |
+| `server.Bots.MinHumans` | `1` | Fewest humans that start the fill; 0 lets bots play alone |
+| `server.Bots.BackfillWindow` | `60` | Seconds in which a joining human takes a bot's slot |
+| `server.Bots.FillDelay` | `0` | Seconds from the first human before the bots spawn |
+| `net.auth.RequireOnDedicated` | `true` | Turn every player away while no sign-in provider is configured (the log says why) instead of admitting them unauthenticated; `false` restores the open server. Listen and PIE sessions are never affected |
 | `net.auth.SteamSession` | `false` | Also accept Steam auth-session tickets bound to this server; `--steam-session-auth` overrides |
 | `net.auth.RejectVacBanned` | `false` | Refuse Steam accounts with a VAC ban instead of only logging it |
 | `net.auth.MowoIdVerifyUrl` | empty | The endpoint that verifies Mowo ID tokens; empty turns Mowo ID players away |

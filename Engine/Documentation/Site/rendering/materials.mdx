@@ -11,7 +11,7 @@ sources:
   - Engine/Source/Render/Renderer/Api/Renderer/MaterialShaderCompileService.h
   - Engine/Source/Gameplay/SceneRenderer/Api/Renderer/HairVelocityHistory.h
   - Engine/Source/Gameplay/SceneRenderer/Api/Renderer/HairSelfShadow.h
-verifiedAt: 640234487b
+verifiedAt: f8911b591a
 ---
 
 A Mowo material is a physically based parameter set: base color, metallic, roughness, normal, emissive, ambient occlusion and opacity, plus a shading model and flags for clear coat, anisotropy, subsurface, hair, detail maps and parallax. You author it as a node graph in the Material Editor and save it as a `.mat` file. Material instances (`.matinst`) override a parent's parameters, and material functions (`.matfunc`) are reusable sub-graphs. The renderer draws opaque materials in the G-Buffer pass and translucent ones in the forward pass.
@@ -50,6 +50,8 @@ On save the editor also writes the graph's evaluator next to the asset (`<name>.
 The G-Buffer stores a roughness widened by the curvature of the mesh's own vertex normal (geometric specular anti-aliasing), so a curved silhouette or a dense mesh does not shine in sub-pixel sparkles the temporal passes can never settle. The normal map's own detail is not part of that term: it would change with the sub-pixel position of the pixel and make the highlight shimmer on a still camera. A normal map's fine detail widens roughness at import instead, through the normal variance folded into the roughness texture's mips (see [Importing](/docs/content-pipeline/importing/)), which is a property of the texture and so does not move from frame to frame.
 
 The output node has one pin per channel: **Base Color**, **Metallic**, **Roughness**, **Normal**, **Emissive**, **AO** and **Opacity**, plus **Substrate**. It also stores a fallback value for every channel, the shading model, and flags for clear coat, anisotropy, subsurface, hair, double-sided and alpha-masked.
+
+A `.mat` material that names a separate roughness texture next to (or instead of) a metallic texture renders with it: the engine merges the roughness map's red channel into the metallic-roughness texture's green channel when the material resolves its textures, keeping the metallic texture's blue channel (or full metallic, scaled by the material's metallic value, when there is none). The merge decodes the source images once on the main thread, so a very large pair costs a frame hitch the first time the material appears.
 
 Its **Domain** decides where the graph runs (<Source symbol="MaterialGraph" />):
 
@@ -163,7 +165,7 @@ The shading model is a per-material setting, not a graph expression (<Source sym
 | `Hair` | Kajiya-Kay strands over the anisotropy tangent frame |
 | `TwoSidedFoliage` | Back-lit transmission for leaves |
 | `Cloth` | A sheen lobe for velvet, felt and brushed fabric |
-| `ThinTranslucent` | Colored glass that tints what is behind it |
+| `ThinTranslucent` | Colored glass that tints what is behind it. On a device with dual-source blending (D3D12, and Vulkan with `dualSrcBlend`) the pane blends per channel in one draw with no scene copy (`r.Translucency.ThinDualSource`, default 1); it then always draws sorted, even with `r.OIT` on |
 | `Eye` | Iris and cornea shading: the cornea bends the view ray by its refractive index, the iris takes its own normal and depth, a limbal ring darkens the edge and an iris-only specular lobe and caustic sit behind the cornea. The iris is split from the sclera by an angular cone about the gaze axis, not by a texture. |
 
 ### Hair card sway
@@ -198,7 +200,7 @@ A micro-normal detail with tiling and a mask is the existing detail normal: bind
 - **Masked**: turn on alpha-masked and set a cutoff. Masked surfaces stay in the G-Buffer, cast shadows through their mask and are alpha-tested in ray-traced passes.
 - **Translucent**: opacity below 1, drawn in the forward pass, sorted back to front. `EMaterialBlendMode` picks how it combines: `Alpha`, `Additive` (fire, glows) or `Modulate` (stained glass). A translucent mesh with Cast Shadows on casts a partial shadow by its opacity (water casts none; see [Water](/docs/rendering/water/)), and it is visible to ray-traced reflections.
 
-`r.OIT 1` switches the standard translucent path to weighted-blended order-independent transparency; water keeps the sorted pass.
+`r.OIT 1` switches the standard translucent path to weighted-blended order-independent transparency; water keeps the sorted pass. Alpha-blended particles (CPU billboards and GPU emitters on the built-in sprite shader) accumulate into the same pair when `fx.Particles.OIT` is on (default), so they no longer pop against translucent meshes; additive and multiply particles, graph-material sprites and frames that use reduced-resolution translucency or draw translucents after depth of field keep the sorted particle pass.
 
 **Reduced resolution** (on the Material Output node in the Material Editor, `reduced_resolution` in the file) draws a translucent material into the reduced-resolution translucency target, at `r.Translucency.SeparateResolution` of the screen's size, composited with a depth-aware upsample. Use it for large soft surfaces such as smoke cards, haze and glow shells. Water, thin translucent and Modulate materials ignore it, and a material graph uses it only with Alpha blending. See [Post-processing](/docs/rendering/post-processing-and-volumes/#reduced-resolution-translucency).
 
@@ -244,7 +246,7 @@ A **Collection Parameter** node reads one named value of a `.mpc` Material Param
 ## Textures
 
 - Normal maps are block-compressed to BC5, which stores two channels. Every shader rebuilds Z with `MowoUnpackTangentNormal`; do the same in your own HLSL.
-- While a temporal upscaler is active, texture samples take a negative mip bias so they keep output-resolution detail (`r.MaterialMipBias.Auto`). TAA and TSR add half a level more, at native resolution too, for the softening their jitter causes (`r.MaterialMipBias.Jitter`).
+- While a temporal upscaler is active, texture samples take a negative mip bias so they keep output-resolution detail (`r.MaterialMipBias.Auto`). TSR adds 0.3 of a level more, at native resolution too, for the softening its jitter causes (`r.MaterialMipBias.Jitter`); the built-in TAA adds none.
 - Terrain and large surfaces can use [virtual texturing](/docs/rendering/virtual-texturing/).
 - Each texture picks its own filter: Nearest for pixel art, Bilinear, Trilinear or Anisotropic with a level. See [Filtering and pixel art](/docs/content-pipeline/importing/#filtering-and-pixel-art).
 
@@ -279,7 +281,7 @@ A flat material's **Height Map** (0 is the surface, 1 the deepest point) does th
 - **Parallax occlusion mapping** marches the height field in the pixel shader, so bricks and cobbles look deep without extra geometry. **Parallax Height** (in the material's Advanced section) sets the depth.
 - **Parallax Self-Shadow** (0 to 1, on the Material Output's Details) darkens the parts of the parallax surface the height field hides from the sun. It shades the ambient and sky light only; the sun's direct light is not masked. It needs a directional light in the scene and is off below the High quality tier (`r.Parallax.SelfShadow`, see [Quality tiers](/docs/rendering/quality-tiers/)).
 - **Displacement** (on the Material Output, object units, centred on **Disp. Center**) moves the vertices along their normals by the same height map, at the material's base UV tiling, so the silhouette, shadows and motion vectors all carry the relief. A displaced draw does not also run the parallax march. It is on from the High quality tier (`r.Displacement`, see [Quality tiers](/docs/rendering/quality-tiers/)):
-  - Meshes drawn as [Virtualized Geometry](/docs/rendering/virtual-geometry/) move their clusters in the mesh stage (`r.Meshlet.Displacement`).
+  - Meshes drawn as [Virtualized Geometry](/docs/rendering/virtual-geometry/) move their clusters in the mesh stage (`r.Meshlet.Displacement`), and are cut into screen-sized micro-triangles first where the software rasterizer can (`r.Meshlet.Displacement.Dicing`).
   - Other static meshes get a displaced copy of each LOD, computed once on the GPU and kept until the material's height map, Displacement, Disp. Center or base UV tiling changes. LOD selection and crossfades work as on the source mesh; a level and its crossfade partner are both displaced before the mesh switches over. The normals and tangents follow the displaced surface (from the height map's slope and the mesh's UV density), so the relief lights correctly. Skinned, morphing, foliage, water and translucent meshes are not displaced. `r.Displacement.PoolMB` caps the memory the copies hold (least recently drawn go first), `r.Displacement.BuildsPerFrame` how many one frame computes; a mesh draws undisplaced until its copy exists.
   - A [landscape](/docs/editor/landscape/) has its own Displacement, a terrain property rather than a material input, which raises and lowers the ground itself by the blended height of its painted layers, collision included. Because it changes the ground the game stands on, it is not a quality setting: it applies on every tier.
 
@@ -289,7 +291,7 @@ A **Texture Sample Array** node samples one layer of a texture array asset (see 
 
 An array fixes what an atlas cannot: every layer has its own mip chain, so a tile never bleeds into its neighbour in the distance, and tiles need no gutter. Pair it with a Nearest filter and a [nearest upscale](/docs/content-pipeline/importing/#filtering-and-pixel-art) for crisp pixel art at any angle.
 
-- A graph samples at most eight textures. With `r.Material.SharedSamplers` on the compiler accepts up to sixteen, the ninth onward reading through the first slot's sampler; the extra slots need pass templates that declare them, so leave it off unless your build ships them.
+- A graph samples at most eight textures. With `r.Material.SharedSamplers` on the compiler accepts up to sixteen, the ninth onward reading through the first slot's sampler; slots 9 to 16 are read through the bindless texture table in the G-Buffer pass (each draw's material entry carries their table slots); the shadow, forward, decal and other passes have no table and read the first slot there, so keep alpha-affecting textures in the first eight.
 - An array takes one of the graph's eight texture slots like any texture, but never the Height slot (slot 6); the compiler leaves it free for a plain texture.
 - It works in the opaque (G-Buffer), translucent (forward) and masked-shadow paths on Direct3D 12, Vulkan and Direct3D 11. In the Decal, Post Process and Light Function domains the node reads white.
 - It cannot feed World Position Offset, as no texture can.

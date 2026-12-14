@@ -3,7 +3,7 @@ title: Installers and code signing
 sidebarTitle: Installers and signing
 description: Version stamp and icon, the zip, MSI, self-extracting installer and disk image, Authenticode signing, and the Steam DRM wrap.
 order: 4
-verifiedAt: 8a645e89cc
+verifiedAt: 94e82e2ff5
 ---
 
 The last step of `mbt package` turns the staged folder into what you hand out: signed executables, a zip, an installer. Each of these rewrites or hashes shipped files, so they run in a fixed order. Each one is skipped, with a log line, when its tool is missing, so a plain `mbt package` still produces a runnable folder.
@@ -93,12 +93,42 @@ A hardware-token certificate installs into the user store and is addressed by th
 
 Signatures use SHA256 digests and are always timestamped, so they stay valid after the certificate expires. The packager signs the host, the launcher, every first-party DLL and the crash reporter. Vendor libraries keep their own vendors' signatures.
 
-Signing needs `signtool.exe` from the Windows SDK and a Windows host. Without either, or without a certificate, the step is skipped and the package ships unsigned. A `signtool` failure is a warning and the package also ships unsigned, so read the log before you release.
+Signing with `--sign` needs `signtool.exe` from the Windows SDK and a Windows host. Without either, or without a certificate, the step is skipped and the package ships unsigned. A `signtool` failure is a warning and the package also ships unsigned, so read the log before you release.
+
+### Signing with a hardware token, an HSM or a signing service
+
+A release certificate's key usually never leaves a device: a USB token, a network HSM or a cloud signing service. Describe the device once as a signer profile and name it with `--signer`:
+
+```powershell
+./mbt.cmd package --project D:/Projects/MyGame/MyGame.mproject --signer Release
+```
+
+A profile is a `[Signer.<Name>]` section in your user `Engine.ini` (`%LOCALAPPDATA%\MowoEngine\Config\Engine.ini`, or the Library and XDG equivalents) or in the project's `Config/Packaging.ini`; the one in your `Engine.ini` wins, so the release machine names its own device. `--signer` falls back to the `MOWO_SIGNER` environment variable, then to the **Signer Profile** field on the Packaging page of Project Settings, and wins over `--sign`.
+
+| `Provider=` | The key is | Keys the profile needs |
+|---|---|---|
+| `Certificate` (the default) | in the certificate store: a token's certificate with a non-exportable key, used by thumbprint or subject | `Certificate=` |
+| `Csp` | in a CSP or KSP container (a token's or HSM's provider); signtool takes the public certificate and the container | `Certificate=` (the `.cer`), `Csp=`, `KeyContainer=` |
+| `Dlib` | in a signing service; signtool sends only the digest, through the service's library (Azure Trusted Signing's `Azure.CodeSigning.Dlib.dll` and its metadata file) | `Dlib=`, `DlibMetadata=` |
+| `Pkcs11` | on a PKCS#11 device, from any host: a Linux or macOS release machine signs the Windows binaries through `osslsigncode` | `Pkcs11Module=`, `Pkcs11Certificate=` (a `pkcs11:` URI or a PEM chain), `Pkcs11Key=` (a `pkcs11:` URI); `Tool=` when `osslsigncode` is not on `PATH` |
+
+Every profile also takes `TimestampUrl=` and `Digest=` (default `SHA256`).
+
+```ini
+[Signer.Release]
+Provider=Csp
+Certificate=C:/Signing/MyStudio.cer
+Csp=eToken Base Cryptographic Provider
+KeyContainer=p11#1a2b3c4d
+```
+
+A profile names where a key is and never holds a secret: a `Password`, `Pin` or `PrivateKey` key is refused. The token's own software asks for its PIN when signtool signs.
+
+A package that names a signer must be signed. When the tool is missing, the host cannot reach the device or signing fails, `mbt package` stops with exit code 1 instead of shipping an unsigned package.
+
+On macOS a token's identity appears in the keychain and is used by name with `--sign`, as in [macOS signing and notarization](/docs/shipping/macos-signing-and-notarization/).
 
 Authenticode is separate from the game's own module signatures (the signed `Manifest.json`), which every protected package carries whether or not you pass `--sign`. See [Content protection](/docs/shipping/encrypted-archives/).
-
-<Callout type="tip">
-</Callout>
 
 ## Steam DRM wrap
 

@@ -13,7 +13,7 @@ sources:
   - Engine/Source/Render/Renderer/Api/Renderer/RenderFrameData.h
   - Engine/Source/Render/Renderer/Api/Renderer/AntiAliasingResolve.h
   - Engine/Source/Gameplay/SceneRenderer/Api/Renderer/SceneRenderer.h
-verifiedAt: 640234487b
+verifiedAt: 55c5fb2c28
 ---
 
 Mowo can render at a lower internal resolution and reconstruct the output with a temporal upscaler, or render at native resolution and resolve aliasing with TAA or FXAA. One cvar, `r.Upscaler`, picks the method; `r.UpscalerQuality` picks the render resolution, or Auto upscaling (`r.Upscaler.AutoQuality`) picks it from the output resolution.
@@ -25,7 +25,7 @@ Mowo can render at a lower internal resolution and reconstruct the output with a
 | `-1` | Auto | Picked at startup and again on a tier change, see below | — |
 | `0` | None | No AA, no upscaling | — |
 | `1` | TAA | Built-in temporal AA at native resolution | Any GPU |
-| `2` | Spatial | AMD FSR1 (EASU and RCAS), no temporal history | Any GPU |
+| `2` | Spatial | AMD FSR 1 (EASU and RCAS), no temporal history | Any GPU, on every API; the only FSR on Direct3D 11 |
 | `3` | FSR | AMD FidelityFX Super Resolution | D3D12 or Vulkan |
 | `4` | DLSS | NVIDIA DLSS Super Resolution through Streamline | An NVIDIA GPU that supports it; D3D12, Vulkan or D3D11 |
 | `5` | TSR | The engine's own temporal super resolution | Any GPU |
@@ -36,6 +36,8 @@ The values match.
 
 <Callout type="note">
 Selecting a vendor upscaler is always safe. If its SDK, runtime or GPU is missing, the engine falls back to TSR, which upscales on every backend, so the frame still renders at the mode's resolution. The startup capability check decides from the GPU vendor, model and driver which vendor runtimes this machine can run, without loading any (DLSS needs an NVIDIA RTX GPU, DLSS Frame Generation an RTX 40-series, Anti-Lag 2 a Radeon RX, XeSS Frame Generation and XeLL an Intel Arc GPU); a runtime it rules out never loads. `IUpscaler::IsUpscalerSupported` answers whether a method can really run on this device, and the editor and the game's settings screen only offer the methods that can ().
+
+A vendor upscaler that fails while running does not keep its name over a different image. The renderer logs which call failed, replaces it with TSR and writes the live method back to `r.Upscaler`, so the viewport chip and the stats show what really resolves. Every view that resolves with DLSS gets its own Streamline viewport, and the DLSS mode follows the resolution actually rendered: an explicit `r.RenderScale` at Native quality picks the mode for that ratio instead of feeding DLAA a smaller image, and DLSS never renders below a third of the output.
 </Callout>
 
 ### TSR
@@ -43,7 +45,7 @@ Selecting a vendor upscaler is always safe. If its SDK, runtime or GPU is missin
 TSR is Mowo's own temporal super resolution: four compute passes on plain RHI pipelines, with no vendor SDK and no special hardware. It runs on every backend.
 
 1. The **guide** pass runs on the render-resolution frame and measures what one frame's neighbourhood cannot show. It compares this frame's smoothed colour with last frame's at the same surface point. Both are smoothed the same way, so the jitter's aliasing cancels and what is left is a lighting change: a light switching off, or a shadow sweeping over a wall that did not move. It marks thin geometry, a one-pixel wire, rail or grass blade that only some jitter steps see, and remembers the mark for about 14 frames, because a wire thinner than a pixel is not drawn at all in two frames out of three and the frames without it show nothing to mark. It also keeps a running measure of flicker: pixels whose raw brightness swings from frame to frame while the smoothed colour does not. For pixels that are not moving it keeps the flicker's size as well, an amplitude in brightness units found where the frame-to-frame change alternates in sign (up, down, up) and held as a decaying peak. A change that keeps its sign, a light fading or a camera settling, adds nothing.
-2. The **resolve** accumulates the history. A measured lighting change drops the history the depth tests would keep, so the old lighting no longer smears out over the whole accumulation. Thin geometry gets a wider clip box, and a remembered wire on a pixel that is not moving keeps its history against the depth test and the colour clip, so it is averaged instead of snapping between wire and background with the jitter. Pixels that have flickered for several frames are held to their average, and on a pixel that is not moving the clip box is opened to the measured flicker amplitude, so a history that has averaged the noise stays at the average instead of being clipped into a box built from this frame's noisy neighbours. The amplitude is also taken off the lighting-change test, and a full lighting-change rejection leaves the history a few samples of weight (`r.TSR.ShadingRejection.KeepSamples`) instead of resetting the pixel to one noisy sample, which is what made a noisy pixel follow its noise. A real lighting change still takes over within those few frames. The lighting-change measure has a dead zone (the first fifth of its ramp) and a floor above the frame's own shading noise, so GI and ambient-occlusion dither does not drop a still pixel's history a few percent every frame. At a silhouette the history is clipped to the four nearest render pixels only while the pixel moves; on a still camera the neighbourhood box decides, because the four jittered samples around an edge pixel often land on one side only.
+2. The **resolve** accumulates the history. A measured lighting change drops the history the depth tests would keep, so the old lighting no longer smears out over the whole accumulation. Thin geometry gets a wider clip box, and a remembered wire on a pixel that is not moving keeps its history against the depth test and the colour clip, so it is averaged instead of snapping between wire and background with the jitter. Pixels that have flickered for several frames are held to their average, and on a pixel that is not moving the clip box is opened to the measured flicker amplitude, so a history that has averaged the noise stays at the average instead of being clipped into a box built from this frame's noisy neighbours. The amplitude is also taken off the lighting-change test, and a full lighting-change rejection leaves the history a few samples of weight (`r.TSR.ShadingRejection.KeepSamples`) instead of resetting the pixel to one noisy sample, which is what made a noisy pixel follow its noise. A real lighting change still takes over within those few frames. The lighting-change measure has a dead zone (the first fifth of its ramp) and a floor above the frame's own shading noise, so GI and ambient-occlusion dither does not drop a still pixel's history a few percent every frame. The lighting-change measure compares against last frame's guide only where that frame's depth at the reprojected position belongs to the same surface, so a moving silhouette is not read as a lighting change and does not knock the history back along its edge. At a silhouette the history is clipped to the four nearest render pixels only while the pixel moves; on a still camera the neighbourhood box decides, because the four jittered samples around an edge pixel often land on one side only.
 3. The **spatial anti-aliasing** pass smooths, along their edges, the pixels whose history was rejected: behind moving objects, and in the frames after a cut. Without it they show one aliased sample until the history refills. The smoothed result is the history the next frame builds on.
 4. The **sharpen** pass applies RCAS to the output.
 
@@ -57,7 +59,6 @@ Tune it with these variables (all except the edge and filter rows are also on **
 | `r.TSR.AntiFlicker` | 2.0 | Damping for pixels whose brightness oscillates between frames |
 | `r.TSR.Velocity.WeightClampingSampleCount` | 4 | History cap for fast-moving pixels. Lower is crisper in motion. |
 | `r.TSR.DisocclusionTolerance` | 0.02 | How far, relative, a surface's previous depth may differ from last frame's depth at the same spot before its history is treated as another surface's. Lower rejects more. |
-| `r.TSR.HistoryFilter` | 1 | 1 a 5-tap Catmull-Rom history resample clamped to the taps it read, 0 the older 9-tap resample |
 | `r.TSR.EdgeMode` | 1 | Silhouette handling: at a depth edge, resample the history bilinearly and clip it to the colours of the nearest render pixels instead of the variance box. 0 turns it off. |
 | `r.TSR.EdgeThreshold` | 0.1 | Relative depth range across a 3x3 window that counts as an edge |
 | `r.TSR.ShadingRejection` | 1.0 | How much history a measured lighting change drops. 0 lets the old lighting fade out through the accumulation. |
@@ -73,7 +74,7 @@ Tune it with these variables (all except the edge and filter rows are also on **
 | `r.TSR.SpatialAA.Frames` | 2 | Frames of surviving history below which the spatial anti-aliasing still applies |
 | `r.TSR.Resurrection` | 1 | A pixel the previous frame lost (a disocclusion, a surface that left the screen and came back) takes its history from the persistent frame when that frame saw the same surface there. Costs one extra history colour and depth image. 0 turns it off. |
 | `r.TSR.Resurrection.PersistentFrameInterval` | 31 | Frames between the finished frames kept as the persistent frame. Longer remembers surfaces that left the screen longer ago. |
-| `r.TSR.History.ScreenPercentage` | 100 | Size of the accumulated history as a percentage of the output on each axis, 100 or 200. At 200 the accumulation runs at four times the pixels and the output pass downsamples it, so sub-pixel detail survives the history resample. Costs about four times the resolve time and history memory; no quality tier turns it on yet. |
+| `r.TSR.History.ScreenPercentage` | -1 | Size of the accumulated history as a percentage of the output on each axis, 100 or 200; -1 follows the quality tier (Epic and Cinematic take 200, the others 100). At 200 the accumulation runs at four times the pixels and the output pass downsamples it, so sub-pixel detail survives the history resample. Costs about four times the resolve time and history memory. |
 | `r.TSR.TranslucencyGuide` | 1.0 | How much the translucent layer's share of a pixel counts as a lighting change in the guide pass, so a pixel under glass or smoke holds its history by what the layer supplies. 0 turns it off. |
 | `r.TSR.Debug` | 0 | 1 history weight, 2 rejection, 3 velocity, 4 disocclusion (red history reuse, green depth edge, blue alpha-tested foliage), 5 guide (red lighting change, green thin geometry, blue flicker) |
 
@@ -92,15 +93,26 @@ Noisy effects (ambient occlusion first) draw their per-pixel noise from one engi
 Every temporal method reads one mask that marks the pixels whose history cannot be trusted. TSR and TAA use it, DLSS receives it as its bias mask, FSR as its reactive mask, XeSS as its responsive-pixel mask and MetalFX as its reactive mask. The mask is the larger of two terms:
 
 - **Translucency.** The difference between the scene before and after translucency, water and particles, which carry no motion vectors.
-- **Disocclusion and motion edges.** A pixel whose previous depth does not match last frame's depth where it came from, and a pixel on a jump in motion between neighbours (half a pixel to three pixels).
+- **Disocclusion and motion edges.** One minus the shared history-validity signal, the same one Global Illumination, the reflections, the ray-traced shadows and the virtual shadow maps read. It marks a pixel whose previous depth or normal does not match last frame's surface where it came from, and a pixel on a jump between differently moving neighbours. That jump is measured on each surface's own motion with the camera's taken off, so a camera that translates does not mark every edge between near and far as reactive. The mask keeps no depth history of its own.
+
+Mesh particles carry no entity, so the velocity pass gets each one's previous pose from the simulation step that placed it (position and spin walked back by one step). They are resolved with real motion vectors instead of being reprojected as if they stood still; a particle younger than one step has no history and draws with the camera term alone.
 
 | Variable | Default | Effect |
 |---|---|---|
 | `r.Upscale.ReactiveMask` | 1 | 0 turns the mask off entirely |
 | `r.Upscale.Reactivity.Scale` | 1 | Strength of the disocclusion and motion-edge term. 0 keeps the translucency term only. |
-| `r.Upscale.Reactivity.DepthTolerance` | 0.02 | Relative depth difference still accepted as the same surface. At twice this it is fully reactive. |
 
-The disocclusion term needs last frame's depth, so it is off for the first frame of a view, after a camera cut, a resize or a history reset.
+The depth tolerance behind the disocclusion term is `r.HistoryValidity.DepthTolerance`, shared with every other reader of the signal. The term is off for the first frame of a view, after a camera cut, a resize or a history reset, because the validity signal reports no history there.
+
+### Alpha for compositing
+
+To composite a TSR frame over another background, set `r.PostProcessing.PropagateAlpha 1`. TSR then accumulates the frame's coverage as the output's alpha: pixels that show geometry are opaque, bare sky is clear, and a translucent layer drawn over the sky counts as opaque as far as the reactivity mask says it contributed. The alpha goes through the same history as the colour, so a moving edge against the sky keeps its soft coverage. Motion blur, the tonemap, FXAA and the sharpen hand the alpha on, so the presented image carries it. A post-process material, the LDR TAA or SMAA after the tonemap writes its own alpha, and the frame is opaque again from there; with the cvar off every pixel is opaque.
+
+On mobile there is no TSR, so the main pass itself keeps the coverage: with the cvar on it clears the scene colour's alpha to 0, draws the sky without touching alpha, and lets geometry write its own, and the tonemap hands that on, whether it runs inside the pass (the tile tonemap) or as the separate pass. A frame that refracts water keeps alpha 1.
+
+| Variable | Default | Effect |
+|---|---|---|
+| `r.PostProcessing.PropagateAlpha` | 0 | 1 carries the frame's coverage as alpha through the TSR resolve. TSR only. |
 
 ### Spatial
 
@@ -108,7 +120,7 @@ Spatial is FSR1: render smaller, upsample with edge-adaptive EASU, then sharpen 
 
 ### Vendor upscalers
 
-- **FSR** ships with the engine and runs on D3D12 and Vulkan.
+- **FSR** ships with the engine and runs on D3D12 and Vulkan. On Windows both APIs load AMD's FSR SDK 2.4.0 and the SDK picks the newest provider the GPU supports at context creation: FSR 4.1 (a machine-learning upscaler) on Radeon RX 9000 and RX 7000 and, through its smaller INT8 model, on RDNA2 and the Strix and Gorgon APUs, and FSR 3.1 on every other GPU. The log names the choice, `[Upscaler/FSR] upscaler provider: ...`, and the settings menu reads "FSR" for both. The five quality modes and their render scales are the same on both APIs. On Linux, Vulkan uses FSR 3.1 from SDK 1.1.4, because AMD publishes no 2.4.0 Linux library.
 - **DLSS** runs through NVIDIA Streamline, loaded at runtime. A missing Streamline reports DLSS as unsupported. `r.DLSS.Preset` pins the network preset: `0` driver default, `1` J, `2` K, `3` L, `4` M.
 - **XeSS** loads the XeSS runtime when it is present. On D3D11 it uses XeSS's native D3D11 path.
 - **MetalFX** is the Metal backend's upscaler. When the device supports it, the resolve upgrades to MetalFX's denoising scaler (`r.MetalFX.Denoised`, default 1). `r.MetalFX.Subsume 1` then hands denoising to MetalFX and skips the engine's own per-effect temporal filters; the default, 0, keeps them.
@@ -116,7 +128,7 @@ Spatial is FSR1: render smaller, upsample with edge-adaptive EASU, then sharpen 
 Every vendor upscaler is told the scene's exposure on the GPU, as the 1x1 exposure texture its SDK accepts: the exposure the tonemapper applies, from eye adaptation when it runs and from the manual exposure (with its EV bias) otherwise. XeSS receives it relative to the pre-exposure already in the image, the others as the full exposure. It is written on the GPU just before the resolve, so the upscalers' history does not lag eye adaptation and the image does not pulse as the exposure settles. The SDKs' own auto-exposure stays off.
 
 <Callout type="warning">
-**DLSS Ray Reconstruction** (`r.DLSS.RayReconstruction`) is in development. It replaces the engine's denoisers for ray-traced signals with NVIDIA's model while DLSS is the upscaler. Leave it off unless you are testing it.
+**DLSS Ray Reconstruction** (`r.DLSS.RayReconstruction`) is in development. It replaces the engine's denoisers for ray-traced signals with NVIDIA's model while DLSS is the upscaler, on D3D12 and on Vulkan. Both backends tag the same inputs (diffuse and specular albedo, packed normal and roughness, depth, motion). The Vulkan path is written but not yet run on hardware. Leave it off unless you are testing it.
 </Callout>
 
 ## Render resolution
@@ -133,7 +145,7 @@ Every vendor upscaler is told the scene's exposure on the GPU, as the 1x1 exposu
 
 Only scaling methods act on it. TAA and None always render at full resolution. While Auto upscaling is on, it picks this value itself (next section) and writes the live mode back here for readers. An explicit `r.RenderScale` (0.25 to 1.0) wins over the preset; the **Custom Percentage** setting writes it. With [dynamic resolution](/docs/rendering/quality-tiers/#dynamic-resolution) on, the render scale moves between its bounds below the preset's base scale.
 
-While a temporal upscaler reconstructs the output, material textures are sampled with a negative mip bias so they keep output-resolution detail. `r.MaterialMipBias.Auto` (default 1) turns this on, `r.MaterialMipBias.Offset` adds to it and `r.MaterialMipBias.Min` (default -2) limits it. TAA and TSR also add `r.MaterialMipBias.Jitter` (default -0.5), at native resolution too. The jitter averages every texel over a pixel, which softens textures by about half a mip level. The vendor upscalers take their own extra level instead. The rows are on **Project Settings > Engine > Textures**.
+While a temporal upscaler reconstructs the output, material textures are sampled with a negative mip bias so they keep output-resolution detail. `r.MaterialMipBias.Auto` (default 1) turns this on, `r.MaterialMipBias.Offset` adds to it and `r.MaterialMipBias.Min` (default -2) limits it. TSR also adds `r.MaterialMipBias.Jitter` (default -0.3), at native resolution too, for the softening its jitter causes. The built-in TAA adds none, because a bias at native resolution shimmers distant textures. The vendor upscalers take their own extra level instead. The rows are on **Project Settings > Engine > Textures**.
 
 Geometry keeps its detail the same way: the meshlet level-of-detail cut is measured at the upscaled output height rather than the render height, so a 0.5x frame does not halve geometric detail and a dynamic-resolution step does not move the cut. `r.MeshletLodError.UpscaleBiasMin` (default 0.25) is the lowest render-to-output ratio the bias follows, which covers every upscaler preset including Low's 0.44, so changing the quality preset never moves a mesh's level; below it the cut is no finer than that ratio allows. 1 turns the bias off. Shadow casters are unaffected. Mowo Adaptive World's screen-space error picks (mesh levels, material feature levels) measure at the output height too, for the same reason.
 
@@ -166,7 +178,7 @@ Turn it on or off per project with **Project Settings > Rendering > Auto Upscali
 When `r.Upscaler` is `-1`, the auto-tier fills it at startup ():
 
 1. The quality mode comes from the tier. Low, Medium and High upscale automatically (Auto upscaling above); Epic uses Quality and Cinematic Native. The editor viewport holds Native instead unless it opts in ([In the editor](#in-the-editor)).
-2. Vendor upscalers are picked only when `r.AutoQuality.VendorUpscalers` is 1. Then an NVIDIA GPU whose runtime reports DLSS gets DLSS, AMD with FSR gets FSR, Intel with XeSS gets XeSS, and Apple with MetalFX gets MetalFX. The pick waits at most about one frame for the vendor runtimes to answer (next section). Without an answer it starts on TSR and switches to the vendor upscaler when the answer arrives, unless config, the settings screen or the console set `r.Upscaler` in the meantime.
+2. Vendor upscalers are picked only when `r.AutoQuality.VendorUpscalers` is 1. Then an NVIDIA GPU whose runtime reports DLSS gets DLSS, AMD with FSR gets FSR, and Intel with XeSS gets XeSS. Apple always stays on TSR: MetalFX is never an automatic pick, only an explicit `r.Upscaler 7`. The pick waits at most about one frame for the vendor runtimes to answer (next section). Without an answer it starts on TSR and switches to the vendor upscaler when the answer arrives, unless config, the settings screen or the console set `r.Upscaler` in the meantime.
 3. At a fixed Native mode (Cinematic) the choice is TAA.
 4. Otherwise the choice is TSR.
 
@@ -275,7 +287,7 @@ Unreal Engine 5's deferred renderer does not offer MSAA either; it keeps MSAA fo
 Where each resolve sits in the frame:
 
 - Temporal upscalers (TSR, FSR, DLSS, XeSS, MetalFX) resolve **before** tonemapping, on linear HDR. They also resolve before motion blur, auto-exposure and bloom, which work on the resolved image (blur at output resolution). That is why they work on HDR displays (scRGB, HDR10) too: the resolve never sees the display encoding.
-- Built-in TAA resolves on linear HDR too, after depth of field and **before** motion blur, bloom and the tonemap (`r.PostOrder 1`, the default). With `r.PostOrder 0` it runs after the tonemap, before lens flare. A still pixel averages up to 32 frames; under motion the history is clipped to the current neighbourhood and its length shrinks with speed, reaching 4 frames at 8 pixels per frame, so a slowly moving camera keeps enough jitter samples to stay free of shimmer. Each pixel reprojects with the motion of the nearest surface among its eight neighbours, so an object's silhouette keeps one history while the camera moves instead of alternating between the object's and the background's. The history is clipped to a YCoCg variance box. On alpha-tested foliage and fences the box is wider (`r.TAA.FoliageClampScale`, default 2). The jitter alternates which leaf a pixel sees, so a one-sigma box clips a converged canopy every frame and makes it shimmer; widening the box everywhere would leave a ghost trail behind every moving object. In HDR the sharp history filter is applied in the tonemapped space (`r.TAA.TonemappedHistory`, default on), so it does not ring a dark halo around bright highlights into the accumulation. Both are on **Project Settings > Engine > Upscaling** under **Temporal Anti-Aliasing**. Alpha-to-coverage needs MSAA, which the engine does not use (see below). A leaf texture imported with an alpha-coverage cutoff keeps its coverage across mip levels instead, and TAA averages the leaf edges over the jitter.
+- Built-in TAA resolves on linear HDR too, after depth of field and **before** motion blur, bloom and the tonemap (`r.PostOrder 1`, the default). With `r.PostOrder 0` it runs after the tonemap, before lens flare. A still pixel averages up to 32 frames. The current frame is reconstructed with a narrow filter (about 0.36 pixel sigma) so the converged image is sharp, and a colour rejection clips the history but keeps two samples of it instead of resetting the pixel to one jittered sample, which is what made still pixels blink. When nothing else sets a strength, a light sharpening (`r.TAA.Sharpness`, default 0.25) follows the TAA. Under motion the history is clipped to the current neighbourhood and its length shrinks with speed, reaching 4 frames at 8 pixels per frame, so a slowly moving camera keeps enough jitter samples to stay free of shimmer. Each pixel reprojects with the motion of the nearest surface among its eight neighbours, so an object's silhouette keeps one history while the camera moves instead of alternating between the object's and the background's. The history is clipped to a YCoCg variance box. On alpha-tested foliage and fences the box is wider (`r.TAA.FoliageClampScale`, default 2). The jitter alternates which leaf a pixel sees, so a one-sigma box clips a converged canopy every frame and makes it shimmer; widening the box everywhere would leave a ghost trail behind every moving object. In HDR the sharp history filter is applied in the tonemapped space (`r.TAA.TonemappedHistory`, default on), so it does not ring a dark halo around bright highlights into the accumulation. Both are on **Project Settings > Engine > Upscaling** under **Temporal Anti-Aliasing**. Alpha-to-coverage needs MSAA, which the engine does not use (see below). A leaf texture imported with an alpha-coverage cutoff keeps its coverage across mip levels instead, and TAA averages the leaf edges over the jitter.
 - Spatial runs after tonemapping.
 - SMAA runs as three passes on the tonemapped image just before the final pass, which then reads its result.
 - FXAA runs in the final pass. Contrast-adaptive sharpening (`r.Sharpen`, strength `r.Sharpness`, 0 to 100 percent; -1 uses the scene setting) runs after it. Behind TSR, FSR 1 and FSR 2 and later, the upscaler does the sharpening and the pass stays off. Behind DLSS, XeSS and MetalFX, which do not sharpen, the pass runs. See [Sharpening](/docs/rendering/post-processing-and-volumes/#sharpening).
@@ -305,9 +317,9 @@ Which backend each API can host:
 - **Metal**: the MetalFX frame interpolator.
 - **D3D11**: none.
 
-### FSR 3.1 on Vulkan: Windows, Linux and Steam Deck
+### FSR on Vulkan: Windows, Linux and Steam Deck
 
-FSR3 frame generation and the FSR 3.1 upscaler on Vulkan both run through AMD's FidelityFX Vulkan runtime, loaded when the game starts. On Windows the engine ships `amd_fidelityfx_vk.dll`. AMD publishes no Linux build of that runtime, so the engine builds one from the MIT-licensed FidelityFX SDK 1.1.4 source and ships `libamd_fidelityfx_vk.so` next to the game executable on Linux, including Steam Deck. It needs `libvulkan.so.1` and glibc 2.35 or newer. If the file is missing the log says `[Upscaler/FSR] libamd_fidelityfx_vk.so not found`, FSR and the **Frame Generation** rows are left out of the settings, and the game keeps TSR and the plain swapchain. Packaging a game copies the file for you.
+The FSR upscaler and frame generation on Vulkan both run through AMD's FidelityFX Vulkan runtime, loaded when the game starts. On Windows the engine ships FSR SDK 2.4.0's `amd_fidelityfx_loader_vk.dll` with the upscaler and frame-generation DLLs beside it, the same SDK the D3D12 backend uses: FSR 4.1 upscaling where the GPU supports it, and the 4.0 frame-generation swapchain, which on Radeon RX 9000 and newer paces presents with the driver's help. The engine does not switch that on; the provider does. The log says `[FrameGen] FSR frame-generation swapchain live (...)` when it is up. AMD publishes no Linux build of the 2.4.0 runtime, so the engine builds FSR 3.1 from the MIT-licensed FidelityFX SDK 1.1.4 source and ships `libamd_fidelityfx_vk.so` next to the game executable on Linux, including Steam Deck. It needs `libvulkan.so.1` and glibc 2.35 or newer. If the file is missing the log says `[Upscaler/FSR] libamd_fidelityfx_vk.so not found` (`amd_fidelityfx_loader_vk.dll` on Windows), FSR and the **Frame Generation** rows are left out of the settings, and the game keeps TSR and the plain swapchain. Packaging a game copies the file for you.
 
 Frame generation also falls back to the plain swapchain, with the reason in the log as `[FrameGen] ... plain swapchain`, when the runtime did not load, the GPU has no separate present and image-acquire queues, the present queue cannot present to the window (a gamescope or XWayland surface answers per queue family), or the swapchain is HDR on Linux. HDR is not used with frame generation on Linux; leave `r.HDROutput` at 0 there. Under gamescope, FIFO is the one present mode a surface always offers; the log line `frame generation requested, present mode N` records which one the swapchain got.
 
@@ -324,7 +336,7 @@ Frame generation is a project switch, off for a new project: turn on **Project S
 | Runtime | Backends |
 |---|---|
 | NVIDIA Reflex | D3D12, Vulkan, D3D11 |
-| AMD Anti-Lag 2 | D3D12 |
+| AMD Anti-Lag 2 | D3D12, D3D11, Vulkan (`VK_AMD_anti_lag`) |
 | Intel XeLL | D3D12 |
 
 A running DLSS-G or XeSS-FG keeps low latency on.
@@ -340,9 +352,9 @@ Shipping a vendor upscaler (`graphics.upscalers` in the `.mproject`) carries dut
 | Vendor | What you owe |
 |---|---|
 | NVIDIA DLSS, Streamline, Reflex | Notify NVIDIA before the commercial release. Show the NVIDIA DLSS mark on the splash, about or credits screen, and credit Reflex on the credits screen. Accept NVIDIA's over-the-air updates: NVIDIA may disable an integration it finds broken. |
-| AMD FidelityFX | Ship the signed `amd_fidelityfx` DLLs unmodified. |
+| AMD FidelityFX | Ship the signed `amd_fidelityfx` DLLs unmodified, loaders and effect DLLs together. |
 | Intel XeSS | Keep the licence notice with the game; do not use Intel's name to endorse it. |
-| FSR 3.1 and Anti-Lag 2 | Licence notice only (MIT). |
+| FSR and Anti-Lag 2 | Licence notice only (MIT). |
 | Apple MetalFX | An operating-system framework, nothing to ship. |
 
 The licence texts are collected into `Legal/ThirdPartyNotices.txt` in the package. The editor's About window credits NVIDIA.

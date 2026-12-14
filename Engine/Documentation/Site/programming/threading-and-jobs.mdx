@@ -4,7 +4,6 @@ description: Pick the right tool for parallel C++ work (job system, background p
 order: 13
 sources:
   - Engine/Source/Core/Threading/Api/Threading/JobSystem.h
-  - Engine/Source/Core/Threading/Api/Threading/BackgroundPool.h
   - Engine/Source/Core/Threading/Api/Threading/FTaskGraph.h
   - Engine/Source/Core/Threading/Api/Threading/ENamedThreads.h
   - Engine/Source/Core/Threading/Api/Threading/FAsyncTask.h
@@ -14,10 +13,12 @@ sources:
   - Engine/Source/Core/Threading/Api/Threading/FThreadPhase.h
   - Engine/Source/Core/Threading/Api/Threading/DeferredDeleteQueue.h
   - Engine/Source/Core/Threading/Api/Threading/FRenderingThread.h
-verifiedAt: 21a3d6f364
+  - Engine/Source/Core/Threading/Api/Threading/FCommandList.h
+  - Engine/Source/Core/Threading/Api/Threading/FCommandPipe.h
+verifiedAt: e80697f4b4
 ---
 
-The engine runs a game thread, a render thread, an RHI thread (the thread that submits GPU work) and a pool of workers. This page helps you choose where your code runs and shows the API for each choice. The short examples of `JobSystem` and `FBackgroundPool` are also in [Core libraries](/docs/programming/core-libraries/); this page is the full guide.
+The engine runs a game thread, a render thread, an RHI thread (the thread that submits GPU work) and a pool of workers. This page helps you choose where your code runs and shows the API for each choice. The short examples of `JobSystem` and its background band are also in [Core libraries](/docs/programming/core-libraries/); this page is the full guide.
 
 ## Which tool to use
 
@@ -25,7 +26,7 @@ The engine runs a game thread, a render thread, an RHI thread (the thread that s
 | --- | --- |
 | Split a loop across all cores, inside the frame | `JobSystem::ParallelFor` |
 | Run one short job and know when it is done | `JobSystem::Submit` with a `JobCounter` |
-| Run work that must never slow the frame (an import, a file scan, a save) | `FBackgroundPool` |
+| Run work that must never slow the frame (an import, a file scan, a save) | `JobSystem::AsyncBackground` |
 | Chain tasks, or pin a task to the game or render thread | `FTaskGraph` |
 | Run a typed unit of work with input and output and wait on it | `FAsyncTask` |
 | Serialize access to something that is not thread safe without a mutex | `FPipe` |
@@ -59,7 +60,7 @@ jobs.WaitForCounter(done);
 - A `JobCounter` counts jobs that have not finished. `Submit(job, counter)` raises it and the job lowers it when it ends; `counter->IsComplete()` and `jobs.WaitForCounter(counter)` read it.
 - `SubmitWithDependency(job, dependency, completionCounter)` holds a job back until another counter reaches zero. A `High` dependent raises the priority of the jobs that signal its dependency, so it never waits behind `Low` jobs.
 - `ParallelFor(count, func)` picks a batch size that gives each worker about four batches. Pass a batch size before `func` to choose it. The callback receives `[begin, end)`.
-- `WaitForCounter` does not sleep while it can help: it runs the counter's own queued jobs on the calling thread. A job that throws still counts as finished, and the first exception is rethrown on the thread that waits, like `std::future`.
+- `WaitForCounter` does not sleep while it can help: it runs the counter's own queued jobs on the calling thread, and the queued jobs of a dependency its parked jobs wait behind, so a job that waits for a child on a pool of one worker cannot deadlock. It sleeps on the counter itself and is woken when a job is queued under it or the counter completes; nothing is polled. A job parked behind a counter starts the moment that counter reaches zero, whichever thread brought it there. A job that throws still counts as finished, and the first exception is rethrown on the thread that waits, like `std::future`.
 - `SubmitToMainThread(job)` queues work the game thread runs once per frame, for anything that touches the scene or the UI.
 - `JobSystem::IsWorkerThread()` tells you whether you are on a pool worker.
 - A wait that stalls logs `Wait stalled` every five seconds and says what it waits on: who created the counter, and for each of its jobs whether it is queued, parked on a dependency or running, on which worker, for how long and under which label. Name your work with `FJobLabelScope scope("Area.What")` (a string literal) around the code that creates the counter and submits the jobs; jobs a labelled job submits inherit the label. `JobSystem::DescribeCounter(counter)` returns the same text.
@@ -80,27 +81,27 @@ Background work that runs on a thread of its own instead of as a job (an import 
 
 ## The background pool
 
-`FBackgroundPool::Get()` is a small set of below-normal-priority threads, pinned to the efficiency cores on a hybrid CPU. It starts on the first use. Use it for work that must never compete with the frame. <Source path="Engine/Source/Core/Threading/Api/Threading/BackgroundPool.h" />
+The job system's background band (`JobSystem::SubmitBackground` and `AsyncBackground`) is a small set of below-normal-priority threads, pinned to the efficiency cores on a hybrid CPU. It starts on the first use. Use it for work that must never compete with the frame. <Source path="Engine/Source/Core/Threading/Api/Threading/JobSystem.h" />
 
 ```cpp wrap
 #include "Core/Platform.h"
-#include "Threading/BackgroundPool.h"
+#include "Threading/JobSystem.h"
 
 #include <future>
 
-std::future<int> result = Mowo::FBackgroundPool::Get().Async([] {
+std::future<int> result = Mowo::JobSystem::Get().AsyncBackground([] {
 	return 42;
 });
 const int value = result.get();
 ```
 
-- `Async(callable, args...)` returns a `std::future` that carries the result or the exception. `AsyncMustFinish` is the same for work shutdown must not cut off.
-- `Submit(job, counter, mustFinish, onDiscard)` is the counter form. Jobs run in submission order.
-- At shutdown the pool raises `FBackgroundPool::IsCancelRequested()` and discards cancellable jobs that have not started (their `onDiscard` runs, so a waiter is released). A long job polls `IsCancelRequested()` between units of work and returns early. A job that must finish, such as a cache save, sets `mustFinish`.
+- `AsyncBackground(callable, args...)` returns a `std::future` that carries the result or the exception. `AsyncBackgroundMustFinish` is the same for work shutdown must not cut off.
+- `SubmitBackground(job, counter, mustFinish, onDiscard)` is the counter form. Jobs run in submission order.
+- At shutdown the pool raises `JobSystem::IsBackgroundCancelRequested()` and discards cancellable jobs that have not started (their `onDiscard` runs, so a waiter is released). A long job polls `IsBackgroundCancelRequested()` between units of work and returns early. A job that must finish, such as a cache save, sets `mustFinish`.
 - `job.BackgroundShutdownMs` (default 3000) is how long shutdown waits for running jobs.
-- `job.BackgroundThreads` sets the thread count; 0 means a quarter of the logical processors, between 2 and 4.
+- `job.BackgroundThreads` sets the thread count; 0 means a quarter of the logical processors, between 2 and 4, and one on a machine with four or fewer, whose last core belongs to the game and render threads (the foreground pool there is one worker).
 - A pool job must not wait for another pool job: the pool is small on purpose, and a chain that waits inside it can starve itself.
-- On a platform without threads (the browser) `RunsInline()` is true and every job runs on the calling thread inside `Submit`; the futures from `Async` are already ready.
+- On a platform without threads (the browser) `BackgroundRunsInline()` is true and every job runs on the calling thread inside `SubmitBackground`; the futures from `AsyncBackground` are already ready.
 
 ## Task graphs
 
@@ -174,7 +175,7 @@ For a long-lived loop that owns its thread, derive from `FRunnable` and start it
 
 ## The render thread
 
-The renderer records a frame on its own thread. `FRenderingThread::Enqueue(command)` queues a command on it, `Flush()` waits until the queue is empty and `IsInRenderingThread()` tells you where you are. Game code seldom needs these; the rule that matters is the one for console variables, covered in [Core libraries](/docs/programming/core-libraries/): a variable that render code reads is registered `RenderThreadSafe`, so every pass of a frame sees the value the game thread had when it queued that frame.
+The renderer records a frame on its own thread. `FRenderingThread::Enqueue(command)` records a command into the render thread's command pipe, `Flush()` waits until every command recorded before it has run and `IsInRenderingThread()` tells you where you are. A command is constructed in place in a linear-allocated `FCommandList` (no allocation per command once the list has grown), and a batch recorded in a `FCommandList` goes in with `FRenderingThread::Submit` under one lock. The RHI thread has a pipe of its own, and a task graph task bound to the render or RHI thread goes through the same pipe, so tasks and commands keep one order. Game code seldom needs these; the rule that matters is the one for console variables, covered in [Core libraries](/docs/programming/core-libraries/): a variable that render code reads is registered `RenderThreadSafe`, so every pass of a frame sees the value the game thread had when it queued that frame.
 
 Do not hold a pointer to game-thread data across a frame boundary in a render command. Copy what the command needs. When a GPU resource may still be read by a frame in flight, hand its destruction to `DeferredDeleteQueue::Get().Submit(lambda)`: the lambda runs a few frames later (3 by default) instead of at once. <Source path="Engine/Source/Core/Threading/Api/Threading/DeferredDeleteQueue.h" />
 

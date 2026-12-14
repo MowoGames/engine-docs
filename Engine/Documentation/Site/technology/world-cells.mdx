@@ -20,7 +20,7 @@ sources:
   - Engine/Source/Gameplay/Game/Api/Game/Components/StreamableComponent.h
   - Engine/Source/Gameplay/Game/Api/Game/Components/StreamingSourceComponent.h
   - Engine/Source/Gameplay/Game/Api/Game/MLevelStatics.h
-verifiedAt: d6595b8426
+verifiedAt: ddf1c1a43c
 ---
 
 A world cell is one square of a streaming grid, or one column of it when the grid has a cell height. The streaming manager loads the cells near your streaming sources and unloads the ones that fall behind them. Each cell owns the entities, agents, saved changes and scatter inside it, holds a collision proxy and a distant proxy mesh, and reports its state to the rest of the engine, so other systems have a stable thing to attach to. The guides say "cell"; in C++ the coordinate type is `SectorCoord` and a cell's runtime record is `StreamingSector`.
@@ -42,7 +42,7 @@ A world cell is one square of a streaming grid, or one column of it when the gri
 
 - Each grid has a cell size (default 256 m), an optional cell height for towers and caves, and three radii. A cell is requested when a source comes inside the load radius, stays while a source is inside the keep-alive radius, and is evicted past the unload radius. The manifest sets a grid's radii; `StreamingManager::SetGridRadii` changes them at run time, for example to size the load radius from a load latency measured on the running machine.
 - Sources (the player, a camera, a vehicle) register with a priority, the data layers they stream and optional regions. Cells can be always loaded or pinned, and C++ can hold a cell with `StreamingManager::RequestCell` (a teleport target, a cutscene's next shot) until `ReleaseCell`.
-- A cell carries its asset set, entity fragments, a collision proxy and its descriptor. Entity fragments spawn under a millisecond budget so a large cell does not stall a frame.
+- A cell carries its asset set, entity fragments, a collision proxy and its descriptor. Entity fragments spawn under a millisecond budget so a large cell does not stall a frame. An unloading cell is spread the same way: its journal capture runs one root at a time under that budget with the cell's entities still alive, then the entities are removed under it. A cell that comes back before its capture has finished completes the capture first, so a reload never reads a journal missing the cell's last state, and a save waits for every pending capture.
 - A resident cell farther than `wp.HLOD.ResidentDistance` draws its proxy mesh, and a streamed-out cell draws its proxy out to `wp.HLOD.FarRadius`.
 
 ### Lifecycle
@@ -276,11 +276,17 @@ Small cells load quickly and waste less memory but add boundaries and bookkeepin
 
 ## Performance and budgets
 
-- Entity fragments of a cell spawn under a millisecond budget, so a large cell does not stall one frame.
+- Entity fragments of a cell spawn under a millisecond budget, so a large cell does not stall one frame. In a streamed world the entities of a cell that unloads are destroyed under the same budget, at least one per frame, instead of all in the frame the cell unloads. A cell that comes back before its old entities are gone removes the stale ones first, so nothing is restored twice.
 - At most four cells unload per frame by default, farthest first, so a fast fly-through does not hitch.
+- The cost of a frame's classification follows the cells that can need it, not the cells that exist. Cells in memory or in flight, held cells (pinned, always loaded, requested or a dependency) and cells within a source's load radius plus the prediction lookahead, or under a streaming hint, are looked at; every other cell is Unloaded, held by nobody and out of reach, and is skipped. A world of 100 000 cells is classified like the few hundred around the player. If a source's reach is wider than the world, every cell is classified, as before. `StreamingSettings::sparseClassification` turns it off; a test holds both modes to the same transition log.
+- Asking which entities a cell owns costs that cell's entities, not the world's, so a hundred cells unloading in a flight stay cheap at a million entities.
 - Both memory budgets hold the load queue back, nearest cell first. They never evict a resident cell.
 - The ownership commit walks every owned entity. With a crowd-heavy world, lower `mwc.CommitHz`.
 - The [Mowo Render Budget Governor](/docs/technology/render-budget-governor/) has a streaming upload knob, but it moves the texture streaming cap (`r.TextureStreaming.MaxUploadBytesPerFrame`), not the cell lifecycle. Cells are limited by the budgets above.
+
+## Hitches and how they are measured
+
+A frame over 33 ms is recorded with its cause: a cell finishing its load, a pipeline compiled where it is first drawn, a garbage collection step, a GPU upload, a collision shape built inline, or entities registered with the world (`FHitchRecorder`). The cause that cost the most of the frame wins; a frame whose causes explain under a quarter of it is called unattributed rather than blamed on a guess. `mbt perf bench` carries the section as `hitches` in every bench record, and the bench host fails a row that holds an attributed hitch of 100 ms or more, or any attributed hitch at all, outside a debug build (`--bench-max-hitches`, `--bench-max-hitch-ms` and `--bench-hitch-ms` set the limits and the threshold; passing a limit judges a debug build too). The Perf Trends rules flag `hitch.count` and `hitch.worstMs`.
 
 ## Limits and known issues
 

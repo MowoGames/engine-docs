@@ -16,7 +16,6 @@ sources:
   - Engine/Source/Core/Math/Api/Math/Vec3.h
   - Engine/Source/Core/Math/Api/Math/Quat.h
   - Engine/Source/Core/Threading/Api/Threading/JobSystem.h
-  - Engine/Source/Core/Threading/Api/Threading/BackgroundPool.h
   - Engine/Source/Core/Threading/Api/Threading/FTaskGraph.h
   - Engine/Source/Platform/Platform/Api/Platform/PlatformCpuTopology.h
   - Engine/Source/Core/Events/Api/Events/EventBus.h
@@ -25,7 +24,7 @@ sources:
   - Engine/Source/Core/Memory/Api/Memory/MemoryManager.h
   - Engine/Source/Platform/Filesystem/Api/Filesystem/VFS.h
   - Engine/Source/Core/Serialization/Api/Serialization/JsonDocument.h
-verifiedAt: d6595b8426
+verifiedAt: ba43679fb4
 ---
 
 The foundation modules sit just above Platform and below everything else. This page shows what each one is for and how to use it; every type is listed in full on its [API page](/docs/api/).
@@ -114,20 +113,20 @@ jobs.WaitForCounter(batches);
 
 ### Background work and task graphs
 
-Work that must never compete with the frame (imports, thumbnails, cooks, shader compiles, file scans) goes to `FBackgroundPool`, a small set of below-normal-priority threads, pinned to the efficiency cores on a hybrid CPU, that sits beside the job system. It starts on first use with `job.BackgroundThreads` threads (0 = a quarter of the logical processors, between 2 and 4, because the job system already takes all but two cores). <Source path="Engine/Source/Core/Threading/Api/Threading/BackgroundPool.h" />
+Work that must never compete with the frame (imports, thumbnails, cooks, shader compiles, file scans) goes to the job system's background band (`JobSystem::AsyncBackground`), a small set of below-normal-priority threads, pinned to the efficiency cores on a hybrid CPU. It starts on first use with `job.BackgroundThreads` threads (0 = a quarter of the logical processors, between 2 and 4, because the job system already takes all but two cores). <Source path="Engine/Source/Core/Threading/Api/Threading/JobSystem.h" />
 
 ```cpp wrap
 #include "Core/Platform.h"
-#include "Threading/BackgroundPool.h"
+#include "Threading/JobSystem.h"
 
 #include <future>
 
-std::future<int> result = Mowo::FBackgroundPool::Get().Async([] {
+std::future<int> result = Mowo::JobSystem::Get().AsyncBackground([] {
 	return 42;
 });
 ```
 
-`Async` is `std::async` for background work: the future carries the result or the exception. A job on the pool must not wait for another pool job. `Low`-priority jobs submitted to the job system itself still run on its workers, behind the `job.BackgroundWorkerReserve` cap.
+`AsyncBackground` is `std::async` for background work: the future carries the result or the exception. A job on the pool must not wait for another pool job. `Low`-priority jobs submitted to the job system itself still run on its workers, behind the `job.BackgroundWorkerReserve` cap.
 
 `FTaskGraph` runs tasks with prerequisites and named-thread affinity. A task is handed to its thread only when its last prerequisite completes, so waiting tasks never occupy a worker, and `ENamedThreads::AnyBackground` tasks use the background pool (`job.BackgroundPool 0` sends them back to Low jobs). A `GameThread` task runs the next time the main thread pumps its queue. Waiting on an event does not idle the thread: the game thread runs main-thread tasks while it waits, and a pool worker runs queued jobs. <Source path="Engine/Source/Core/Threading/Api/Threading/FTaskGraph.h" />
 
@@ -163,7 +162,7 @@ To declare an event, derive from `Event`, add `MOWO_EVENT(Name, EventCategory::G
 
 - **The engine heap.** Global `new` and `delete` in every engine image, Feature or Kit and game module go to one mimalloc heap in Core, so memory allocated in one DLL can be freed in another. `FMemory` exposes it directly, and the engine returns freed pages to the OS (`FMemory::Trim`) after a scene switch, on the OS low-memory warning and, at most every 30 seconds, after a garbage collection. `mbt build --no-mimalloc` keeps the C runtime heap instead.
 - **The frame allocator.** `MemoryManager::FrameAlloc`, `MOWO_FRAME_NEW` and `FrameVector<T>` hand out scratch memory from a 16 MB arena that resets at the end of every frame. When the arena runs out, allocations fall back to the heap and a warning is logged; nothing fails.
-- **Allocation tags.** `MOWO_LLM_SCOPE(tag)` attributes allocations to a category, which `stat memory` shows. Tracking is compiled into every configuration but release and off until you run with `-memtrack` (or set `mowo.MemTrack 1`). See [Profiling](/docs/programming/profiling/).
+- **Allocation tags.** `MOWO_LLM_SCOPE(tag)` attributes allocations to a category, which `stat memory` shows. Tracking is compiled into every configuration but release and profile and off until you run with `-memtrack` (or set `mowo.MemTrack 1`). See [Profiling](/docs/programming/profiling/).
 
 - **The frame-slot arena.** `FFrameSlotArena` is for data that must live until a frame has left the render thread and the GPU, not just the game thread: render-graph nodes, command data. The producer of frame N allocates into slot `N % slots` from any thread (each thread bumps a private block, no lock), and `Retire(slot)` makes the slot reusable once that frame has retired. Only trivially destructible types; nothing is destroyed. <Source path="Engine/Source/Core/Memory/Api/Memory/FrameSlotArena.h" />
 
@@ -231,7 +230,7 @@ This page is the tour. Each area has a guide that covers it fully, with the rule
 | Run something later, or on a repeat | `FTimerManager`, from the world in gameplay code |
 | Tell many listeners something happened | `MulticastDelegate`, or `TMulticastDelegate` if a graph should bind it |
 | Split work across cores inside the frame | `JobSystem::ParallelFor` |
-| Do slow work without a hitch | `FBackgroundPool` |
+| Do slow work without a hitch | `JobSystem::AsyncBackground` |
 | Read a shipped file | the VFS, never a raw path |
 | Store designer data | MDF, through reflection; JSON only for manifests and tool files |
 | Allocate a lot of short-lived data in a hot loop | the frame allocator, after a profile shows the need |

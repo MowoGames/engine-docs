@@ -6,7 +6,7 @@ order: 23
 sources:
   - Engine/Documentation/Generated/console.json
   - Engine/Source/Gameplay/SceneRenderer/Api/Renderer/DeviceProfiles.h
-verifiedAt: 18505930d4
+verifiedAt: 55c5fb2c28
 ---
 
 The feature pages describe the console variables a game normally changes. This page covers the rest of the `r.*` family: tier-driven knobs, A/B switches that exist so you can compare a fast path against the old one, and tuning values for a single pass. The complete, always current list with help text is the [console variable reference](/docs/reference/console-variables/); this page groups the same variables by feature and says when each is worth touching.
@@ -24,8 +24,11 @@ The headline switches are on [Global Illumination](/docs/rendering/global-illumi
 
 | Variable | Default | What it does |
 |---|---|---|
-| `r.GI.DDGI.Hysteresis` | -1 (0.96 built in) | Steady-state temporal blend of the probe atlas. Lower converges faster and traces noisier. |
-| `r.GI.DDGI.React` | -1 (built-in value) | How sharply a probe shortens its blend when the light arriving at it really changes, so a light switching on does not take as long as a 1% drift. Runs only in the 30 frames after the lights, the distance field or the probe grid changed. |
+| `r.GI.DDGI.Hysteresis` | -1 (0.96 built in) | Steady-state temporal blend of the probe atlas. Lower converges faster and traces noisier. A probe a scene change reaches blends at 0.8 for 30 updates whatever this is set to. |
+| `r.GI.CompositeCompute` | 1 | `1` adds the filtered Global Illumination into the scene colour with a compute pass (a copy of the scene colour is read, the sum is written back) instead of a blended draw. Works on every graphics API, Direct3D 11 included. |
+| `r.GI.DDGI.HardwareTrace` | -1 | Trace the world probes' rays against the ray-tracing scene instead of the distance field. `-1` = where the Global Illumination pipeline traces in hardware, `0` = never, `1` = wherever the GPU has ray query. |
+| `r.GI.DDGI.HardwareTrace.Albedo` | 1 | In the ray-traced probe trace, shade a hit no surface card covers with the hit material's albedo texture and the instance's emissive instead of the distance field's flat voxel colour. Needs 64-bit shader integers and bindless textures. Read when the trace pipeline is built. |
+| `r.GI.FarHitSource` | 0 | Where a world probe ray that hits geometry beyond the near distance field reads its light. `0` = the far voxel radiance cascades, `1` = the coarse world probe levels' radiance maps, with the cascades filling what no level covers. |
 | `r.GI.RayDirections` | 8 | Ray sets every Global Illumination trace cycles through (the stochastic frame index modulo this), so a still camera averages them to a fixed value and `r.StochasticFrameIndex.Freeze` freezes the lighting. `0` = the free-running frame counter (A/B). |
 | `r.GI.ScreenProbes.MovingFraction` | 0.1 | Share of a screen probe's rays that must hit a moving surface before it fast-updates its history. Brightness never shortens it. |
 | `r.GI.ScreenProbes.HalfRateConverged` | 0 | `1` rests converged anchor probes on alternate frames in a checkerboard. |
@@ -56,19 +59,29 @@ The headline switches are on [Global Illumination](/docs/rendering/global-illumi
 | `r.AO.Divisor` | -1 | Resolution divisor of the ambient occlusion trace and its horizontal blur: 1 full, 2 half. |
 | `r.RTAO.TemporalClamp` | 4.0 | Width of the ray-traced AO history clamp box as a multiple of the default. |
 
+Temporal weights and history lengths in this section (`r.RTAO.TemporalAlpha`, `r.VolumetricFog.Temporal`, `r.VolumetricClouds.Temporal`, `r.GI.TemporalMaxFrames`, `r.GI.ScreenProbes.TemporalMaxFrames`, the SSR and ray-traced sun shadow blends, the probe field's update speed) are values tuned at 60 Hz. The renderer converts them to the frame time, so a history settles in the same seconds at 24, 30, 144 or 240 Hz, as it does when an unfocused editor runs slower. The upscalers' accumulation (TAA and TSR sample weights) counts jittered samples instead and does not change with the frame rate.
+
 ### Surface cache
 
 The surface cache captures cards (oriented boxes of a mesh) into an atlas that lights the bounce.
 
 | Variable | Default | What it does |
 |---|---|---|
-| `r.GI.SurfaceCache.AtlasSize` | -1 | Card atlas edge in texels, 256 to 4096 snapped to a power of two. Tier default is 1024 up to High and 2048 at Epic and above (about 36 MB and 144 MB). |
+| `r.GI.SurfaceCache.AtlasSize` | -1 | Card atlas edge in texels, 256 to 4096 snapped to a power of two. Tier default is 1024 up to High, 2048 at Epic and 4096 at Cinematic (about 36 MB, 144 MB and 576 MB). |
 | `r.GI.SurfaceCache.CardResolution` | -1 | Largest texels per card edge, 8 to 256. Tier default 64 Low and Medium, 128 High, 256 Epic and above. |
 | `r.GI.SurfaceCache.MinCardResolution` | 16 | Smallest texels per card edge, 8 to 64; also the block size of the relight work list. |
 | `r.GI.SurfaceCache.TexelDensity` | 0.0625 | Card texels per screen pixel of the card's own edge. Raise only when card-lit detail looks blocky in a mirror. |
 | `r.GI.SurfaceCache.CardsPerInstance` | 4 | Cards one instance may take from its mesh's cooked set, 1 to 32. |
 | `r.GI.SurfaceCache.CaptureBudget` | 8 | Card slots re-rasterized per capture event; `0` = no limit. Bounds the raster spike when many slots invalidate at once. |
 | `r.GI.SurfaceCache.LightSlices` | 4 | Phases the card relight is spread over, 1 to 16. |
+| `r.GI.SurfaceCache.Heightfield` | 1 | Cards for terrain: tiles of the heightfield inside the cover window each get one top-down card captured from the height texture. |
+| `r.GI.SurfaceCache.HeightfieldTile` | 32 | Edge in metres of one terrain card tile. |
+| `r.GI.SurfaceCache.HeightfieldMaxTiles` | 24 | Most terrain tiles carded at once, nearest first. |
+| `r.GI.SurfaceCache.TerrainHeightRange` | 512 | Metres above zero a terrain card's box reaches until the terrain's own height range is known. Raise for a tall terrain. |
+| `r.GI.SurfaceCache.Foliage` | 1 | Cards the nearest tall foliage instances inside the cover window through their mesh. |
+| `r.GI.SurfaceCache.FoliageMax` | 48 | Most foliage instances carded at once, nearest first. |
+| `r.GI.SurfaceCache.FoliageMinHeight` | 1.0 | Shortest foliage (metres) that is carded; grass stays out. |
+| `r.GI.SurfaceCache.OverflowLights` | 256 | Lights past the probes' 64 that the card relight still shades with, strongest first; 0 = the same 64. |
 | `r.GI.SurfaceCache.CoverageStats` | 0 | Debug: sample every Nth G-Buffer pixel to report the card-covered fraction. Costs a dispatch and a delayed readback. |
 
 Two bake switches decide what a cooked model carries: `r.Bake.MeshCards` (1) clusters surfaces into card sets, and `r.Bake.MeshSdf` (1) bakes a per-mesh signed distance field. A live (non-cooked) import bakes the field only up to `r.Bake.MeshSdf.LiveMaxTriangles` (250000; `0` = cooked models only); `r.Bake.MeshSdfThreads` (0 = every hardware thread) sets the thread count.
@@ -97,6 +110,7 @@ See [Shadows](/docs/rendering/shadows/) for the model.
 | `r.Shadow.Local.Virtual.MarkStride` | 4 | Screen-pixel stride of that marking pass, 1 to 16. |
 | `r.Shadow.Local.Virtual.LodBias` | 0 | Added to the mip a local virtual shadow pixel reads; +1 reads one mip coarser everywhere (softer, fewer pages). |
 | `r.Shadow.Local.Virtual.PoolSize` | 8192 | Texels per side of the local virtual shadow atlas, 4096 (31 x 31 page slots) or 8192 (62 x 62). |
+| `r.Shadow.LocalVsm.GpuDriven` | 1 | Plan and draw the local virtual shadow pages on the GPU (requests, page cache, page table, per-page caster lists, indirect draws). unsupported frames use the CPU planner. |
 | `r.Shadow.Local.Virtual.OnePass` | 1 | Trace the first eight shadowed virtual lights of each pixel's cluster in one compute pass. `0` = every light taps its map in the lighting pass. |
 | `r.VSM.Clipmap.FirstExtent` | 2.0 | Half-extent in world units of the finest virtual shadow map clipmap level; each level doubles it. |
 | `r.VSM.Clipmap.Levels` | -1 | Clipmap level count, 1 to 16; -1 is the fewest levels that cover `r.Shadow.MaxDistance`. |
@@ -127,8 +141,13 @@ These switches belong to the meshlet and GPU-driven paths described in [Virtuali
 | `r.Meshlet.SwRasterPixels` | build-derived | Clusters whose projected diameter is at or under this many pixels go to the compute rasterizer; clamped 1 to 127. |
 | `r.Meshlet.SwRasterDrawPixels` | build-derived | Per-draw ceiling: a draw whose bounding sphere projects wider keeps every cluster on hardware. |
 | `r.Meshlet.SwRaster.IndirectLaunch` | 1 | Size software-raster launches to the clusters actually appended. |
+| `r.Meshlet.Foliage` | 1 | Draw GPU-instanced foliage batches (grass, trees) through the cluster path, with the wind applied to the cluster vertices; `0` keeps them on their indirect draws. |
+| `r.Meshlet.Virtual.Instanced` | 1 | Draw instanced groups of a virtual mesh through the cluster hierarchy, one hierarchy row per instance; `0` keeps them on the flat cluster path. |
+| `r.Meshlet.SwRaster.Bins` | 1 | On a frame with an alpha-masked draw, sort the software rasterizer's clusters into opaque and masked bins so the alpha-test shader only runs the clusters that clip; `0` runs it on every cluster. |
 | `r.MeshletStats` | 0 | Log task-cull telemetry every N frames. |
 | `r.Mesh.CompactIndices` | 1 | 16-bit indices for meshes of at most 65536 vertices. |
+| `r.Mesh.KeepCpuGeometry` | 0 | `0` drops an imported mesh's CPU copy of its positions, UVs and indices after the upload and re-reads it from the cooked model when navmesh baking, collision, Global Illumination, picking or cloth ask for it; `1` keeps it for the life of the mesh (debugging a reader). Applies to meshes loaded after the change. |
+| `r.Mesh.CpuGeometryCacheMB` | 128 | System memory for the geometry those readers re-read; the least recently read meshes drop first. |
 | `r.AutoInstancing` | -1 | Collapse identical (mesh, material, LOD) static draws into instanced draws. |
 | `r.GpuDrivenCull` | -1 | GPU frustum and Hi-Z cull with indirect draws. |
 | `r.GpuCull.ClassicDirect` | -1 | How the classic (non-meshlet) path draws culled candidates: `0` indirect per candidate, `1` straight from the CPU frustum test, `-1` by backend capability. |
@@ -140,9 +159,8 @@ All of these are on by default and exist as A/B switches.
 | Variable | What `0` gives you |
 |---|---|
 | `r.GpuScene.ClassicSlots` | Pushes the model matrix per draw instead of reading a stable GPU-scene slot. |
-| `r.GpuScene.DirtyUpload` | Writes the instance-transform pools whole every frame. |
+| `r.GpuScene.DirtyUpload` | Writes the GPU-scene buffers whole every frame instead of only what changed. |
 | `r.GpuScene.PlanCache` | Resolves every draw's material and mesh decisions every frame. |
-| `r.GpuScene.PrevBySlot` | Repacks previous-frame matrices in member order every frame. |
 | `r.InstancingPlan.Cache` | Rebuilds the instancing groups every frame. |
 | `r.MeshRenderProxies` | Looks every entity's components up again each view instead of walking persistent proxies. |
 | `r.MaterialProxyReuse` | Copies every material's snapshot every frame. |
@@ -174,6 +192,7 @@ All of these are on by default and exist as A/B switches.
 | `r.Color.Tint` | -1000 | White-balance tint override, green to magenta, same sentinel. |
 | `r.AutoExposure.BlackBucketInfluence` | 0.0 | Weight 0 to 1 of pixels darker than the histogram floor in metering. At 0 a black sky or void no longer pulls exposure up. |
 | `r.TSR.Velocity.WeightClampingPixelSpeed` | 1.0 | Output-pixel speed per frame at which the history clamp reaches its full strength. |
+| `r.PostProcessing.PropagateAlpha` | 0 | 1 carries the frame's coverage (geometry opaque, bare sky clear) as alpha through the TSR resolve (on mobile, the main pass), motion blur, the tonemap, FXAA and the sharpen, for compositing over another background. A post-process material or the LDR TAA after the tonemap makes the frame opaque again. |
 | `r.Upscaler.DeferredRelease` | 1 | Reallocate upscaler history on resize without draining the GPU. |
 | `r.FrameGeneration.AutoHold.EngageRatio` | 1.15 | Frame generation engages once the base frame interval exceeds the refresh period times this. |
 | `r.VRS` | 0 | Variable-rate shading of the G-Buffer from a per-tile rate image (D3D12 Tier 2 or Vulkan fragment shading rate). No effect where the device has none. |

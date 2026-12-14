@@ -6,7 +6,7 @@ sources:
   - Engine/Source/Gameplay/SceneRenderer/Api/Renderer/LodCrossfade.h
   - Engine/Source/Gameplay/SceneRenderer/Api/Renderer/ScalabilityTiers.h
   - Engine/Source/Assets/AssetFormats/Api/AssetFormats/MmodelBuilder.h
-verifiedAt: 5bee6971b4
+verifiedAt: e80697f4b4
 ---
 
 A distant object does not need its full triangle count. Mowo keeps several representations of the same thing and switches between them by how much of the screen it covers: discrete mesh levels of detail (LODs) for ordinary meshes, camera-facing impostor cards for foliage, a continuous quadtree for terrain, a cluster hierarchy for [Virtualized Geometry](/docs/rendering/virtual-geometry/), and low-poly proxies for whole streamed-out sectors.
@@ -15,7 +15,7 @@ A distant object does not need its full triangle count. Mowo keeps several repre
 
 LODs are part of the cooked model. The import dialog builds them (see [Importing](/docs/content-pipeline/importing/)):
 
-- **Auto-generate** reduces LOD0 to a target triangle fraction. LOD1 keeps 35 % of the triangles and LOD2 keeps 12 % by default; `r.LOD1TriangleRatio` and `r.LOD2TriangleRatio` set the project defaults, and the import dialog overrides them per model. The reduction is a quadric edge collapse that moves each surviving vertex to its best-fit position and keeps normal and UV seams, with a deviation budget of about 2 % of the mesh size per level (4 % for the coarser ones). A level that cannot reach its triangle target inside that budget, a mesh made of small disconnected cards for example, is left out and the chain gets shorter; the engine never substitutes a vertex-clustered level, which reads as a blob. Only the merged distant proxies of large worlds and collision stand-ins may take the clustered result.
+- **Auto-generate** reduces LOD0 to a target triangle fraction. LOD1 keeps 35 % of the triangles and LOD2 keeps 12 % by default; `r.LOD1TriangleRatio` and `r.LOD2TriangleRatio` set the project defaults, and the import dialog overrides them per model. A cooked model keeps the LOD chain decided when it was built, so a mesh imported with LODs off, or one the reduction could not shrink, loads without levels; `r.Mesh.ForceRuntimeLods 1` generates them at load for such meshes instead. The reduction is a quadric edge collapse that moves each surviving vertex to its best-fit position and keeps normal and UV seams, with a deviation budget of about 2 % of the mesh size per level (4 % for the coarser ones). A level that cannot reach its triangle target inside that budget, a mesh made of small disconnected cards for example, is left out and the chain gets shorter; the engine never substitutes a vertex-clustered level, which reads as a blob. Only the merged distant proxies of large worlds and collision stand-ins may take the clustered result.
 - **Use authored LODs** folds meshes named `Name_LOD1`, `Name_LOD2` and so on into `Name`. FBX LOD groups and glTF `MSFT_lod` import the same way, and a glTF `MSFT_screencoverage` value sets where a level takes over.
 - A mesh whose simplifier recorded its measured error carries that error with it, so the renderer can place its boundaries individually instead of using one global number.
 
@@ -35,19 +35,21 @@ Each frame the renderer computes the fraction of the screen a mesh's bounding sp
 
 A mesh that carries its own error uses `r.LOD.PixelError` (default -1: follows the view-distance quality tier, 1 pixel at High): the coarser level is allowed to show at most that many pixels of simplification error before the finer one takes over. 0 ignores the per-mesh error and uses the global boundaries.
 
-Those pixels are counted at the output height, not the height the frame renders at. Under temporal upscaling or dynamic resolution the pick therefore stays where it is as the render scale changes (the same rule the meshlet cut and the terrain nodes follow; `r.MeshletLodError.UpscaleBiasMin`, default 0.5, bounds it for a very deep drop). The render budget governor moves `r.LOD.PixelError` by at most 0.1 pixel per evaluation, so the scene's levels slide rather than jump, and the meshlet cut ignores any value above 2.
+Those pixels are counted at the output height, not the height the frame renders at. Under temporal upscaling or dynamic resolution the pick therefore stays where it is as the render scale changes (the same rule the meshlet cut and the terrain nodes follow; `r.MeshletLodError.UpscaleBiasMin`, default 0.5, bounds it for a very deep drop). The render budget governor moves `r.LOD.PixelError` by at most 0.1 pixel per evaluation, so the scene's levels slide rather than jump, and the meshlet cut ignores any value above 2. While `r.LOD.PixelError` follows the quality tier, the cluster cut also leaves out the tier's own loosening (Low 2 px, Medium 1.5 px): clusters stay at the 1 px reference on every tier, and only the governor's raise coarsens them.
 
 `r.MeshLOD` is the master switch (-1 code default, 0 off, 1 on). With it off every mesh draws LOD0.
 
 ### Crossfade
 
-A level change would pop, so both levels draw during the switch with complementary screen-door masks, and temporal anti-aliasing smooths the pattern. `r.LODCrossfadeTime` is the window in seconds (default 0.2); 0 switches at once. The fade state is kept per entity and submesh, so a mesh with several sections fades each section on its own.
+A level change would pop, so both levels draw during the switch with complementary screen-door masks, and temporal anti-aliasing smooths the pattern. `r.LODCrossfadeTime` is the window in seconds (default 0.2); 0 switches at once. The fade state is kept per entity and submesh, so a mesh with several sections fades each section on its own. A jump of two or more levels at once (a fast dolly, a teleport) fades straight from the level on screen to the new one instead of switching.
 
 A draw that renders through the meshlet cluster hierarchy never crossfades: the dithered fade is two draws, which the meshlet path does not take, so a fade would have pulled the mesh out of the hierarchy for the whole window and drawn two classic levels instead. Its level still switches (with the same hysteresis) for shadows, ray tracing and wind foliage, and terrain splat, wind foliage and skinned meshes without a skinned meshlet pipeline keep the fade.
 
 ### Residency
 
 `r.MeshStreaming` (default 1) registers meshes that carry LODs with the streaming manager, which can evict a level the camera is not using and restore it on demand. When the GPU's device-local memory passes 95 % of the budget the OS grants, `r.TextureStreaming.VramPressure` shrinks the texture and mesh-LOD pools until usage relaxes below 85 %.
+
+An imported mesh also does not keep a second copy of its geometry in system memory. After the upload the CPU positions, UVs and indices are dropped, and the systems that read triangles on the CPU (navmesh baking, collision shapes, Global Illumination distance fields, picking in the editor, cloth) re-read them from the cooked model the first time they ask. `r.Mesh.CpuGeometryCacheMB` (default 128) bounds what those readers keep; `r.Mesh.KeepCpuGeometry` set to 1 keeps every imported mesh's copy for its whole life, for debugging a reader. Meshes with no cooked model to re-read from (primitives, procedural and blend-shape meshes) always keep theirs.
 
 ## Culling small things
 
@@ -80,6 +82,8 @@ In a streamed world, a sector that is streamed out can still draw a low-poly pro
 | `wp.HLOD.ResidentDistance` | 1000 | A resident sector past this distance draws its proxy instead of its entities; gameplay, physics and streaming are untouched. 0 keeps resident sectors drawing entities |
 | `wp.HLOD.Atlas` | 1 | Draw the proxy with its baked albedo and normal atlas when the cook produced one |
 | `wp.HLOD.AtlasSize` | 256 | Atlas edge baked into each proxy at cook, 16 to 2048, rounded up to a power of two; 0 keeps per-object vertex colours only |
+
+A distant proxy is simplified with the same attribute-aware collapse as a render level: borders pinned first, then free, with the error allowance doubling each retry up to a fixed cap. It never falls back to vertex clustering, which ignores normals and UVs and welds across seams; a proxy level the cap cannot reach is simply not made. Only the collision proxy of a sector may cluster, because collision has no attributes to keep.
 
 ## Check what you see
 

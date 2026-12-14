@@ -1,7 +1,7 @@
 ---
 title: IK, retargeting and motion matching
 sidebarTitle: IK and retargeting
-description: Foot placement and hand IK, full-body IK, look-at and spring bones, control rigs, retargeting between skeletons, motion matching, morph targets and lip-sync.
+description: Foot placement and hand IK, full-body IK, look-at and spring bones, control rigs, retargeting between skeletons, motion matching, the ML deformer, morph targets and lip-sync.
 order: 14
 sources:
   - Engine/Source/Gameplay/Game/Api/Game/Components/IKComponent.h
@@ -18,6 +18,8 @@ sources:
   - Engine/Source/Simulation/Animation/Api/Animation/Components/ControlRigComponent.h
   - Engine/Source/Simulation/Animation/Api/Animation/Retargeting.h
   - Engine/Source/Simulation/Animation/Api/Animation/RetargetAsset.h
+  - Engine/Source/Simulation/Animation/Api/Animation/MotionDatabaseAsset.h
+  - Engine/Source/Simulation/Animation/Api/Animation/MLDeformer.h
   - Engine/Source/Simulation/Animation/Api/Animation/HumanoidRigProfile.h
   - Engine/Source/Simulation/Animation/Api/Animation/AnimClipCompatibility.h
   - Engine/Source/Gameplay/Game/Api/Game/Components/RetargetComponent.h
@@ -27,7 +29,7 @@ sources:
   - Engine/Source/Gameplay/Game/Api/Game/Components/MorphComponent.h
   - Engine/Source/Gameplay/Game/Api/Game/Components/LipSyncComponent.h
   - Engine/Source/Gameplay/Game/Api/Gameplay/LipSyncSystem.h
-verifiedAt: b7928c36b
+verifiedAt: 55c5fb2c28
 ---
 
 These features adjust or replace the pose that the [animation graph](/docs/gameplay/animation/) produces. Each is a reflected component placed next to the character's Animator, and the animation system runs them in a fixed order after blending: full-body IK, foot placement, two-bone goals, hand IK, chain IK, look-at and spring bones, then the control rig.
@@ -128,7 +130,7 @@ An animation graph names clips of its own rig. To drive a different skeletal mes
 
 ### Clips from other files
 
-**External Clips** lists extra sources for the animator: a standalone `.anim` asset or another model file whose clips should join the list. A clip is accepted when most of its bone tracks name bones of the animator's skeleton (60 percent by default); an incompatible one is refused with a warning naming it, so retarget it (set a source mesh) instead. Animation units are not rescaled on import: clips and skeleton are assumed to come from the same exporter.
+**External Clips** lists extra sources for the animator: a standalone `.anim` asset or another model file whose clips should join the list. A clip is accepted when most of its bone tracks name bones of the animator's skeleton (60 percent by default); an incompatible one is refused with a warning naming it, so retarget it (set a source mesh) instead. Animation units are not rescaled on import: clips and skeleton are assumed to come from the same exporter. A clip borrowed from a model whose bones are numbered differently is rebound to the animator's skeleton by bone name, so it plays on the right bones. An animation-only model file takes its animated nodes as its own skeleton, so its clip tracks keep their bone names. An FBX take or glTF animation that animates nothing is skipped on import and no longer appears as an empty clip 0.
 
 To turn an animation-only file (an FBX that carries just motion) into assets, fill **Animation - Bind to a skeleton** in the model import dialog with the target `.skel`. The import writes one `.anim` per clip, named after the source file and the clip (`Walk_Run` for clip `Run` of `Walk.fbx`), bound to that skeleton; it is refused, with a hint to retarget, when fewer than half of the tracks match its bones. Reimporting keeps the clips' ids.
 
@@ -136,7 +138,7 @@ To turn an animation-only file (an FBX that carries just motion) into assets, fi
 
 Motion matching replaces the state machine's choice of clip. Every frame of the database's clips is a candidate with a feature vector built from the future and past trajectory and a few bone positions and velocities. At each search, the character's current pose and desired trajectory are compared with the database, and the closest frame wins. Transitions are blended with inertialization. <Source symbol="FMotionMatchingDatabase" />
 
-The clips must carry root motion; an in-place clip has no trajectory. Build the database in code from a feature schema (which bones, which time horizons, which weights) and the clip list, then hand it to a `MotionMatching` component and feed it the desired velocity and facing from your movement code each frame. With no animation graph, motion matching drives the character; with one, only states flagged to use motion matching hand over the pose. <Source symbol="MotionMatchingComponent" />
+The clips must carry root motion; an in-place clip has no trajectory. Build the database in code from a feature schema (which bones, which time horizons, which weights) and the clip list, then hand it to a `MotionMatching` component and feed it the desired velocity and facing from your movement code each frame. With no animation graph, motion matching drives the character; with one, a state flagged to use motion matching hands over the pose, and a **Motion Matching** node in the pose graph (see the [animation graph editor](/docs/editor/anim-graph-editor/)) puts the matched pose anywhere in the graph, for example under a layered upper-body blend. <Source symbol="MotionMatchingComponent" />
 
 | Field | Default | Effect |
 | --- | --- | --- |
@@ -164,8 +166,30 @@ The Motion Matching nodes take the actor that carries the component:
 - **Pose search**: `SearchMotionDatabase` runs a search immediately from the current trajectory and pose without switching to the result. Read the result with `GetLastMotionSearchCost`, `GetMotionFrameClipIndex` and `GetMotionFrameTime`.
 - **Playback**: `GetMotionMatchFrame`, `GetMotionMatchClipIndex`, `GetMotionMatchClipTime` and `IsMotionMatchMirrored` report what is playing. <Source path="Engine/Source/Gameplay/Game/Api/Game/MMotionMatchingStatics.h" />
 
+### The motion database asset
+
+A motion database is an asset, `.motiondb` (Create menu, Animation, Motion Database). It holds the feature schema (root bone, sample rate, future and past horizons, key bones with their channels and weights), the clip list with per-clip tags, tag ranges, blocked ranges, looping and mirroring, the mirror table path, the preview model and the search tuning. It opens in its own Motion Database editor. **Clips** lists the entries with a picker over the clips of a preview model you choose (the asset remembers the choice and reopens on it; the database still stores each clip by name and package id, not the model), loop and mirror toggles and a tag list. **Build** builds the searchable database on that model, and **Channels** then shows the feature vector's channels (each trajectory sample and key bone, with its dimensions), the build statistics (frame and clip counts, blocked frames, tag populations, channels with no variance) and a cost breakdown between any two frames, which says which channel made one frame beat another. **Details** holds the search tuning and the warnings for every setting that cannot work: no root bone, a zero sample rate, a bone listed twice, a mirrored clip without a mirror table. <Source symbol="FMotionDatabaseAsset" />
+
+The asset is authoring data only. In code, `FMotionDatabaseAsset::Build` takes the skeleton, a resolver that turns each clip entry into a clip already bound to the skeleton, and the mirror table, and returns the searchable database through the derived data cache. `LoadMirrorTable` reads the mirror table path through the virtual file system, so a packaged build resolves it from the archive; the schema is version 2 (the preview model), and an older engine refuses a newer file. A clip that does not resolve, a bone the skeleton lacks or a mirrored entry with no table fails the build with the reason. An entry listed twice (the original and its mirror) shares one clip.
+
+To see why a frame won, `FMotionMatchingDatabase::DescribeStats` reports frame and clip counts, blocked frames, how many frames carry each tag and the spread of every channel (a channel with no spread is flagged: it can match nothing). `ChannelLayout` names the slices of the feature vector, and `CostByChannel` splits the distance between a frame and a query across them, so a winner dominated by one channel points at the weight to retune.
+
 <Callout type="note">
-There is no editor asset for a motion matching database yet. You build it in C++ with `FMotionMatchingDatabase::Build` or `BuildCached`, which caches the result in the derived data cache.
+The search is an exact nearest-neighbour search pruned by per-block bounds, not a KD-tree: it returns the same frame as a full scan and never misses the true best match, which an approximate tree can.
+</Callout>
+
+## ML deformer
+
+Linear skinning cannot show a flexed bicep or the fold of cloth at a bent knee. The ML deformer learns those corrections from a simulation: a small network turns the pose into the weights of a few corrective morph targets, so the mesh deforms through the same morph path every blend shape uses. Training is offline; the engine runs the trained model. <Source symbol="FMLDeformerAsset" />
+
+1. **Capture.** Run your simulation (cloth, soft body, a muscle rig) over a set of poses. For each frame, give `FMLDeformerTrainingSet::AddFrame` the final global pose and the simulated vertex positions. It stores the pose as the model input (six numbers per input bone: the rotation relative to the bind rotation) and, per vertex, the bind-space delta that makes linear skinning land on the simulated surface. `SaveToFile` writes a `.mldtrain` file. <Source symbol="FMLDeformerTrainingSet" />
+2. **Train.** `python Tools/MLDeformer/train_mldeformer.py body.mldtrain --out Assets/Body/body --bones spine_02,upperarm_l,upperarm_r --targets 16` needs only numpy. It fits a PCA basis of the deltas (the corrective shapes), trains an MLP from pose to basis weights, folds the input normalization into the network, and writes `.mldbasis`, `.mldmodel`, a `.mldeformer` asset wired to them and, when the `onnx` package is installed, an `.onnx` copy of the network. The script's header documents the three binary formats.
+3. **Use.** Add an **ML Deformer** component beside the Animator and Morph components and point it at the asset. The model reads the pose after the animation pass and writes the weights of the targets named `OutputTarget` in the asset, before the morph pass applies them. **Weight** fades the correction in and out.
+
+The **ML Deformer** asset (Create menu, Animation) lists the input bones, the output targets, the model files and the output range; its Validation page reports what is missing. With an ONNX file named in the asset and the ML module loaded (the editor), the model runs on the GPU through ONNX Runtime's WebGPU provider and falls back to the CPU provider where there is no adapter; in a build without the ML module, or when the ONNX model does not load, the `.mldmodel` network runs on the CPU. The component shows which one answered. The corrective shapes are attached to the mesh as morph targets the first time the model meets it. A mesh that already has morph targets (a face rig) keeps them: the corrective shapes are appended after them, so the face's weights keep their indices and both sets blend. The basis must have been captured on that same mesh (its vertex count has to match, or the component's status says so).
+
+<Callout type="note">
+Only the pose-to-weights model is learned. The deformation itself is the morph path, which for skinned meshes is evaluated on the CPU; a model that writes per-vertex deltas on the GPU is not part of this design.
 </Callout>
 
 ## Morph targets

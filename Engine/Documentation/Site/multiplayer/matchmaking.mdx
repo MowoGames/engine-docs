@@ -7,7 +7,7 @@ sources:
   - Engine/Source/Network/Networking/Api/Networking/Subsystems/MMatchmakingSubsystem.h
   - Engine/Features/MowoMatchmaking/MowoMatchmaking.mfeature
   - Engine/Features/SteamPlatform/SteamPlatform.mfeature
-verifiedAt: d6595b8426
+verifiedAt: 55c5fb2c28
 ---
 
 Matchmaking turns "this player wants a game of mode X" into "join this address". The engine owns one small interface, `IMatchmakingService`, and a facade, `FMatchmaking`, that every game uses the same way. What actually finds the match is a Feature or Kit behind that interface, in the way Steam and Discord sit behind `IOnlineService`:
@@ -81,6 +81,10 @@ void FindMatch() {
 
 Callbacks fire from the engine loop's online update, on the main thread. `FMatchmaking::Poll(ticketId, out)` reads the same state, and `FMatchmaking::Cancel(ticketId)` ends a search.
 
+## From C++
+
+The nodes below are the C++ API too: `MMatchmakingSubsystem` is an engine subsystem in the Networking module, so game code calls `GEngine->GetSubsystem<MMatchmakingSubsystem>()->StartMatchmaking(mode, region, skill)` and the rest of its functions. There is nothing to link beyond Networking.
+
 ## Visual Scripting
 
 `MMatchmakingSubsystem` is the node set. Searching is event-less by design: start it, then read the state on a timer, or wait on **Consume Matchmaking Update**, which is true once per change.
@@ -147,6 +151,28 @@ How it matches:
 - **Region**: the same region (or an empty one) matches at once; different regions only after both tickets waited `regionWidenSeconds`.
 - **Attributes**: a key both tickets carry must agree. `map` is also sent to the game server as the map to load.
 - **Latency**: the game measures its own round trip to each region and sends it as `RegionLatencyMs` (Visual Scripting: Set Matchmaking Region Latency) with a limit (`MaxLatencyMs`, **Max Latency** in settings, Set Matchmaking Max Latency). The matchmaker never offers a match to a game server whose region is farther than any ticket in the match allows; a region with no reported latency is not held against a server. A match whose only servers are too far ends as `NoCapacity` with a latency message. The Feature or Kit applies the same limit to the connection it is handed.
+
+### Start short and fill with bots
+
+A mode can start with whoever is there. Set `backfillBots` and the matchmaker forms the match once `minHumans` players (at least one) have waited `startAfterSeconds`, the max wait, instead of waiting for the full size. The allocation it hands the game server carries the bot rules, and the server fills every empty slot up to `playersPerMatch` with AI bots. A player matched while the match is inside its backfill window is sent to that same server and takes a bot's slot. After the window the roster is fixed: nobody joins and a player who leaves is not replaced.
+
+```json title="modes.json"
+{
+  "modes": {
+    "battle-royale": { "playersPerMatch": 100, "startAfterSeconds": 20, "backfillBots": true, "minHumans": 1, "backfillWindowSeconds": 90 }
+  }
+}
+```
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `playersPerMatch` | 2 | Target size: humans plus bots |
+| `startAfterSeconds` | 30 | Max wait before the match starts with fewer humans |
+| `backfillBots` | false | Turns the whole feature on for this mode |
+| `minHumans` | 1 | Fewest humans that start the match. 1 keeps bots from playing alone; 0 lets a soak queue start a match whose ticket player is filled out by bots |
+| `backfillWindowSeconds` | 60 | Time after the start in which humans replace bots |
+
+The bot rules travel to the server as the allocation attributes `bots.enabled`, `bots.target`, `bots.max_wait`, `bots.min_humans` and `bots.backfill_window`. Only the matchmaker's mode configuration sets them: a `bots.` attribute on a ticket is dropped, so a client cannot turn bots on or change the size. A server must advertise a capacity of the full target to be offered a bot match. How the server runs the bots is on the [Dedicated server](/docs/multiplayer/dedicated-server/) page.
 
 <Callout type="note">
 The matchmaker keeps everything in memory. Restarting it drops every queued ticket and every registered game server; clients see their ticket fail and servers register again on their own.
