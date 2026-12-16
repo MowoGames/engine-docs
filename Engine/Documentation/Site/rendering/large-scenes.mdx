@@ -3,7 +3,7 @@ title: Large models and scenes
 description: What the engine does with a Sponza-size level, where its frame time goes per quality tier, and the settings that decide whether it runs well.
 order: 5
 sources:
-  - Engine/Source/Gameplay/SceneRenderer/Api/Renderer/SceneRenderer.h
+  - Engine/Source/Gameplay/SceneRenderer/Api/Renderer/ISceneRenderer.h
   - Engine/Source/Render/Renderer/Api/Renderer/GeometryPool.h
   - Engine/Source/Render/Renderer/Api/Renderer/MeshletPool.h
   - Engine/Source/Gameplay/AssetSystem/Api/AssetSystem/ImageDecode.h
@@ -33,20 +33,19 @@ The Sponza in Play at 1920×1080, the level's cinematic camera flying through th
 | High | 78 fps | 44 fps | 13.2 ms | GI sampling 3.3, shadows 2.3, transparency 1.4, GI denoise 1.4, SSR 1.4, G-buffer 1.1 |
 | High, GI off | 121 fps | 70 fps | 8.6 ms | shadows 1.8, G-buffer 1.7, SSR 1.3 |
 | Epic | 32 fps | 16 fps* | 31.6 ms | GI sampling 8.2, shadows 5.0, ray-traced GI gather 4.0, reflections 4.2 (screen trace 0.5, ray-traced world leg 2.8) |
-| Cinematic | 19 fps | 11 fps | 44.9 ms | GI sampling 7.9, SSR 7.1, volumetric fog 6.1, ray-traced sun shadow 6.0, GTAO 5.1, RTAO 4.5 |
 | High at 2560×1440 | 51 fps | 23 fps | 19.8 ms | GI sampling 4.9, shadows 3.9, SSR 2.2 |
 
 \* Measured before Epic traced its screen-space reflections at half resolution, as High does: that cut the reflection passes from 7.9 to 4.1 ms (Auto 27-30 fps before, 32 after) with an image inside the noise of two full-resolution captures of the same view.
 
 Drawing the geometry — the G-buffer pass with its culling — costs about 1 ms of a High frame. The meshlet G-buffer (Epic and up) did not lower it on the Sponza: forced on at High it drew the level in the same 1.2 ms, but at that time its cluster pool held only 38 of the level's 446 meshes, so High keeps the classic indirect draws (see [Very dense meshes on Epic](#very-dense-meshes-on-epic)). The rest is lighting: Global Illumination, shadows and screen-space reflections, all of which scale with the number of pixels and with the tier. So:
 
-- **Epic and Cinematic are not for a mid-range GPU.** They add ray-traced and SDF features whose cost on a 3050 is three to four times High's whole frame. On such a card use High or Medium.
+- **Epic is not for a mid-range GPU.** It adds ray-traced and SDF features whose cost on a 3050 is three to four times High's whole frame. On such a card use High or Medium.
 - **Render fewer pixels.** Auto upscaling roughly doubles the frame rate at every tier for little visible loss; native rendering on a mid-range GPU is the most expensive single choice after the tier.
 - **Global Illumination is the largest single cost on High** (about 4.6 ms of 13.2). A project that does not need dynamic indirect light can turn it off in Project Settings.
 
 ## Very dense meshes on Epic
 
-On Epic and Cinematic, static meshes with an import-built cluster hierarchy draw through the meshlet G-buffer: the GPU picks, per cluster, the coarsest level whose error stays under a pixel and culls clusters against the frustum and the previous frame's depth. Two things decide whether a large level gets that benefit:
+On Epic, static meshes with an import-built cluster hierarchy draw through the meshlet G-buffer: the GPU picks, per cluster, the coarsest level whose error stays under a pixel and culls clusters against the frustum and the previous frame's depth. Two things decide whether a large level gets that benefit:
 
 - **GPUs without mesh shaders cull on compute.** Metal and Direct3D 11 have no mesh pipeline, so with the meshlet G-buffer on they cull clusters in a compute pass and draw the survivors indirectly (`r.Meshlet.ComputeFallback`). Skinned and masked draws stay on the classic path.
 - **Which defaults are measured.** Whether High should run the meshlet G-buffer, and whether the compute software raster, the meshlet virtual-shadow-map casters and the coarse ray-tracing structures turn on by default, is decided from interleaved A/B frame times on the Sponza and on generated many-light and open-world levels, not assumed. Until a switch has those numbers it stays off by default and can be turned on per project.
@@ -88,28 +87,6 @@ Point, spot and rectangle lights are sorted into a froxel grid (64 pixel cells, 
 
 The screen-probe Global Illumination gather keeps its ray count near the 1080p cost: above 2 073 600 allocated pixels the rays per probe fall in proportion (`r.GI.ScreenProbes.RayBudgetPixels`, never fewer than 32).
 
-## Many small meshes
-
-A voxel world is thousands of small meshes, one per chunk, each its own entity with a Mesh Renderer, edited and re-meshed all the time. The `voxel-chunk-scale-test` row (RendererTests) measures exactly that: 1 024 to 8 192 chunk entities of about 1 000 triangles in a 32×32 grid, one shared material, drawn through the same path a level takes (scene gather, instancing plan, GPU culling, cascaded shadows), on the reference RTX 3050 at 1280×720 with a development build and nothing else compiling. Milliseconds of CPU per frame for the game and render side together:
-
-| Chunk entities | 1 024 | 2 048 | 4 096 | 8 192 |
-| --- | --- | --- | --- | --- |
-| Nothing changes | 1.7 | 2.6 | 4.1 | 7.5 |
-| 5 % change transform every frame | 2.0 | 3.0 | 4.8 | 10.4 |
-| 5 % swap mesh every frame | 1.8 | 2.8 | 4.6 | 9.3 |
-| 20 % change transform every frame | 2.7 | 4.3 | 8.0 | 14.4 |
-| Camera orbiting | 2.7 | 4.5 | 8.0 | 16.2 |
-| 200 chunks created and destroyed per second | 3.2 | 4.7 | 7.0 | 14.0 |
-| GPU frame, nothing changes | 2.4 | 2.9 | 3.9 | 5.2 |
-
-- **Vulkan and D3D11 are in the same range:** 8 192 still chunks cost 8.9 ms on Vulkan and 6.4 ms on D3D11, and with a moving camera 11 ms and 20 ms. Run under the validation layers (`--gpu-validation`) the same frame takes about twice as long.
-- **The cost is linear in the number of chunks:** about 0.8 ms plus 0.85 µs per chunk when nothing changes. The scene already keeps what a static chunk needs between frames (the render proxies, the draw commands, the instancing plan and the GPU scene slots), so a chunk that does not change costs its gather, its draw record and its hash, not a rebuild. The GPU scene's buffers are written from a list of the slots that changed, so a still chunk uploads nothing and the upload no longer compares every buffer against the whole scene each frame. Changing 1 % to 5 % of the chunks adds under 3 ms at 8 192; a stream of fresh meshes costs the mesh creation (0.23 ms each) on top.
-- **Memory runs out before the CPU does.** A 1 000-triangle chunk takes about 0.5 MB of VRAM (its own buffers and its copy in the geometry pool) and 60 KB of system memory; a 2 000-triangle chunk about 0.9 MB. 8 192 chunks of 1 000 triangles fill 6.2 GB of the card's 8.
-- **A moving camera is the most expensive change**, because every cascade of the sun's shadow redraws the chunks it reaches when the camera slides it; see [Shadows](/docs/rendering/shadows/).
-- **Background jobs no longer stall the frame.** A frame that renders 4 096 chunks while 5 ms background jobs run on every worker took 26 ms (59 ms at worst) before the engine capped the workers background jobs may hold; it takes 6 ms now.
-
-The row judges the still scene, 5 % transform changes, 5 % mesh swaps and the 200 per second churn against bars of the form *base + per-chunk cost × chunks* with 30 to 50 % of headroom over these numbers, so a change that makes the per-chunk path slower fails it. The goal for a voxel world is 4 ms of CPU for 8 192 still chunks; today's 7.5 ms is above it, and the remaining time is spread over the passes (scene gather 15 %, G-buffer 30 %, shadows 15 %, instancing plan 13 %) rather than in one place. `--chunk-sizes=<list>`, `--chunk-tris=<n>` and `--chunk-frames=<n>` change the experiment.
-
 ## Culling what cannot be seen
 
 The first phase of the occlusion cull tests last frame's depth through last frame's camera, for meshes, instances, meshlet clusters and foliage alike. Testing it through this frame's camera compared each object with depth from another screen position, so while the camera moved, visible objects were held back to the second phase, and foliage, which has no second phase, blinked at the edges of walls. Each mesh's visible-last-frame bit is kept by its slot in the GPU scene, so a mesh that spawns or starts a level crossfade no longer shifts the history of every mesh after it. The second phase draws the leftover meshlet clusters with one dispatch per batch of meshes that share a material, not one per mesh.
@@ -136,7 +113,7 @@ Today the index answers the camera's own questions: which skinned characters are
 
 ## Check your own settings
 
-The editor keeps the tier and upscaling mode you pick in your user settings, and they apply to every project you open. If a level runs far slower for you than the table above, check the **Quality** preset and the upscaling mode you saved: Epic with native rendering costs a 3050 about five times what High with Auto costs. On a GPU with less than 10 GB of memory the Quality card and **Project Settings > Scalability** say so under Epic and Cinematic, with the rate the reference card measured.
+The editor keeps the tier and upscaling mode you pick in your user settings, and they apply to every project you open. If a level runs far slower for you than the table above, check the **Quality** preset and the upscaling mode you saved: Epic with native rendering costs a 3050 about five times what High with Auto costs. On a GPU with less than 10 GB of memory the Quality card and **Project Settings > Scalability** say so under Epic, with the rate the reference card measured.
 
 To see the numbers for your own level, enable `stat.FrameStats 300` in the console: every 300 frames the log lists the CPU frame, the GPU frame and every GPU pass with its time.
 

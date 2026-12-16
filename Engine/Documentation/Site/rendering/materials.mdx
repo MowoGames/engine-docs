@@ -158,7 +158,7 @@ The shading model is a per-material setting, not a graph expression (<Source sym
 
 | Model | Use for |
 |---|---|
-| `DefaultLit` | Ordinary GGX surfaces |
+| `DefaultLit` | Ordinary surfaces, shaded as UE's DefaultLit: GGX distribution, Smith-joint visibility and Schlick Fresnel toward a reflectance of `saturate(50 × F0.g)` at grazing angles, with the multiple-scattering energy terms of the BRDF lookup table, so a rough metal keeps the energy a single-scattering lobe loses. The Lambert layer keeps what the specular lobe does not reflect for the view direction, `1 − E`. A dielectric reflects `0.08 × Specular` at normal incidence (the default Specular of 0.5 is 4%); a metal ignores Specular and takes its reflectance from the base colour. Specular is a scalar on the material and a pin on the graph's Output node, written to its own G-Buffer target; a decal that affects metallic or roughness also blends its own Specular into it. A material instance uses its parent's Specular. Ray-traced reflection hits and the path tracer use the default 0.5. Every lit pass, MegaLights and the path tracer use the same lobe. |
 | `Unlit` | Emissive-only surfaces; lighting is skipped |
 | `Subsurface` | Wrap diffuse, blurred by the screen-space subsurface pass (skin, wax, marble, jade). **SSS Radius (m)** sets how far the light scatters in metres of world space, so the look does not change with the camera; **SSS Reach R/G/B** scales that reach per channel (skin keeps 1, 1, 1, wax pulls blue in, jade pulls red in). A radius of 0 keeps the screen-space width of `r.SSS.Width` pixels. **SSS Profile** names a shared `.sssprofile` asset (Create > Subsurface Profile; its `radius` and `reach` are edited in the generic asset editor) that replaces the material's own radius and reach, so one "wax" or "skin" profile drives every material that references it; the material re-reads it when it reloads. Up to 255 distinct radius and reach pairs per session; `r.SSS.MaxRadiusPixels` caps the blur on close-ups and `r.SSS.PerChannelReach 0` shares one reach for speed. |
 | `ClearCoat` | A second specular lobe (car paint, lacquer). `r.Material.ClearCoat 0` turns the lobe off everywhere. |
@@ -204,6 +204,8 @@ A micro-normal detail with tiling and a mask is the existing detail normal: bind
 
 **Reduced resolution** (on the Material Output node in the Material Editor, `reduced_resolution` in the file) draws a translucent material into the reduced-resolution translucency target, at `r.Translucency.SeparateResolution` of the screen's size, composited with a depth-aware upsample. Use it for large soft surfaces such as smoke cards, haze and glow shells. Water, thin translucent and Modulate materials ignore it, and a material graph uses it only with Alpha blending. See [Post-processing](/docs/rendering/post-processing-and-volumes/#reduced-resolution-translucency).
 
+**Output velocity** (on the Material Output node, `output_velocity` in the file) makes a translucent mesh write its own motion vectors, depth-tested so the nearest surface owns each pixel. Without it a moving glass pane, or a window seen from a moving camera, is reprojected by temporal anti-aliasing and motion blur with the motion of the opaque surface behind it, and it smears. Turn it on for solid-looking translucency (glass, vehicles' windows, ice); leave it off on faint or thin layers, whose background should keep its own motion. The whole mesh writes, including texels its texture leaves transparent. `r.Translucency.Velocity 0` switches it off everywhere. Particles do not write velocity, and over the sky the volumetric clouds' motion replaces it.
+
 Translucent surfaces take their ambient light from the Global Illumination probes (without Global Illumination they use the sky-over-ground hemisphere scaled by the material's ambient occlusion, not a flat term), and reflective glass casts one reflection ray from High up. Outside the browser build, the nearest reflective glass surface also gets a screen-space reflection traced from its own surface. See [Sky, fog and reflections](/docs/rendering/sky-and-reflections/#glass-reflections).
 
 Translucent surfaces are shadowed the way the opaque surfaces beside them are. The sun reaches them through the same cascades, soft shadows, virtual shadow map, far SDF shadows and cloud shadows, and its glint on water and clear coat is shadowed too. They take the sun, point and spot lights through the same surface response and falloff as an opaque surface, so a translucent and an opaque surface of the same colour under the same light match. Point, spot and Rect lights light them, Rect lights through the same area integral, each with its local shadow. A light that MegaLights shades gets a short screen-space shadow ray on translucent surfaces instead. A few light features still reach opaque surfaces only: IES profiles, cookies and light functions, contact and capsule shadows, and light channels. See [Shadows](/docs/rendering/shadows/).
@@ -243,10 +245,20 @@ An instance does not own its parent. Whoever holds the parent's reference, usual
 
 A **Collection Parameter** node reads one named value of a `.mpc` Material Parameter Collection. Every material that names it follows the value, which gameplay sets per world; see [Material parameter collections](/docs/rendering/material-parameter-collections/). Use it for values that many materials share (a scan pulse, a flashlight tint, global wetness) and a Scalar or Vector Parameter for values that belong to one material or its instances.
 
+### The environment collection
+
+The engine writes one collection itself, `Engine/Environment`, once a frame: `Wetness` (a scalar, 0 to 1, how soaked the ground is), `WindDirection` (a vector, the unit XZ heading in x and y) and `WindSpeed` (a scalar, metres per second). Point a Collection Parameter node at it to make a surface darker and glossier when it is wet, or to bend a shader with the wind. The values come from the Weather actor ([Weather and wind](/docs/rendering/weather-and-wind/)), so changing the weather never recompiles a material. A draw that the material feature set strips to Detail or Base reads `Wetness` as 0.
+
+Materials saved with the old Detail Channel, World Context and Surface Response nodes still load and are rewritten when they do: a Wetness channel or value, and the wind values, become Collection Parameter nodes on this collection, World Context Time becomes a Time node, and Surface Response becomes a Material Layer Blend whose alpha is `Wetness` (times its old mask). The gain and every other ground channel (snow, mud, dust and the rest) are gone: a node that read one now reads 0 and logs a warning, and a layer blended on one shows its base layer. Resave the material to keep the rewritten graph.
+
+### Feature sets
+
+A draw uses the finest of five feature sets its distance and the quality level allow: Full (everything, parallax occlusion included), Deformation, Weather (the wetness response and the detail overlays), Detail and Base. `r.Material.FeatureProfile` names the finest set for each scalability tier from Low to Cinematic (default `Deformation, Full, Full, Full, Full`), `r.Material.FeatureTier` reads the profile at a fixed tier (-1 follows the view-distance tier), and `r.Material.FeatureSet` forces one set for every draw (-1 follows the profile).
+
 ## Textures
 
 - Normal maps are block-compressed to BC5, which stores two channels. Every shader rebuilds Z with `MowoUnpackTangentNormal`; do the same in your own HLSL.
-- While a temporal upscaler is active, texture samples take a negative mip bias so they keep output-resolution detail (`r.MaterialMipBias.Auto`). TSR adds 0.3 of a level more, at native resolution too, for the softening its jitter causes (`r.MaterialMipBias.Jitter`); the built-in TAA adds none.
+- While a temporal upscaler is active, texture samples take a negative mip bias so they keep output-resolution detail (`r.MaterialMipBias.Auto`). TAAU adds 0.3 of a level more, at native resolution too, for the softening its jitter causes (`r.MaterialMipBias.Jitter`), also when it runs at 100% as the scene's TAA.
 - Terrain and large surfaces can use [virtual texturing](/docs/rendering/virtual-texturing/).
 - Each texture picks its own filter: Nearest for pixel art, Bilinear, Trilinear or Anisotropic with a level. See [Filtering and pixel art](/docs/content-pipeline/importing/#filtering-and-pixel-art).
 
@@ -304,7 +316,7 @@ Substrate replaces "pick one shading model" with "stack two BSDF slabs": a coat,
 
 <Steps>
 <Step title="Turn it on">
-Set `r.Substrate 1` in the console, or under `[ConsoleVariables]` in your project's `Config/DefaultEngine.ini`.
+Set `r.Substrate 1` in the console, or under `ConsoleVariables` in your project's `Config/DefaultEngine.yaml`.
 </Step>
 <Step title="Recompile the materials that use it">
 The gate is in the material compiler. Save the material again; the editor compiles it in the background. A graph compiled while Substrate was off has no slab.

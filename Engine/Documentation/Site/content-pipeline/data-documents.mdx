@@ -1,0 +1,205 @@
+---
+title: Data documents, YAML and .mbd
+sidebarTitle: Data documents
+description: How the engine's data documents are spelled in YAML, the binary .mbd encoding, how assets wrap them in packages, and how to read and write them from C++.
+order: 4
+sources:
+  - Engine/Source/Core/Data/Api/Data/Data.h
+  - Engine/Source/Core/Data/Api/Data/DataValue.h
+  - Engine/Source/Core/Data/Api/Data/DataDocument.h
+  - Engine/Source/Core/Data/Api/Data/DataYaml.h
+  - Engine/Source/Core/Data/Api/Data/DataBinary.h
+  - Engine/Source/Core/Data/Api/Data/DataPackage.h
+  - Engine/Source/Core/Serialization/Api/Serialization/DataMath.h
+  - Samples/StarterContent/Assets/StarterContent/Materials/M_Wood.mat
+  - Templates/TP_ThirdPerson/Assets/Environment/DayCycle.environment
+  - Templates/TemplateResources/Packs/GameUI/Assets/UI/Game/GameHUD.ui
+verifiedAt: 0ff6884be0
+---
+
+Game data is stored as **data documents**. Levels, materials, prefabs, sidecars, UI layouts, items, environment curves and Visual Scripting graphs are all data documents, and so are the summary and payload of every [asset package](/docs/content-pipeline/asset-formats/). One document model covers every one of them, and the file extension only says what the document means. Project config is layered YAML; see [Config files](/docs/content-pipeline/config-files/).
+
+A data document has two encodings behind one API: **YAML** text, which you author, review and merge, and the compact binary **`.mbd`** form that the cook and the per-user files use. The reader detects which one it was given, so no loader has to care.
+
+## A first look
+
+This is a complete material from the Starter Content pack:
+
+```yaml title="Samples/StarterContent/Assets/StarterContent/Materials/M_Wood.mat"
+- Material: M_Wood
+  schema_version: 1
+  $children:
+    - Properties: ~
+      base_color: !vec4 [1.0, 1.0, 1.0, 1.0]
+      metallic: 0.0
+      roughness: 0.5
+      ao: 1.0
+      opacity: 1.0
+    - Textures: ~
+      albedo: !uuid C0078372-FB2A-D3D9
+      normal: !uuid E49EF740-DE36-E2EA
+      metallic: !uuid D9A61DF5-20D0-93C1
+      ao: !uuid D9A61DF5-20D0-93C1
+```
+
+The document is a list of **nodes**. Each node is a mapping whose first key is the node's type (`Material`) and whose value is its name (`M_Wood`, or `~` when it has none). The properties follow (`schema_version: 1`), and the node's children, when it has any, come last under `$children`.
+
+An asset normally opens with a `Package` root (this starter file leaves it out), the asset's package summary: its class, its id, and the other assets it references in an `Imports` block. Loaders step over it, so `FDataDocument::Root()` returns the `Material` node.
+
+## Nodes
+
+A node has a type, an optional name, ordered properties and child nodes. The type says what the node is, such as `Scene`, `Entity` or `Mapping`. The name tells siblings apart. Several children may share the same type, and a file may hold more than one root node. An empty document is `[]`.
+
+Some documents, such as sidecars and manifests, are not node lists but a single value, usually a mapping of keys. The reader tells the two shapes apart by their top level.
+
+Nesting is capped at 256 levels in both encodings, so a corrupt or hostile file fails with a diagnostic instead of overflowing the stack.
+
+## Values
+
+| Value | YAML | Example |
+|---|---|---|
+| String | Plain, or double-quoted when it would otherwise read as something else | `name_text: Crate`, `id: "123"` |
+| Integer | Decimal | `max_stack: 10` |
+| Float | Always written with a decimal point or exponent | `mass: 2.0` |
+| Boolean | `true` or `false` | `visible: true` |
+| Null | `~` | `parent: ~` |
+| Vector | `!vec2 [x, y]`, `!vec3 [x, y, z]`, `!vec4 [x, y, z, w]` | `position: !vec3 [0.0, 3.0, 9.0]` |
+| Quaternion | `!quat [x, y, z, w]` | `rotation: !quat [0.0, 0.0, 0.0, 1.0]` |
+| UUID | `!uuid` and the id | `uuid: !uuid B7D31A00-0001-0001` |
+| Asset reference | `!asset` and the path | `theme: !asset Assets/UI/Game.theme` |
+| Enum | A plain word | `anchor: BottomCenter` |
+| Array | `a, b` when every element is a scalar or vector, else a block list | `keys: [0.0, 0.048, 4.0, 0.062]` |
+| Map | A block mapping | `settings:` followed by indented keys |
+| Bytes | `!bytes` and Base64 | `blob: !bytes AAEC` |
+
+The value types are fixed by `EDataValueType`. The tags above are the only ones the reader accepts. The words `yes`, `no`, `on` and `off` are strings, not booleans, and a quoted value is always a string.
+
+The engine reads a strict subset of YAML so that every file has one spelling: no anchors or aliases, no merge keys, no duplicate keys, no tabs in indentation, one document per file. A file that breaks a rule is refused with its `line:col`.
+
+The writer is deterministic: LF line endings, two-space indents, and the same document always gives the same bytes, so files diff and merge line by line.
+
+## Real examples
+
+An item definition from the test project the engine's own tests open (package summary left out). It uses a string, an asset reference, an integer, a float and a child node:
+
+```yaml title="Tests/MowoTestKit/Fixtures/TestProject/Assets/Items/Crate.item (excerpt)"
+- Item: crate
+  schema_version: 1
+  name_key: item.crate.name
+  name_text: Crate
+  desc_key: item.crate.desc
+  desc_text: A sturdy wooden crate.
+  icon: !asset Assets/UI/T_PanelNineSlice.png
+  max_stack: 10
+  mass: 4.0
+  category: Item.Container
+  $children:
+    - Property: burnable
+      value: "true"
+```
+
+A day-cycle environment profile. It shows an enum value and arrays of keys:
+
+```yaml title="Templates/TP_ThirdPerson/Assets/Environment/DayCycle.environment (excerpt)"
+- EnvironmentProfile: DayCycle
+  schema_version: 1
+  interp: Linear
+  $children:
+    - Curve: cloud_coverage_bias
+      keys: [0.0, 0.02, 8.0, -0.04, 14.0, 0.06, 18.0, 0.04, 22.0, 0.02]
+    - Curve: cloud_density_bias
+      keys: [0.0, 0.004, 12.0, -0.004, 18.0, 0.006, 22.0, 0.004]
+```
+
+A level entity with UUIDs and nested components:
+
+```yaml title="Assets/Scenes/VisualScriptUiDemo.scene (excerpt)"
+- Scene: VisualScriptUiDemo
+  schema_version: 1
+  $children:
+    - Entity: Camera
+      uuid: !uuid B7D31A00-0001-0001
+      tag: Untagged
+      layer: 0
+      $children:
+        - Transform: ~
+          position: !vec3 [0.0, 3.0, 9.0]
+          rotation: !vec3 [-0.18, 0.0, 0.0]
+        - Camera: ~
+          far: 500.0
+          clear_color: !vec3 [0.06, 0.07, 0.09]
+          is_main: true
+```
+
+## YAML and .mbd
+
+The binary encoding, `.mbd`, carries the same document model. It starts with the four bytes `MBD1`, has a 56-byte header, stores every string once in a string table, and checks both the string table and the node stream with CRC32. A damaged file is refused, never read. `.mbd` drops comments by design, because nobody edits it.
+
+`FDataDocument::ParseFromString` and `ParseFromFile` read the first four bytes. If they spell `MBD1`, the binary reader runs. Otherwise the YAML reader runs. An empty file is an error, not an empty document, so a truncated asset cannot load as all defaults.
+
+A cooked file keeps its original extension. A cooked `Main.scene` is `.mbd` content under the same name, so loaders never need a second path. Per-user files nobody edits by hand, such as editor layouts, are written as `.mbd` files.
+
+<Callout type="engine">
+Both encodings are written through a temp file and a rename. A crash or a full disk during a save leaves the old file intact rather than a zero-length asset.
+</Callout>
+
+## Extensions
+
+Every text asset type has its own extension (`.mat`, `.prefab`, `.scene`, `.actor`, `.ui`, `.item`, `.environment` and many more), and the extension says what the document means. The full list is in [File types](/docs/content-pipeline/file-types/).
+
+`mbt data validate`, `convert` and `fmt` work on the YAML and `.mbd` files; see the [Content verb reference](/docs/build-tool/verb-reference-content/).
+
+## Merging
+
+Text assets merge property by property rather than line by line. The generated `.gitattributes` block gives every YAML document type `merge=mowo`, and the editor (or `mbt vcs setup`) registers the driver in the repository's `.git/config`; `.vscript` graphs keep their own `merge=vscript` driver. See [Asset formats](/docs/content-pipeline/asset-formats/) and [Source control](/docs/editor/source-control/).
+
+## Reading and writing data documents in C++
+
+The document model is the `Data` module, in namespace `Mowo`, included as `"Data/Data.h"`. `Serialization/DataMath.h` converts between its vector types and the engine's math types.
+
+Read user data with the defaulted getters. `AsInt(def)` and its siblings return your fallback when a key is missing or has the wrong type, while the bare `AsInt()` throws.
+
+```cpp wrap title="Read an item"
+#include "Data/Data.h"
+#include <string>
+
+using namespace Mowo;
+
+FDataDocument doc;
+std::string error;
+
+if (!FDataDocument::ParseFromFile("Assets/Items/Crate.item", doc, &error)) {
+	return;
+}
+
+const FDataNode& item = doc.Root();
+const int64_t maxStack = item.GetProperty("max_stack").AsInt(1);
+const double mass = item.GetProperty("mass").AsFloat(0.0);
+const std::string icon = item.GetProperty("icon").AsAssetRef("");
+```
+
+Build a document, then write it as YAML or `.mbd`:
+
+```cpp wrap title="Write an item"
+#include "Data/Data.h"
+#include <string>
+#include <vector>
+
+using namespace Mowo;
+
+FDataDocument doc;
+FDataNode& item = doc.CreateRoot("Item", "crate");
+item.SetProperty("schema_version", FDataValue(1));
+item.SetProperty("max_stack", FDataValue(10));
+item.SetProperty("icon", FDataValue::MakeAssetRef("Assets/UI/T_PanelNineSlice.png"));
+
+const std::string text = doc.WriteToString();          // YAML
+const std::vector<uint8_t> binary = doc.WriteBinary();  // .mbd
+```
+
+`AddChild("Entity")` sets a child's type, not its name. Pass the name as the second argument when you need one. `WriteToFile` and `WriteBinaryToFile` write atomically. To read or write a whole package (summary, payload and bulk), use `FDataPackage` (`Data/DataPackage.h`); see [Asset formats](/docs/content-pipeline/asset-formats/).
+
+## Next
+
+- [Sidecars and UUIDs](/docs/content-pipeline/sidecars-and-uuids/) shows the `AssetMeta` document every asset carries.
+- [Cooking](/docs/content-pipeline/cooking/) explains when YAML becomes `.mbd`.

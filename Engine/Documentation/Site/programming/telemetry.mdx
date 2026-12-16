@@ -22,13 +22,13 @@ The telemetry service samples what the machine is doing (CPU, GPU, the frame, me
 | Group | Figures | Where they come from |
 |---|---|---|
 | Frame | fps, frame time, 1 % low, game and render thread time, GPU frame time | the engine loop and the GPU timestamps |
-| CPU | total and per-core load, frequency, package temperature, throttling | the OS: `NtQuerySystemInformation` and the power manager on Windows, `/proc/stat`, cpufreq, hwmon and the thermal throttle counters on Linux, `host_processor_info` and the thermal state on macOS |
-| GPU | load, temperature, hotspot, memory temperature, core and memory clock, power draw, throttle reasons | NVML on NVIDIA, Level Zero sysman on Intel, hwmon (`amdgpu`, `i915`, `xe`) on Linux, IOKit on macOS |
+| CPU | total and per-core load, frequency, package temperature, throttling | the OS: `NtQuerySystemInformation` and the power manager on Windows, `host_processor_info` and the thermal state on macOS |
+| GPU | load, temperature, hotspot, memory temperature, core and memory clock, power draw, throttle reasons | NVML on NVIDIA, Level Zero sysman on Intel, IOKit on macOS |
 | VRAM | used and budget | DXGI `QueryVideoMemoryInfo`, `VK_EXT_memory_budget`, the Metal working set |
 | Memory | process resident memory | the OS |
-| Network | ping, jitter, packet loss out and in, bandwidth in and out, server tick rate | the session's transport (ENet) and replication |
+| Network | ping, jitter, packet loss out and in, bandwidth in and out, server tick rate | the session's transport (Steam Networking Sockets) and replication |
 
-**A metric the machine does not report is unavailable, never 0.** Windows exposes no CPU temperature without a kernel driver, NVML reports no hotspot, ENet measures loss only on what it sends: those read as unavailable everywhere, in C++ as `FTelemetryValue::Available == false`, to a script as `-1`, in a binding as no value, on screen as `n/a`.
+**A metric the machine does not report is unavailable, never 0.** Windows exposes no CPU temperature without a kernel driver, NVML reports no hotspot, the transport measures loss only on what it sends: those read as unavailable everywhere, in C++ as `FTelemetryValue::Available == false`, to a script as `-1`, in a binding as no value, on screen as `n/a`.
 
 The vendor libraries ship with the GPU driver and are never redistributed with a game. Each loads only when that vendor's GPU is the one the engine renders on, and the engine matches the device by PCI id on a machine with several. AMD on Windows reports through ADLX and Intel on Windows through IGCL when Level Zero is absent; neither is wired yet, so there the GPU figures other than VRAM read as unavailable and the log says so.
 
@@ -55,13 +55,21 @@ From Visual Scripting, `MPerformanceStatics` and `MNetStatics` answer plain numb
 
 From a `.ui` file, bind to `perf.` and `net.` sources (`FTelemetry::MetricKey` lists them):
 
-```text title="Netgraph.ui (excerpt)"
-TextBlock "Ping" {
-    Bindings { Bind { property: "text"  source: "net.pingMs" } }
-}
-TextBlock "GpuTemp" {
-    Bindings { Bind { property: "text"  source: "perf.gpu.temperatureC" } }
-}
+```yaml title="Netgraph.ui (excerpt)"
+- TextBlock: Ping
+  $children:
+    - Bindings: ~
+      $children:
+        - Bind: ~
+          property: text
+          source: net.pingMs
+- TextBlock: GpuTemp
+  $children:
+    - Bindings: ~
+      $children:
+        - Bind: ~
+          property: text
+          source: perf.gpu.temperatureC
 ```
 
 | Source | Value |
@@ -83,7 +91,7 @@ TextBlock "GpuTemp" {
 | CPU throttling | the OS holds the CPU below its rated speed | it stops |
 | VRAM near budget | `telemetry.Alert.VramFraction` (0.95 of the larger of the OS budget and 90 % of dedicated video memory; not judged while the window is unfocused) | `telemetry.Alert.VramClearFraction` (0.88) |
 
-A reading must stay past a threshold for `telemetry.Alert.HoldSeconds` (3 s) to raise an alert, and back under its clear threshold as long to clear it, so a value hovering at the line is one alert, not one per sample. A GPU held at its power limit under load is normal and never alerts. The thresholds are cvars, so a project sets them in its INI and a [device profile](/docs/rendering/device-profiles/) sets them per GPU (the Steam Deck's raises at 97 °C). `telemetry.Alert.Enable 0` turns alerts off; `telemetry.Alert.Throttling 0` keeps the temperature alerts and drops the throttling ones.
+A reading must stay past a threshold for `telemetry.Alert.HoldSeconds` (3 s) to raise an alert, and back under its clear threshold as long to clear it, so a value hovering at the line is one alert, not one per sample. A GPU held at its power limit under load is normal and never alerts. The thresholds are cvars, so a project sets them in its config and a [device profile](/docs/rendering/device-profiles/) sets them per GPU. `telemetry.Alert.Enable 0` turns alerts off; `telemetry.Alert.Throttling 0` keeps the temperature alerts and drops the throttling ones.
 
 Each transition writes one log line (`[Telemetry] alert raised: GPU hot (89.00, threshold 87.00)`) and, on the game thread, calls `FTelemetry::OnAlert()` and posts a `TelemetryAlertEvent` on the `EventBus`:
 
@@ -114,11 +122,11 @@ In the editor a raised alert is a toast with **Open Performance settings**. A pa
 | `stat net` | the network panel |
 | `telemetry.dump` | the current snapshot as two log lines |
 
-The netgraph is off by default in a packaged game. A project turns it on with `net.graph=1` under `[ConsoleVariables]` in its INI or on **Project Settings > Engine > Performance > Netgraph**; players change it with the **Performance Overlay** row in the game's **Display** settings.
+The netgraph is off by default in a packaged game. A project turns it on with `net.graph=1` under `ConsoleVariables` in its config or on **Project Settings > Engine > Performance > Netgraph**; players change it with the **Performance Overlay** row in the game's **Display** settings.
 
 ## Hybrid CPUs
 
-On a CPU with performance and efficiency cores (Intel 12th generation and later, Apple silicon), the job system sizes its pool to the cores: workers that prefer the P-cores, leaving three P-core threads for the game, render and RHI threads, take every High-priority job, and the rest prefer the E-cores. The render, RHI and audio threads prefer the P-cores; the telemetry thread prefers the E-cores. Preferences are soft (Windows CPU sets, Linux affinity, macOS QoS classes), so an idle core of either kind still picks work up. `--job-workers=N` sizes the pool by hand and `--no-hybrid-cores` turns the preferences off. The `[JobSystem]` log line at startup shows the topology and the split.
+On a CPU with performance and efficiency cores (Intel 12th generation and later, Apple silicon), the job system sizes its pool to the cores: workers that prefer the P-cores, leaving three P-core threads for the game, render and RHI threads, take every High-priority job, and the rest prefer the E-cores. The render, RHI and audio threads prefer the P-cores; the telemetry thread prefers the E-cores. Preferences are soft (Windows CPU sets, macOS QoS classes), so an idle core of either kind still picks work up. `--job-workers=N` sizes the pool by hand and `--no-hybrid-cores` turns the preferences off. The `JobSystem` log line at startup shows the topology and the split.
 
 ## API reference
 

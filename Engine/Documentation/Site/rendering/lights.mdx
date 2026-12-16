@@ -10,7 +10,7 @@ sources:
   - Engine/Source/Gameplay/SceneRenderer/Api/Renderer/CapsuleShadows.h
   - Engine/Source/Gameplay/Game/Api/Game/APointLightActor.h
   - Engine/Source/Gameplay/Game/Api/Game/MPointLightComponent.h
-verifiedAt: 8b49e8b493
+verifiedAt: d481a0cbf0
 ---
 
 Every light is a `LightComponent` on an entity, or one of the light actors that wrap it: `ADirectionalLightActor`, `APointLightActor`, `ASpotLightActor` and `ARectLightActor`. The Details panel builds its UI from the component's reflected fields, so what you see there is what this page describes. The renderer reads each light every frame; there is no light baking step.
@@ -20,8 +20,8 @@ Every light is a `LightComponent` on an entity, or one of the light actors that 
 | Type | Direction | Falloff | Shadows |
 |---|---|---|---|
 | Directional | The entity's forward axis | None | Cascaded shadow map, virtual shadow maps at Epic and up, optional ray-traced shadows |
-| Point | — | Range window, or inverse-square with physical units | Six cube faces in the local shadow atlas |
-| Spot | The entity's forward axis | Range window and cone | One tile in the local shadow atlas |
+| Point | — | Inverse square, windowed to zero at the radius | Six cube faces in the local shadow atlas |
+| Spot | The entity's forward axis | Inverse square windowed at the radius, and cone | One tile in the local shadow atlas |
 | Rect (area) | Forward, with width along the right axis | Area integral and range window | One tile in the local shadow atlas, projected from the centre |
 
 Lights are culled into a froxel grid (clustered lighting), so a scene can hold many local lights; each pixel only evaluates the lights whose radius reaches it. Lights outside the view are culled before the grid is built, and a light past its **Max Draw Distance** is dropped before shadows or the grid see it. A froxel has no light count limit of its own: all froxels share one light-index list per frame (about 64 entries per froxel on average, at least 262144), so a crowded spot borrows what quiet ones leave. Only when that whole list is full does a froxel keep the lights nearest the camera and drop the most distant ones, and the renderer then logs how many froxels lost lights. The grid has 32 depth slices. See [The light grid](/docs/rendering/shadows/#the-light-grid) for how it is culled. Shadows are covered on the [Shadows](/docs/rendering/shadows/) page.
@@ -49,14 +49,14 @@ On the Low tier the moon contributes nothing but its disc, so the day-night comp
 
 ## A level with no directional light
 
-When a level has no directional light, Play adds a default white sun so the scene is not black. That is the **Fallback Light** setting in World Settings (Environment, `fallback_light` in the `.mmap` Environment block), on by default. Turn it off for a level that is meant to be dark (a black sky, zero ambient, no lights): the level then renders only what its lights, ambient and sky put there. The editor viewport follows the setting in Play and in the game view; the editing view never injects the sun, so an unlit level looks dark while you author it. Asset previews and thumbnails always keep their own light.
+When a level has no directional light, Play adds a default white sun so the scene is not black. That is the **Fallback Light** setting in World Settings (Environment, `fallback_light` in the `.scene` Environment block), on by default. Turn it off for a level that is meant to be dark (a black sky, zero ambient, no lights): the level then renders only what its lights, ambient and sky put there. The editor viewport follows the setting in Play and in the game view; the editing view never injects the sun, so an unlit level looks dark while you author it. Asset previews and thumbnails always keep their own light.
 
 ## Common properties
 
 | Property | Applies to | Meaning |
 |---|---|---|
 | Color, Intensity | All | Emitted color and strength. What the number means depends on **Intensity Units**. |
-| Intensity Units | All | Legacy, Lumens, Candela, EV100 or Lux. See below. |
+| Intensity Units | All | Lumens, Candela or EV100 on a local light; a directional light is always Lux. See below. |
 | Color Temperature | All | Blackbody temperature in Kelvin (1000 to 15000) that tints the color. 0 turns it off. |
 | Radius | Point, spot, rect | The range of the light. The lit volume ends at the radius. |
 | Source Radius | Point, spot | Physical size of the emitter. Moves the specular highlight to the point of the sphere nearest the reflection and softens the shadow penumbra. The highlight keeps the surface's roughness and is scaled down by the sphere normalisation `(a / saturate(a + R / 2d))^2` (a is roughness squared, R the radius, d the distance), so a large bulb never adds energy; the diffuse cosine wraps over the horizon for a sphere. 0 is a point. |
@@ -64,7 +64,7 @@ When a level has no directional light, Play adds a default white sun so the scen
 | Max Draw Distance, Max Distance Fade Range | Point, spot, rect | Camera distance past which the light is dropped before shadows and the light grid, and the band below it over which it dims linearly to nothing. 0 distance is no limit; a range of 0 is a hard cut. |
 | Specular Scale, Diffuse Scale | Point, spot, rect | Multipliers (0 to 8) on the two lobes. Read by the deferred pass; translucent surfaces, MegaLights, fog and ray-traced hits shade at 1. |
 | Shadow Amount | Point, spot, rect | 0 ignores the light's shadow, 1 applies it fully. Deferred pass only. |
-| Contact Shadow Casting Intensity, Contact Shadow Non-Casting Intensity | Point, spot, rect | How dark the contact shadow gets for a light that casts shadow maps and for one that does not. Deferred pass only. |
+| Contact Shadow Casting Intensity, Contact Shadow Non-Casting Intensity | Point, spot, rect | How dark the contact shadow gets for a light that casts shadow maps (default 1) and for one that does not (default 0, as in UE: an unshadowed light gets no contact shadow until you raise it). Applies to every light type including the sun. |
 | Source Angle | Directional | Angular diameter of the sun disc in degrees. The default 0.5357 is the real sun. Drives the soft-shadow penumbra and widens the specular highlight: the sun is shaded as a disc of this size, not a point, so a normal map's sub-pixel glints under the sun hold still instead of switching with the anti-aliasing jitter. 0 shades the sun as a point. |
 | Inner Angle, Outer Angle | Spot | Cone angles in degrees. |
 | Cast Shadows | All | On by default. |
@@ -80,27 +80,24 @@ The shadow fields (bias, resolution bias, near plane) are described on the [Shad
 
 ## Physical light units
 
-**Intensity Units** decides what the intensity number means (). The default, **Legacy**, is an artist scale with a range-window falloff: intensity 1 is clearly visible and the light fades to zero at its radius. Any other unit is converted to radiance when the light is submitted and switches that light to inverse-square falloff, with the radius only bounding the cull range. The choice is per light, so you can mix legacy and physical lights in one scene.
+Every light uses physical units, as in UE. **Intensity Units** decides what a local light's number means; the default is **Candela**. A directional light's intensity is always illuminance in lux. The number is converted to candela (or luminance, for an area light) when the light is submitted.
 
 | Unit | Applies to | Converts as |
 |---|---|---|
-| Legacy | All | Used as is |
 | Lumens | Point | lm / 4π candela |
 | Lumens | Spot | lm / (2π(1 − cos(outer angle))) |
-| Lumens | Rect, disc, tube | Luminance from the emitter area (doubled area when two-sided) |
+| Lumens | Rect, disc, tube | lm / (π × half the emitter area), the UE convention (a two-sided emitter counts both faces) |
 | Candela | Point, spot | Used directly |
-| Candela | Rect | cd / area |
-| EV100 | Point, spot, rect | 2^(EV100 − 3) |
-| Lux | Directional only | Illuminance, used directly |
+| Candela | Rect | 2 × cd / area: UE divides a rect light's candela by half its area, and so does the engine, so a value copied from UE gives the same brightness |
+| EV100 | Point, spot, rect | 2^(EV100 − 3) candela (over half the area for a rect) |
+| Lux | Directional | Illuminance, used directly; any unit on a directional light reads as lux |
 
-Lux on a local light, or Lumens, Candela or EV100 on a directional light, behaves as Legacy.
-
-The inverse-square falloff is `intensity / max(distance², 1 cm²)`: a lamp at 0.25 m delivers its full candela over distance squared, with the floor only guarding the singularity at the light itself (the earlier +1 m² under-lit a surface half a metre away by a factor of five). One helper serves the deferred, forward, volumetric fog, MegaLights, Global Illumination and path-traced passes. New levels start with a Lux sun, a metering window of EV100 -10 to 20, the filmic tone operator and lights that are placed in lumens (800 lm for a point light, 1000 lm for a spot or rect light, from the Place Actors panel); levels saved earlier keep their Legacy sun, their old window and Legacy lights.
+A point or spot light falls off as UE's `intensity / (distance² + 1 cm²)`, multiplied by the window `(1 − (distance / radius)⁴)²` so the light reaches exactly zero at its radius. The 1 cm² only guards the singularity at the light itself: a lamp at 0.25 m still delivers its full candela over distance squared. One curve serves the deferred, forward, volumetric fog, VDB volume, translucency volume, MegaLights, ray-traced hit and path-traced passes. Lights placed from the Place Actors panel start in lumens (800 lm for a point light, 1000 lm for a spot or rect light); a light added as a bare component starts at 8 candela.
 
 There is no screen-space light-shaft pass. Shafts come from volumetric fog, which lights the air with the same shadows, cookies and IES profiles as the surfaces; a radial blur on top would double-count that scattering and cannot respect occlusion, so it is left out on purpose.
 
 <Callout type="note">
-Physical values are large: a clear-sky sun is around 100 000 lux. Scene color stores radiance multiplied by a pre-exposure scale that follows the previous frame's exposure (`r.PreExposure`, on by default), so bright scenes do not overflow the HDR targets. Auto-exposure meters absolute luminance over about 30 stops, so a sun at 100 000 lux and a moon at 0.1 lux both expose correctly once the scene's **Min EV100** and **Max EV100** are widened to cover them (about -6 to 18); see [exposure](/docs/rendering/post-processing-and-volumes/#exposure). The default range suits Legacy units.
+Physical values are large: a clear-sky sun is around 100 000 lux. Scene color stores radiance multiplied by a pre-exposure scale that follows the previous frame's exposure (`r.PreExposure`, on by default), so bright scenes do not overflow the HDR targets. Auto-exposure meters absolute luminance over about 30 stops, so a sun at 100 000 lux and a moon at 0.1 lux both expose correctly once the scene's **Min EV100** and **Max EV100** are widened to cover them (about -6 to 18); see [exposure](/docs/rendering/post-processing-and-volumes/#exposure). 
 </Callout>
 
 ## Area lights
@@ -150,7 +147,7 @@ Channels scope **direct** light only. Ambient light, sky lighting, Global Illumi
 
 ## Contact shadows
 
-Set **Contact Shadow Length** to march a short ray through the depth buffer toward the light. It grounds small details such as feet, prop bases and cube edges that the shadow map's resolution or bias misses. It works for every light type. The result is soft: each step adds a partial occlusion that ramps in behind the surface and out past an occluder thickness derived from the step length and the depth, and the ray fades toward its end, so fine geometry gives a partial value instead of a binary crawl. On the sun it is skipped when ray-traced shadows are on, because the traced ray is already exact at contact. The number of steps comes from the tier, and `r.ContactShadowSteps` overrides it.
+Set **Contact Shadow Length** to march a short ray through the depth buffer toward the light. It grounds small details such as feet, prop bases and cube edges that the shadow map's resolution or bias misses. It works for every light type. The result is soft: each step adds a partial occlusion that ramps in behind the surface and out past an occluder thickness derived from the step length and the depth, and the ray fades toward its end, so fine geometry gives a partial value instead of a binary crawl. A fully occluded contact is fully dark; the light's contact intensity is the only strength control (there is no hidden cap). On the sun it is skipped when ray-traced shadows are on, because the traced ray is already exact at contact. The number of steps comes from the tier, and `r.ContactShadowSteps` overrides it.
 
 ## Capsule shadows
 

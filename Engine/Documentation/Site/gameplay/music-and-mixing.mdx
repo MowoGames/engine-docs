@@ -1,65 +1,54 @@
 ---
 title: Music and mixing
-description: An adaptive score of layered stems with bar-quantized state changes and stingers, zone ambience, and mix snapshots for ducking, pause and underwater.
+description: An adaptive score of layered stems with bar-quantized state changes and stingers, ambience beds, and mix snapshots for ducking, pause and underwater.
 order: 18
 sources:
-  - Engine/Source/Gameplay/Narrative/Api/Narrative/MusicSystem.h
-  - Engine/Source/Gameplay/Narrative/Api/Narrative/MusicAsset.h
-  - Engine/Source/Gameplay/Narrative/Api/Narrative/MMusicStatics.h
-  - Engine/Source/Gameplay/Narrative/Api/Narrative/MixSnapshotSystem.h
-  - Engine/Source/Gameplay/Narrative/Api/Narrative/MixSnapshotAsset.h
-  - Engine/Source/Gameplay/Narrative/Api/Narrative/MMixSnapshotStatics.h
+  - Engine/Source/FeatureModules/Narrative/Api/Narrative/MusicSystem.h
+  - Engine/Source/FeatureModules/Narrative/Api/Narrative/MusicAsset.h
+  - Engine/Source/FeatureModules/Narrative/Api/Narrative/MMusicStatics.h
+  - Engine/Source/FeatureModules/Narrative/Api/Narrative/MixSnapshotSystem.h
+  - Engine/Source/FeatureModules/Narrative/Api/Narrative/MixSnapshotAsset.h
+  - Engine/Source/FeatureModules/Narrative/Api/Narrative/MMixSnapshotStatics.h
   - Engine/Source/Audio/Audio/Api/Audio/AudioQuantization.h
   - Engine/Source/Audio/Audio/Api/Audio/MAudioStatics.h
 verifiedAt: d6595b8426
 ---
 
-The music system plays an adaptive score: layered stems that change state on the bar line, stingers, and ambience beds that follow the player's zone. Mix snapshots move the whole mix at once, for dialogue ducking, a pause menu or going underwater. Both run on the game tick and play through the ordinary audio buses.
+The music system plays an adaptive score: layered stems that change state on the bar line, stingers, and ambience beds the game selects with `SetAmbience`. Mix snapshots move the whole mix at once, for dialogue ducking, a pause menu or going underwater. Both run on the game tick and play through the ordinary audio buses.
 
 ## The score
 
 A score is a `.music` asset. <Source symbol="FMusicSystem" />
 
-```mdf title="Assets/Audio/Music/Main.music"
-Music "main" {
-    schema_version: 1
-    tempo_bpm: 84.0
-    beats_per_bar: 4
-    default_state: "Explore"
-    default_crossfade: 3.0
-    quantize: true
-
-    State "Explore" {
-        gain: 0.55
-        loop: true
-
-        Stem "Assets/Audio/Music/pad.ogg" {
-            gain: 1.0
-        }
-        Stem "Assets/Audio/Music/pulse.ogg" {
-            gain: 1.0
-            start_muted: true
-        }
-        Transition "Combat" {
-            crossfade: 0.5
-            quantize: false
-            stinger: "reveal"
-        }
-    }
-
-    Stinger "reveal" {
-        clip: "Assets/Audio/Music/stab.ogg"
-    }
-
-    Ambience "cellar" {
-        clip: "Assets/Audio/Amb/cellar.ogg"
-        gain: 0.5
-    }
-
-    Phase "Peak" {
-        state: "Combat"
-    }
-}
+```yaml title="Assets/Audio/Music/Main.music"
+- Music: main
+  schema_version: 1
+  tempo_bpm: 84.0
+  beats_per_bar: 4
+  default_state: Explore
+  default_crossfade: 3.0
+  quantize: true
+  $children:
+    - State: Explore
+      gain: 0.55
+      loop: true
+      $children:
+        - Stem: Assets/Audio/Music/pad.ogg
+          gain: 1.0
+        - Stem: Assets/Audio/Music/pulse.ogg
+          gain: 1.0
+          start_muted: true
+        - Transition: Combat
+          crossfade: 0.5
+          quantize: false
+          stinger: reveal
+    - Stinger: reveal
+      clip: Assets/Audio/Music/stab.ogg
+    - Ambience: cellar
+      clip: Assets/Audio/Amb/cellar.ogg
+      gain: 0.5
+    - Phase: Peak
+      state: Combat
 ```
 
 | Node | Meaning |
@@ -69,8 +58,8 @@ Music "main" {
 | `Stem` | One layer; `start_muted` starts it silent but in sync with its siblings |
 | `Transition` | Which states this one may move to, with per-move crossfade, quantize and stinger |
 | `Stinger` | A one-shot fired by name or by a transition |
-| `Ambience` | A bed selected by the player's zone |
-| `Phase` | Binds an AI director phase to a state |
+| `Ambience` | A bed the game selects by id |
+| `Phase` | Binds a named game phase (set with `SetMusicPhase`) to a state |
 
 Set the scene's score in **World Settings** (`music_score`).
 
@@ -87,15 +76,13 @@ Every stem of a state starts on the same frame and keeps running, so layers neve
 | `SetMusicLayerGain(clip, gain)` | Brings a stem in or out |
 | `SetMusicDuck(scale, seconds)` | Scales all music; 1 is no duck |
 | `GetMusicState()`, `GetPendingMusicState()`, `GetTimeToNextBar()` | Read state |
-| `SetDirectorBinding(enabled)` | Lets the AI director's phase pick the state |
-| `ClaimMusicState(state)`, `ReleaseMusicClaim()` | Holds a state for the script over the director and the city soundscape, until released |
-| `GetMusicOwner()` | Who the music follows now: `Script`, `Director`, `Soundscape` or `None` |
+| `SetMusicPhase(phase)` | Names the game's current phase (`Peak`, `Relax`, ...); a `Phase` node of that name picks the state |
+| `ClaimMusicState(state)`, `ReleaseMusicClaim()` | Holds a state for the script over the phase and the city soundscape, until released |
+| `GetMusicOwner()` | Who the music follows now: `Script`, `Phase`, `Soundscape` or `None` |
 
-A state with no transitions accepts any target; one with transitions accepts only those. When the score has `Phase` nodes, the AI director drives it; see [AI crowds and director](/docs/gameplay/ai-crowds-and-director/).
+A state with no transitions accepts any target; one with transitions accepts only those. When the score has `Phase` nodes, the phase the game names with `SetMusicPhase` drives it.
 
-**Who picks the state.** A script's claim, the AI director's phase and the [city soundscape](/docs/gameplay/open-world-environment/#city-soundscape) each ask for a state; the highest that is asking wins, in that order. When it lets go, the music moves to what the next one asks for, so a soundscape tick never undoes the director's combat music and the director never undoes a cutscene's claim. `SetMusicState` called directly still changes the state; it stands until the source in charge asks for a different one.
-
-**Zone ambience.** A zone's `ambience` id selects the matching `Ambience` bed, crossfaded onto the Ambient bus as the player moves between zones. See [Zones and utility grids](/docs/gameplay/zones-and-utility-grids/).
+**Who picks the state.** A script's claim, the game's named phase and the soundscape each ask for a state; the highest that is asking wins, in that order. When it lets go, the music moves to what the next one asks for, so a soundscape tick never undoes the phase's combat music and the phase never undoes a cutscene's claim. `SetMusicState` called directly still changes the state; it stands until the source in charge asks for a different one.
 
 A stinger can also be held for the grid: `PlayStinger(id, boundary)` with `Bar`, `Beat`, `EighthNote`, `SixteenthNote` or `TripletEighth` schedules it on the audio clock (`FAudioClock`, `AudioSource::PlayAtFrame`), so it begins on the line to within the mixer's four-sample pipeline offset even after a game-thread hitch.
 
@@ -109,20 +96,17 @@ From Visual Scripting, `MAudioStatics` has `CreateAudioClock`, `SetAudioClockTem
 
 A snapshot is a `.mixsnapshot` asset that sets bus volumes and low-pass filters. Snapshots do not stack: a push/pop stack resolves one winner by `priority` (ties go to the latest push) and every bus blends toward it. <Source symbol="FMixSnapshotSystem" />
 
-```mdf title="Assets/Audio/Mix/DialogueDuck.mixsnapshot"
-MixSnapshot "dialogue_duck" {
-    schema_version: 1
-    priority: 40
-    blend_in: 0.25
-    blend_out: 0.45
-
-    Bus "Music" {
-        volume: 0.35
-    }
-    Bus "Ambient" {
-        volume: 0.6
-    }
-}
+```yaml title="Assets/Audio/Mix/DialogueDuck.mixsnapshot"
+- MixSnapshot: dialogue_duck
+  schema_version: 1
+  priority: 40
+  blend_in: 0.25
+  blend_out: 0.45
+  $children:
+    - Bus: Music
+      volume: 0.35
+    - Bus: Ambient
+      volume: 0.6
 ```
 
 `volume` is a fraction of the player's own bus setting, so the volume slider keeps its meaning. `lowpass` sets a filter corner in Hz. A bus the snapshot does not name returns to its base level.
@@ -137,7 +121,7 @@ MixSnapshot "dialogue_duck" {
 
 <Source symbol="MMixSnapshotStatics" />
 
-The engine ships five snapshots under `Assets/Audio/Mix/`: `DialogueDuck` (applied while a dialogue runs), `VoiceDuck` (while someone speaks on proximity voice), `PauseMenu`, `Underwater` and `Stunned`. Put a file at the same path in your project to override one.
+The mix reacts to three moments by itself, each through a snapshot at a fixed project path: `Assets/Audio/Mix/DialogueDuck` while a dialogue runs, `Assets/Audio/Mix/VoiceDuck` while someone speaks on proximity voice, and `Assets/Audio/Mix/PauseMenu` while the game is paused. The engine ships none of them — as in UE, the game owns its mix — so a project without the file gets no automatic duck. The templates with a pause menu ship `PauseMenu`; copy it as a starting point for the other two.
 
 ## Related
 

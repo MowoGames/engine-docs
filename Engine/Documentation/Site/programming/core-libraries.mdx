@@ -23,7 +23,7 @@ sources:
   - Engine/Source/Core/Events/Api/Events/GameEvents.h
   - Engine/Source/Core/Memory/Api/Memory/MemoryManager.h
   - Engine/Source/Platform/Filesystem/Api/Filesystem/VFS.h
-  - Engine/Source/Core/Serialization/Api/Serialization/JsonDocument.h
+  - Engine/Source/Core/Data/Api/Data/DataPlainFile.h
 verifiedAt: ba43679fb4
 ---
 
@@ -160,19 +160,14 @@ To declare an event, derive from `Event`, add `MOWO_EVENT(Name, EventCategory::G
 
 ## Memory
 
-- **The engine heap.** Global `new` and `delete` in every engine image, Feature or Kit and game module go to one mimalloc heap in Core, so memory allocated in one DLL can be freed in another. `FMemory` exposes it directly, and the engine returns freed pages to the OS (`FMemory::Trim`) after a scene switch, on the OS low-memory warning and, at most every 30 seconds, after a garbage collection. `mbt build --no-mimalloc` keeps the C runtime heap instead.
-- **The frame allocator.** `MemoryManager::FrameAlloc`, `MOWO_FRAME_NEW` and `FrameVector<T>` hand out scratch memory from a 16 MB arena that resets at the end of every frame. When the arena runs out, allocations fall back to the heap and a warning is logged; nothing fails.
+- **The engine heap.** Global `new` and `delete` in every engine image, Feature and game module go to one mimalloc heap in Core, so memory allocated in one DLL can be freed in another. `FMemory` exposes it directly, and the engine returns freed pages to the OS (`FMemory::Trim`) after a scene switch, on the OS low-memory warning and, at most every 30 seconds, after a garbage collection. `mbt build --no-mimalloc` keeps the C runtime heap instead.
 - **Allocation tags.** `MOWO_LLM_SCOPE(tag)` attributes allocations to a category, which `stat memory` shows. Tracking is compiled into every configuration but release and profile and off until you run with `-memtrack` (or set `mowo.MemTrack 1`). See [Profiling](/docs/programming/profiling/).
 
 - **The frame-slot arena.** `FFrameSlotArena` is for data that must live until a frame has left the render thread and the GPU, not just the game thread: render-graph nodes, command data. The producer of frame N allocates into slot `N % slots` from any thread (each thread bumps a private block, no lock), and `Retire(slot)` makes the slot reusable once that frame has retired. Only trivially destructible types; nothing is destroyed. <Source path="Engine/Source/Core/Memory/Api/Memory/FrameSlotArena.h" />
 
-<Callout type="warning">
-Never keep a frame allocation past the frame, and never use the frame allocator from code the render thread runs: the game thread resets the arena while the render thread may still be reading the previous frame.
-</Callout>
-
 ## Files
 
-The `VFS` mounts several backends (folders on disk, `.meaf` archives, content embedded in a binary) under one path namespace with priorities. Engine and game code reads assets by their virtual path, so the same `Assets/...` path works in the editor and in a packaged game. <Source symbol="VFS" />
+The `VFS` mounts several backends (folders on disk, `.mpf` archives, content embedded in a binary) under one path namespace with priorities. Engine and game code reads assets by their virtual path, so the same `Assets/...` path works in the editor and in a packaged game. <Source symbol="VFS" />
 
 ```cpp wrap
 #include "Filesystem/VFS.h"
@@ -181,29 +176,31 @@ The `VFS` mounts several backends (folders on disk, `.meaf` archives, content em
 
 Mowo::VFS& vfs = Mowo::VFS::Get();
 
-if (vfs.Exists("Assets/Data/Waves.ini")) {
-	const std::string text = vfs.ReadTextFile("Assets/Data/Waves.ini");
+if (vfs.Exists("Assets/Data/Waves.yaml")) {
+	const std::string text = vfs.ReadTextFile("Assets/Data/Waves.yaml");
 }
 ```
 
 The `vfs.DumpMounts` console command logs the mount table. Mount points and content archives are covered in [Content pipeline](/docs/content-pipeline/).
 
-## JSON
+## Manifests and settings files
 
-`JsonDocument` wraps nlohmann/json for manifests and tool files; game data uses MDF instead. Getters take a dotted path and a default.
+The engine's own files — `.mproject`, `.mfeature`, `.mmod`, `BuildInfo.yaml`, preferences — are plain YAML documents, read and written through `FDataPlainFile`; game data uses node documents in the same YAML. Getters take a dotted path, and the `FDataValue` fallback getters return your default when a key is missing or has the wrong type.
 
 ```cpp wrap
-#include "Serialization/JsonDocument.h"
+#include "Data/DataPlainFile.h"
 
 #include <string>
 
-Mowo::JsonDocument doc;
+Mowo::FDataValue manifest;
 std::string error;
 
-if (Mowo::JsonDocument::LoadFromFile("MyGame.mproject", doc, &error)) {
-	const std::string startScene = doc.GetString("project.startScene", "");
+if (Mowo::FDataPlainFile::ReadFile("MyGame.mproject", manifest, &error)) {
+	const std::string startScene = Mowo::FDataPlainFile::At(manifest, "project.startScene").AsString(std::string());
 }
 ```
+
+JSON appears only where someone else defines the format (the MCP server, the debugger protocol, glTF, web services), inside the few modules that speak it.
 
 ## Going deeper
 
@@ -215,9 +212,9 @@ This page is the tour. Each area has a guide that covers it fully, with the rule
 | Math | [Math and large worlds](/docs/programming/math-and-large-worlds/) | Handedness, matrix and Euler conventions, reverse-Z, and `FWorldPosition` for worlds larger than a float can hold |
 | Time and events | [Events and messaging](/docs/programming/events-and-messaging/) | The event bus, both delegate types, lifecycle hooks and the timer manager |
 | Jobs and threads | [Threading and jobs](/docs/programming/threading-and-jobs/) | Which tool to use, thread checks, the render thread and finding a stall |
-| Memory | [Memory and allocators](/docs/programming/memory-and-allocators/) | The engine heap, the frame allocator, the frame-slot arena and allocation tags |
+| Memory | [Memory and allocators](/docs/programming/memory-and-allocators/) | The engine heap, the frame-slot arena and allocation tags |
 | Files | [Files and the VFS](/docs/programming/filesystem-and-vfs/) | Mount points, reading and writing through the VFS, paths and the read cache |
-| Saved data | [Serialization and versioning](/docs/programming/serialization-and-versioning/) | `FArchive`, MDF, JSON and how old data keeps loading |
+| Saved data | [Serialization and versioning](/docs/programming/serialization-and-versioning/) | `FArchive`, data documents, JSON and how old data keeps loading |
 | Drawing from code | [Debug draw](/docs/programming/debug-draw/) | Lines, shapes and text in the viewport |
 | Objects | [Objects and garbage collection](/docs/programming/objects-and-gc/) | The collector and the `TObjectPtr` rule |
 
@@ -232,5 +229,5 @@ This page is the tour. Each area has a guide that covers it fully, with the rule
 | Split work across cores inside the frame | `JobSystem::ParallelFor` |
 | Do slow work without a hitch | `JobSystem::AsyncBackground` |
 | Read a shipped file | the VFS, never a raw path |
-| Store designer data | MDF, through reflection; JSON only for manifests and tool files |
-| Allocate a lot of short-lived data in a hot loop | the frame allocator, after a profile shows the need |
+| Store designer data | Data documents (YAML), through reflection; JSON only for manifests and tool files |
+| Allocate a lot of short-lived data in a hot loop | a frame-slot arena, after a profile shows the need |

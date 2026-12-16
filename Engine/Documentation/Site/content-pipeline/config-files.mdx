@@ -1,9 +1,10 @@
 ---
 title: Config files
-description: Mowo's INI config files in Unreal's dialect - the layer hierarchy, array operators, console variables, class config sections, and which file holds what.
+description: Mowo's YAML config files in Unreal's layered model - the layer hierarchy, list operations, console variables, class config sections, and which file holds what.
 order: 5
 sources:
-  - Engine/Source/Core/Core/Api/Core/ConfigIni.h
+  - Engine/Source/Core/Core/Api/Core/ConfigFile.h
+  - Engine/Source/Core/Data/Api/Data/DataYamlConfigPatcher.h
   - Engine/Source/Core/Core/Api/Core/ProjectLayout.h
   - Engine/Source/Core/Core/Api/Core/ConfigWatcher.h
   - Engine/Source/Core/Core/Api/Core/IConsoleManager.h
@@ -12,59 +13,89 @@ sources:
 verifiedAt: f38a74432b
 ---
 
-Project and engine configuration is INI, in the dialect Unreal developers know: sections, `Key=Value` lines, array operators and layered files where a project overrides the engine and a user overrides the project <Source symbol="FConfigIniFile" />. Game data is [MDF](/docs/content-pipeline/mdf/); the `.mproject` and `.mfeature` manifests are JSON; per-user editor state nobody edits by hand is binary MDF (`.mdfb`).
+Project and engine configuration is YAML, in the layered model Unreal developers know from `.ini` files: sections, `Key: value` lines, list operations, and layered files where a project overrides the engine and a user overrides the project <Source symbol="FConfigFile" />. Game data is [YAML data documents](/docs/content-pipeline/data-documents/) too, but a config file has its own simpler shape; per-user editor state nobody edits by hand is binary (`.mbd`).
 
 ## Syntax
 
-```ini title="Config/DefaultEngine.ini"
-[ConsoleVariables]
-r.Shadow.Cascades=3
-net.peer_byte_budget=8000
+A config file is a mapping of sections, each a mapping of keys to values:
 
-[/Script/MyGame.Turret]
-Range=40.0
+```yaml title="Config/DefaultEngine.yaml"
+# Comments are kept: the editor never rewrites a line it did not change.
+ConsoleVariables:
+  r.Shadow.Cascades: 3
+  net.peer_byte_budget: 8000
 
-[/Script/MyGame.LootTable]
-+Items="Assets/Items/Medkit.item"
--Items="Assets/Items/Debug.item"
+/Script/MyGame.Turret:
+  Range: 40.0
+
+/Script/MyGame.LootTable:
+  Items: !add [Assets/Items/Medkit.item]
 ```
 
-| Line | Effect |
-|---|---|
-| `[Section]` | Starts a section |
-| `Key=Value` | Replaces every value a lower layer gave `Key` |
-| `+Key=Value` | Appends, unless the value is already there |
-| `.Key=Value` | Appends, even when the value is already there |
-| `-Key=Value` | Removes that value |
-| `!Key=` | Clears `Key` |
+| Value | Effect | Unreal `.ini` |
+|---|---|---|
+| `Key: value` | Replaces every value a lower layer gave `Key` | `Key=Value` |
+| `Key: [a, b]` | A plain list: replaces the whole list a lower layer built | repeated `Key=` lines |
+| `Key: !add [a, b]` | Appends each value unless it is already there | `+Key=` |
+| `Key: !add_dup [a]` | Appends even when the value is already there | `.Key=` |
+| `Key: !remove [a]` | Removes that value | `-Key=` |
+| `Key: !clear ~` | Clears `Key` | `!Key=` |
+| `Key: !clear [a, b]` | Clears `Key`, then sets it to these values | `!Key=` then `+Key=` lines |
 
-Values are typed by their spelling: `True` and `False`, integers, floats, `(X=,Y=,Z=)` vectors, and text. A value in quotes is always text, so `"1"` is the string, not the number. Struct values use Unreal's spelling, `(Name="Jump",Type=Button,Keys=("A","B"))`.
+A tag with one value can skip the brackets: `Items: !add Assets/Items/Medkit.item`. A long list can be written one element per line:
+
+```yaml
+/Script/MyGame.LootTable:
+  Items: !add
+    - Assets/Items/Medkit.item
+    - Assets/Items/Ammo.item
+```
+
+Every value is read as its text: `1`, `"1"` and `1.0` are three spellings a reader sees as `1`, `1` and `1.0`, so quoting a value never changes what it means. Settings typed as numbers or booleans parse that text (`true`, `True` and `1` are all true for a boolean). Quote a value YAML would otherwise misread: text with `: ` or ` #` in it, or text that starts with a symbol such as `[`, `{`, `&`, `*` or `!`. Struct values keep Unreal's spelling as text, `"(Name=\"Jump\",Type=Button,Keys=(\"A\",\"B\"))"`.
 
 ## Layers
 
 For a config named `Engine`, the files combine bottom-up, each layer overriding the ones below it <Source symbol="FConfigHierarchy" />:
 
-<Flow steps={["Engine/Config/BaseEngine.ini", "Engine/Config/<Platform>/<Platform>Engine.ini", "Config/DefaultEngine.ini", "Config/<Platform>/<Platform>Engine.ini", ".Mowo/Saved/Config/<Platform>/Engine.ini"]} highlight={2} caption="Engine defaults, the project's committed settings, then the user's own. <Platform> is the platform id: win-x64, linux-x64 or osx-arm64." />
+<Flow steps={["Engine/Config/BaseEngine.yaml", "Engine/Config/<Platform>/<Platform>Engine.yaml", "Config/DefaultEngine.yaml", "Config/<Platform>/<Platform>Engine.yaml", ".Mowo/Saved/Config/<Platform>/Engine.yaml"]} highlight={2} caption="Engine defaults, the project's committed settings, then the user's own. <Platform> is the platform id: win-x64 or osx-arm64." />
 
-Because the array operators apply per layer, a project that extends an engine list with `+` keeps what the engine put in it. The same scheme applies to `Game`, `Scalability` and `GameplayTags`. The project's legacy `Config/Engine.ini` sits under the hierarchy, so `DefaultEngine.ini` wins over it.
+Because the list operations apply per layer, a project that extends an engine list with `!add` keeps what the engine put in it. The same scheme applies to `Game`, `Scalability` and `GameplayTags`. The project's `Config/Engine.yaml` sits under the hierarchy, so `DefaultEngine.yaml` wins over it.
 
-When a project opens, the editor builds the `Engine` and `Game` hierarchies, applies `[ConsoleVariables]` to cvars, applies the `[/Script/...]` sections to class defaults, loads the gameplay tag tree, and applies scalability. Command-line `--cvar=` arguments are applied last and still win.
+When a project opens, the editor builds the `Engine` and `Game` hierarchies, applies the `ConsoleVariables` section to cvars, applies the `/Script/...` sections to class defaults, loads the gameplay tag tree, and applies scalability. Command-line `--cvar=` arguments are applied last and still win.
+
+A packaged game reads the same YAML layers: they ship inside the package's config archive, the way Unreal ships its `.ini` files in the pak.
+
+## Renaming a key
+
+When a setting is renamed, add a `ConfigRedirects` section to `Config/Redirects.yaml` so every file that still spells the old name keeps working. Each key is the old `[Section]Key`, each value the new one, or just the new key when the section stays the same:
+
+```yaml title="Config/Redirects.yaml"
+ConfigRedirects:
+  "[/Script/MyGame.Turret]Range": "[/Script/MyGame.Turret]MaxRange"
+  "[ConsoleVariables]r.OldName": r.NewName
+```
+
+The renames apply to every layer as it is read, so a user file written before the rename still sets the new key. A key renamed twice resolves in one step. Features and the engine can ship their own `Redirects.yaml` in their `Config/` folder.
 
 ## Console variables
 
-`[ConsoleVariables]` sets cvars as project settings. A name that is not registered yet (a Feature or Kit that loads later) is remembered and applied when it registers, so a Feature or Kit that is off does not fail the load. The layers a player can edit (the user layer, and the merged files the scalability pass reads) are held to the variable's flags like the console is: a `ReadOnly` variable, or a `Cheat` or `SecurityPolicy` one in a build where cheats are off, keeps its value, including when the name was remembered before the variable registered. Only the tiers you ship with the project may set them. `Scalability.ini` sections named `[<Group>@<Level>]` set the cvars a scalability level adds, for example `[ShadowQuality@3]`. See the [console variable reference](/docs/reference/console-variables/). The editor's settings pages write a value to the project layer, a platform layer, a quality tier or your own config; see [Saving to a platform, a quality tier or your own config](/docs/editor/project-settings/#saving-to-a-platform-a-quality-tier-or-your-own-config). A variable flagged `DebugOnly` has no settings row and stays in the console browser.
+The `ConsoleVariables` section sets cvars as project settings. A name that is not registered yet (a Feature that loads later) is remembered and applied when it registers, so a Feature that is off does not fail the load. The layers a player can edit (the user layer, and the merged files the scalability pass reads) are held to the variable's flags like the console is: a `ReadOnly` variable, or a `Cheat` or `SecurityPolicy` one in a build where cheats are off, keeps its value, including when the name was remembered before the variable registered. Only the tiers you ship with the project may set them. `Scalability.yaml` sections named `<Group>@<Level>` set the cvars a scalability level adds, for example `ShadowQuality@3:`. See the [console variable reference](/docs/reference/console-variables/). The editor's settings pages write a value to the project layer, a platform layer, a quality tier or your own config; see [Saving to a platform, a quality tier or your own config](/docs/editor/project-settings/#saving-to-a-platform-a-quality-tier-or-your-own-config). A variable flagged `DebugOnly` has no settings row and stays in the console browser.
 
 A change made for one session only, by an AI agent's `set_cvar` or an editor automation script, is marked session-only: the variable changes live, but a console variable preset capture keeps the value it had before the first such change. The Console Variables list and the settings pages still show the live value, and a later deliberate write through the console ends the session-only state. C++ code that saves cvar values reads that value with `IConsoleManager::GetPersistableValue` and marks or clears the state with `MarkSessionOnly` and `ClearSessionOnly`; a reset to default also clears it.
 
+## The editor keeps your comments
+
+Every save the editor makes to a config file (Project Settings, the platform and quality-tier pages, gameplay tags, redirects, device profiles) patches the file instead of rewriting it <Source symbol="FYamlConfigPatcher" />. Only the lines of the keys that changed are rewritten; comments, blank lines and the order of everything else stay as you left them, including a `# comment` at the end of a changed key's line. A new key goes at the end of its section, with that section's indentation, and a new section goes at the end of the file. A key whose list was written one element per line stays that way.
+
 ## Editing config files while the editor runs
 
-The editor watches the config files of the open project. When another tool (a text editor, a git checkout) changes `Config/Engine.ini`, any `DefaultEngine.ini` or platform layer, or your user `Engine.ini`, it waits for the file to stop changing for half a second, re-reads the layers in the same order as at startup, and applies every `[ConsoleVariables]` entry that differs. A key you delete falls back to the next layer down, or to the variable's default. A change that cannot take effect without a restart is not applied; the editor shows a **Restart required** notice naming it instead. Changes the editor wrote itself (a Project Settings page saving) are recognised and never reported as outside edits. `Features.ini` and the `.mproject` only raise a notice, because Features and Kits load at startup and the start scene and game mode are read when a project opens.
+The editor watches the config files of the open project. When another tool (a text editor, a git checkout) changes `Config/Engine.yaml`, any `DefaultEngine.yaml` or platform layer, or your user `Engine.yaml`, it waits for the file to stop changing for half a second, re-reads the layers in the same order as at startup, and applies every `ConsoleVariables` entry that differs. A key you delete falls back to the next layer down, or to the variable's default. A change that cannot take effect without a restart is not applied; the editor shows a **Restart required** notice naming it instead. Changes the editor wrote itself (a Project Settings page saving) are recognised and never reported as outside edits. `Features.yaml` and the `.mproject` only raise a notice, because Features load at startup and the start scene and game mode are read when a project opens.
 
 Hosts started with `--no-user-config` never watch the user file. Set `editor.ReloadConfigOnDiskChange` to `0` to read config files at startup only.
 
 ## Class config sections
 
-A section named `[/Script/<Module>.<Class>]` sets the `MPROPERTY(Config)` fields of that class's default object <Source symbol="FConfigClassBinder" />. The class name drops its `M` or `A` prefix the way Unreal drops `U` and `A`: a class `MTurret` in module `MyGame` reads `[/Script/MyGame.Turret]`. Supported field types are `bool`, integers, `float`, `double`, `std::string` and `std::vector<std::string>` (from a list). A field without the `Config` flag is never written, whatever the file says. The class part of the section name and the keys match regardless of case, as in Unreal: `[/Script/MyGame.turret]` with `range=` still sets `Range`; when a section spells one key twice in different cases, the first line wins. Super-class sections apply first, and `Game` applies after `Engine`, so a subclass section and a `Game` section win.
+A section named `/Script/<Module>.<Class>` sets the `MPROPERTY(Config)` fields of that class's default object <Source symbol="FConfigClassBinder" />. The class name drops its `M` or `A` prefix the way Unreal drops `U` and `A`: a class `MTurret` in module `MyGame` reads `/Script/MyGame.Turret`. Supported field types are `bool`, integers, `float`, `double`, `std::string` and `std::vector<std::string>` (from a list). A field without the `Config` flag is never written, whatever the file says. The class part of the section name and the keys match regardless of case, as in Unreal: `/Script/MyGame.turret` with `range:` still sets `Range`; when a section spells one key twice in different cases, the first one wins. Super-class sections apply first, and `Game` applies after `Engine`, so a subclass section and a `Game` section win.
 
 ## Which file holds what
 
@@ -72,27 +103,25 @@ All project config lives in `Config/`, which you commit. Per-user files live in 
 
 | File | Holds |
 |---|---|
-| `DefaultEngine.ini`, `Engine.ini` | Engine settings and `[ConsoleVariables]` |
-| `DefaultGame.ini` | Game class config |
-| `DefaultScalability.ini` | Scalability level overrides |
-| `DefaultGameplayTags.ini` | The project's [gameplay tags](/docs/gameplay/) |
-| `Features.ini` | Which Features and Kits the project enables (a `[Features]` and a `[Kits]` section) |
-| `Input.ini` | Input actions and bindings |
-| `Redirects.ini` | Asset, property, class, struct and enum [redirects](/docs/content-pipeline/redirectors/) |
-| `Chunks.ini` | How the cooked archive splits into [chunks](/docs/content-pipeline/cooking/#split-the-archive-into-chunks) |
-| `ImportPresets.ini` | Named [import presets](/docs/content-pipeline/importing/#named-presets) |
-| `TextureImport.ini` | Texture name-suffix rules (a new texture also gets a usage from its folder: `Lightmaps`, `UI`, `FX` or `Characters`, otherwise World) |
-| `Packaging.ini` | Packaging options |
-| `DefaultCrypto.ini` | The project's content encryption and signing keys. Never staged into a package. |
-| `.Mowo/Saved/Config/<Platform>/*.ini` | The user's own overrides |
-| `.Mowo/Saved/Config/Editor/*.mdfb` | Per-user editor state: import preferences, layouts, output log settings |
+| `DefaultEngine.yaml`, `Engine.yaml` | Engine settings and `ConsoleVariables` |
+| `DefaultGame.yaml` | Game class config |
+| `DefaultScalability.yaml` | Scalability level overrides |
+| `DefaultGameplayTags.yaml` | The project's [gameplay tags](/docs/gameplay/) |
+| `Features.yaml` | Which Features the project enables (a `Features` section) |
+| `Input.yaml` | Input actions and bindings |
+| `Redirects.yaml` | Asset, property, class, struct and enum [redirects](/docs/content-pipeline/redirectors/) (`CoreRedirects`) and config key renames (`ConfigRedirects`) |
+| `Chunks.yaml` | How the cooked archive splits into [chunks](/docs/content-pipeline/cooking/#split-the-archive-into-chunks) |
+| `ImportPresets.yaml` | Named [import presets](/docs/content-pipeline/importing/#named-presets) |
+| `TextureImport.yaml` | Texture name-suffix rules (a new texture also gets a usage from its folder: `Lightmaps`, `UI`, `FX` or `Characters`, otherwise World) |
+| `Packaging.yaml` | Packaging options |
+| `DefaultCrypto.yaml` | The project's content encryption and signing keys. Never staged into a package. |
+| `.Mowo/Saved/Config/<Platform>/*.yaml` | The user's own overrides |
+| `.Mowo/Saved/Config/Editor/*.mbd` | Per-user editor state: import preferences, layouts, output log settings |
 
-## Older MDF configs convert on first use
-
-Older projects kept configs as MDF documents (`Engine.mdf`, `Features.mdf`, `Input.mdf`, `Redirects.mdf` and others). The engine reaches every config file through one resolver, `FProjectLayout::ResolveConfigFile` <Source symbol="FProjectLayout::ResolveConfigFile" />. When it finds only the old file, it converts it to INI and moves the original to `.Mowo/Saved/MigratedSources/Config/`. It also fixes the case of a misspelled file name, which matters on case-sensitive file systems. The converters are scheduled for removal, so open older projects with a current engine before then.
+The engine reaches every config file through one resolver, `FProjectLayout::ResolveConfigFile` <Source symbol="FProjectLayout::ResolveConfigFile" />. It fixes the case of a misspelled file name, which matters on case-sensitive file systems. It never converts between formats.
 
 ## Related
 
 - [File types](/docs/content-pipeline/file-types/) for every extension.
-- [MDF](/docs/content-pipeline/mdf/) for game data.
-- API: [`FConfigIniFile`](/docs/api/core/fconfiginifile/), [`FConfigHierarchy`](/docs/api/core/fconfighierarchy/), [`FConfigClassBinder`](/docs/api/core/fconfigclassbinder/).
+- [Data documents](/docs/content-pipeline/data-documents/) for game data.
+- API: [`FConfigFile`](/docs/api/core/fconfigfile/), [`FConfigHierarchy`](/docs/api/core/fconfighierarchy/), [`FConfigClassBinder`](/docs/api/core/fconfigclassbinder/).

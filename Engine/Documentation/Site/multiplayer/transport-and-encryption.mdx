@@ -1,145 +1,59 @@
 ---
 title: Transport and encryption
-description: The three transports (ENet, Steam P2P, GameNetworkingSockets), choosing one with net.Transport, and how ENet sessions are encrypted.
+description: How a session's bytes move over Steam Networking Sockets, the relay and localhost sockets, and what encrypts them.
 order: 8
 sources:
-  - Engine/Source/Network/Networking/Api/Networking/CompositeTransport.h
-  - Engine/Source/Network/Networking/Api/Networking/NetCrypto.h
-  - Engine/Source/Network/Networking/Api/Networking/ENetTransport.h
-  - Engine/Source/Network/Networking/Api/Networking/NetworkTypes.h
-  - Engine/Source/Network/Networking/Api/Networking/GnsTransport.h
+  - Engine/Source/Network/Networking/Api/Networking/INetworkTransport.h
   - Engine/Source/Network/Networking/Api/Networking/NetTransportFactory.h
-verifiedAt: d6595b8426
+  - Engine/Source/Network/Networking/Api/Networking/LoopbackTransport.h
+  - Engine/Source/Network/Networking/Api/Networking/NetworkTypes.h
+  - Engine/Source/Network/Networking/Api/Networking/Session/NetSessionTypes.h
+verifiedAt: d13ccb79c9
 ---
 
-Under the session layer, a transport moves bytes between peers. Mowo has three: **ENet** over UDP for direct and LAN play, **Steam P2P** through the SteamPlatform Feature, and **GameNetworkingSockets** (GNS), Valve's open-source connection library, over IP. By default a composite transport picks between ENet and Steam for each connection, and ENet sessions are encrypted at the application layer.
+Under the session layer, a transport moves bytes between peers. Mowo has one network transport: **Steam Networking Sockets**, provided by the SteamPlatform Feature. Every connection is encrypted by Steam, and the engine adds no encryption layer of its own. Multiplayer runs as a listen server: one player hosts, and the others join it.
 
-## Transports
+## The transport
 
-| Transport | `net.Transport` | Use it for | Encryption and who may join |
-|---|---|---|---|
-| Composite (ENet + Steam) | `composite` (default) | Most games: direct IP and LAN through ENet, Steam friends through the relay | ENet: the engine's handshake below. Steam: Steam's own, with ticket authentication |
-| ENet | `enet` | Direct IP only, no platform relay even when Steam runs | The engine's handshake below |
-| GameNetworkingSockets | `gns` | Dedicated and listen servers over IP in builds without Steam, when you want the library to pace traffic and split large messages | Always encrypted by GNS; the same join key or `net.psk` as ENet decides who gets in |
-| Steam relay | `steam` | Every connection through Steam, never a direct socket | Steam's own |
+<Source symbol="FNetTransportFactory" /> picks the transport a session uses. It asks the primary online service for a Steam transport. When no Steam client is running, the factory logs a warning and returns no transport, so hosting or joining fails with a message that Steam is not running instead of opening a session nobody can reach. Single-player play does not need a transport.
 
-`net.Transport` is followed until a session hosts or joins: the transport is remade when the value differs from the one it was made from, so set it in your project's config (a packaged game applies that file after the network module started) or, outside a shipped build, on the command line (`--cvar=net.Transport=gns`). A change during a session waits for the next one, and a transport your code set with `NetworkManager::SetTransport` is never replaced. A value the build cannot honour (GNS on a platform it is not built for, `steam` without the Steam client running, an unknown name) logs why and uses the composite transport <Source symbol="FNetTransportFactory" />.
+A host with Steam running opens two listen sockets on `SteamTransport`:
 
-Steam builds already reach GNS: the Steam relay *is* GameNetworkingSockets inside the Steam client. Choose `gns` for builds that ship without Steam. A game can still ship both: with the SteamPlatform Feature enabled, a monolithic package links the Steam SDK and GNS into one executable, and each transport keeps calling its own library.
-
-### ENet
-
-ENet's packet throttle, which drops unreliable packets at random once acknowledgements arrive later than the first round trips it measured, is turned off on every connection <Source symbol="ENetTransport" />. A single hitch of a few dozen milliseconds on either machine used to bring it to zero, after which every snapshot and high-rate RPC to that peer was dropped until acknowledgements came back on time. Unreliable traffic is paced by the replication layer's per-peer byte budget (`net.peer_byte_budget`) instead.
-
-### GameNetworkingSockets
-
-`FGnsTransport` connects a client and a host over UDP <Source symbol="FGnsTransport" />. What it adds over ENet:
-
-- **Encryption on every connection.** Each connection runs its own key exchange and encrypts with AES-GCM. A connection that would run unencrypted is closed.
-- **Pacing.** Each connection's send rate starts from its round trip and is capped by `net.gns.MaxSendRate` (KB per second, default 4096; the floor is 256). The open-source library does not probe for more bandwidth after that.
-- **Large messages.** A message up to 512 KB is split and reassembled for you, on reliable and unreliable channels alike. A larger send is dropped with an error in the log.
-- **Lanes.** The four [network channels](/docs/multiplayer/#channels) are four lanes of one connection, so a bulk transfer never holds a snapshot or a voice frame behind it. Reliable and bulk are reliable and ordered; unreliable is sequenced (an older update than one already delivered is dropped); voice is unreliable.
-
-Who may join works as on ENet. GNS on its own only knows the other end by IP address, so every GNS connection first runs the engine's join-key exchange described under [The handshake](#the-handshake), and neither side reports the peer as connected until it passes. Players on the same machine need no key, players from other machines need the host's join key, and a configured `net.psk` is everybody's key. When a key is in use, payloads are additionally sealed with the keys that exchange derived, so even someone who sits between the two machines and completes GNS's own handshake with each side cannot read or change them. Peer ids are the transport's own counter, as on ENet; player identity, rejoin tokens and platform tickets stay in the session layer.
-
-`net.sim.*` drives GNS's own packet loss, latency, jitter, reordering and duplication settings, so the [network emulation](/docs/multiplayer/sessions-and-hosting/#simulate-a-bad-network) sliders work the same. The connection statistics in the network graph (round trip, loss, bytes) come from GNS.
-
-Not covered: peer-to-peer connections through NAT (ICE), which need a signalling service the engine does not run. Use the Steam relay for that.
-
-GNS is available on Windows x64. Linux and macOS builds of the library are not shipped yet; there `net.Transport=gns` falls back to the composite transport.
-
-## Choosing between ENet and Steam
-
-`FCompositeTransport` is the default transport. It always owns an ENet backend and creates a Steam backend only when the Steam client is available <Source symbol="FCompositeTransport" />. It decides from the form of the address alone, with no network calls:
-
-| Address | Example | Backend |
+| Socket | Reached by | Who uses it |
 |---|---|---|
-| Contains `.` or `:` | `192.168.1.20`, `fe80::1` | ENet |
-| Contains any non-digit | `myserver` | ENet |
-| All digits, fits in 32 bits | `7777` | ENet |
-| All digits, larger than 32 bits (a SteamID64) | `76561198000000000` | Steam P2P |
+| Steam P2P listen socket | The host's SteamID64, through the Steam Datagram Relay | Every player on another machine |
+| Localhost IP socket | `127.0.0.1` on the port the session asks for (`0` lets the OS pick) | The editor's play-in-editor clients and development builds on the same machine |
 
-<Flow steps={["Connect(address)", "ClassifyAddress", "IP or host", "ENet"]} highlight={1} branch={{ from: "ClassifyAddress", label: "SteamID64 → Steam P2P" }} caption="The same Connect call reaches an IP server or a Steam friend." />
+The relay socket never exposes the host's IP address. Players join it by SteamID64 and need no port forwarding. The localhost socket exists only outside release builds. Release builds open no IP socket at all, and the transport refuses to connect to any other IP address. A development client joins the localhost socket with `--connect 127.0.0.1:<port>`. To learn the port the OS picked, read it from the transport: `INetworkTransport::GetBoundPort()` returns it, and `NetworkManager` exposes the same value through `GetBoundPort()`.
 
-`FNetSession::GetRoute()` reports `Direct` or `SteamP2P`, so a game can show which one carries the session. If an address looks like a SteamID64 but Steam is not available, the connect fails with a clear error instead of silently falling back to ENet.
-
-### Hosting on both
-
-A listen server with Steam running hosts through the Steam relay only, in every build configuration, so peers never see the host's IP address. If the relay listen fails, hosting fails; it does not fall back to a direct UDP listener.
-
-Direct hosting opens the ENet listener beside the relay, so an IP client and a Steam client can join the same session. Steam peer ids carry a high bit so the two id spaces never collide <Source symbol="FCompositeTransport" />. Every peer then sees the host's IP address. Direct hosting is on when any of these asks for it:
-
-- the session, with `FNetSessionSettings::directListen` (a LAN or direct-IP game);
-- the project, with **Network Privacy** set to **Allow direct** on the Project › Platform page (`platform.allowDirectHosting`);
-- the console variable `net.AllowDirectHost 1`;
-- a dedicated server, whose address is public anyway.
-
-Without Steam, a host listens on ENet as before.
-
-### Channels on each transport
-
-All four [network channels](/docs/multiplayer/#channels) exist on both backends. ENet maps them to reliable ordered, unreliable sequenced, reliable unordered and unreliable unsequenced delivery. The Steam backend maps them to Steam's reliable and unreliable send flags, adding no-Nagle for the bulk and voice channels.
-
-## ENet encryption
-
-ENet owns the UDP socket and its own reliability and sequencing, so encryption sits on the packet payload: encrypt before ENet sends, decrypt after it receives <Source symbol="FNetCryptoSession" />. The primitives are X25519 and ML-KEM-768 (FIPS 203, from mlkem-native) for key exchange, XChaCha20-Poly1305 for authenticated encryption and BLAKE2b for key derivation; the first three come from **Monocypher**. The engine's own layer covers ENet only; traffic on the Steam route goes through Steam Networking Sockets.
-
-### The handshake
-
-One ephemeral exchange per connection, on the reliable channel. It is hybrid: the session key needs both an X25519 shared secret and an ML-KEM-768 shared secret, so a recording of the traffic stays private unless an attacker breaks both the curve and the lattice problem later. (There is no standardized hash-based key exchange to add as a third leg; the suite byte in the handshake lets another KEM be added later.)
-
-<Steps>
-<Step title="Hello">The client sends its X25519 public key and its ML-KEM-768 encapsulation key (1,219 bytes in all).</Step>
-<Step title="Reply">The server sends its X25519 public key, the ML-KEM ciphertext and a confirmation tag (1,139 bytes).</Step>
-<Step title="Confirm">The client sends its own confirmation tag.</Step>
-</Steps>
-
-Both sides hash a label, the optional pre-shared key, both shared secrets and a hash of the whole Hello and Reply with BLAKE2b, then expand the result into a key and nonce salt per direction plus a confirmation key. A peer that derived different material cannot produce the tags. A peer is announced as connected only after confirmation, and a handshake that does not finish within 5 seconds drops the peer <Source symbol="FNetCrypto" />. A second Hello on an established session is ignored rather than resetting its keys. A peer that speaks the earlier, X25519-only handshake is refused by its version byte: there is no fallback, because a fallback is what a downgrade attack asks for.
-
-### Data frames
-
-```text
-[type][channel][counter, 8 bytes LE][MAC, 16 bytes][ciphertext]
-```
-
-The overhead is 26 bytes per packet. The header is authenticated as associated data. The nonce is the direction's salt plus the channel plus the counter, and each channel has its own counter starting at 1, so a nonce never repeats under one key.
-
-### Replay protection
-
-Each receive channel keeps a 1024-entry sliding window. A counter above the highest seen advances the window; an older one is accepted only if it is inside the window and not seen before. A strict "must increase" rule would drop legitimate traffic, because ENet reorders unreliable packets. The window is updated only after the MAC verifies, so a forged counter cannot poison it.
-
-## Configure encryption
-
-| Setting | Default | Meaning |
-|---|---|---|
-| `net.encrypt` | `on` | `on` encrypts every link, LAN included. `auto` encrypts only non-private addresses and leaves LAN and loopback in plaintext. `off` disables encryption. |
-| `net.psk` | empty | Pre-shared key mixed into the handshake. A peer without it fails confirmation. Empty means the host makes up a join key per session. |
-| `MOWO_NET_ENCRYPT`, `MOWO_NET_PSK` | unset | Environment overrides for the two cvars. |
-
-In code, `ENetTransport::SetEncryptionMode` and `SetPreSharedKey` override them for one transport before `Host` or `Connect` <Source symbol="ENetTransport::SetEncryptionMode" />.
-
-### Connection limits
-
-An ENet host is reachable by anyone who can send it a UDP datagram, so it bounds what an unauthenticated peer can cost. ENet's own defaults of 32 MiB per packet and 32 MiB of waiting data per peer are lowered to `net.enet_max_packet_bytes` (1 MiB) and `net.enet_max_waiting_bytes` (4 MiB), because fragment reassembly allocates before the peer has authenticated. The server also refuses a new connection when `net.max_connections_per_ip` (8) connections from that address are already open, or when the address opens more than `net.connects_per_second_per_ip` (2, burst 6): every connect costs two key-exchange operations and holds a slot until the handshake times out. Loopback is never limited. All four are security-policy cvars, so a release player cannot change them from the console or command line. The policy is `FConnectionGuard`.
-
-ENet allocates a peer slot the moment a connect datagram arrives, so a flood of spoofed source addresses could fill `maxClients` before any limit above ran. A host therefore answers a stateless cookie challenge first (`net.connect_cookie`, on by default, a security-policy cvar): a client connecting from off the machine sends a hello, receives a keyed MAC of its address and a time bucket, echoes it, and only then is its connect looked at. A connect from an address that has not echoed a cookie is dropped before ENet allocates anything, and the reply is smaller than the hello so the exchange cannot amplify. Loopback skips it. A client that gets no challenge within 1.5 seconds connects directly, which keeps it working against a host that does not run the gate (and against GameNetworkingSockets, which has its own challenge). The cookie is `FConnectCookie`.
-
-### Join keys
-
-With encryption on and no `net.psk`, the host generates a 26-character **join key** for the session and uses it as the pre-shared key for every link from another machine <Source symbol="FNetCrypto::GenerateJoinKey" />. Links from the same machine (loopback) need no key. The host prints the key to the console (standard output) and `FNetSession::GetJoinKey()` returns it as `<address>:<port>#<key>`; a player joins with `--connect=<address>:<port>#<key>` or by setting `FNetSessionSettings::joinKey`. Dashes and spaces in a typed key are ignored, letters are case-insensitive, and `O`, `I` and `L` are read as `0`, `1` and `1`.
-
-So by default a direct session is both encrypted and authenticated: only someone the host gave the key to can complete the handshake. A configured `net.psk` replaces the per-session key for everybody.
-
-<Callout type="warning">
-A client that connects from another machine without the key, or with the wrong one, fails key confirmation and is dropped. A link that establishes with no key at all is encrypted but anonymous: safe from passive capture, open to an active man-in-the-middle. On a public address the transport logs a warning when that happens.
+<Callout type="note">
+A host without Steam running has no transport that reaches other machines. Start the Steam client before you host or join a multiplayer session.
 </Callout>
 
-### The plaintext gate
+### Choosing the route
 
-`ENetTransport::Connect` refuses to connect to a public internet address in plaintext. Loopback and private ranges are always allowed. Setting the environment variable `MOWO_ALLOW_PLAINTEXT_INTERNET=1` overrides the refusal knowingly. With `net.encrypt` set to `on` or `auto`, public addresses are encrypted and the gate stays open.
+`FNetSession::GetRoute()` reports how a session's peers are connected: `Direct` for the localhost socket and `SteamP2P` for the relay. `FNetTransportFactory::IsSteamIdAddress()` tells you whether an address is a SteamID64, which means the join goes through the relay. Any other address, such as `127.0.0.1` or `localhost`, goes through the localhost socket.
+
+## Testing without Steam
+
+Headless test hosts call `FNetTransportFactory::SetLoopbackOnly(true)` once at startup. Every transport the factory makes is then the in-process loopback, whether or not a Steam client runs on the machine, so a test does not depend on it. The loopback transport reaches only hosts in the same process and addresses `127.0.0.1` or `localhost`. Shipped games do not call this.
+
+## Channels and lanes
+
+Each session has four [network channels](/docs/multiplayer/#channels): reliable, bulk, unreliable and voice. On Steam, each connection has one send lane per channel, so a bulk transfer never holds a snapshot or a voice frame behind it. `net.steam.Lanes` controls the lanes.
+
+## Encryption
+
+Steam encrypts every connection on both sockets. The engine does not add a second layer, and it has no pre-shared key or join key. Who may join is decided by the session's join authentication.
+
+## Join authentication
+
+The listen host challenges each peer inside `FNetSession`. The client answers with a Steam auth-session ticket bound to the host's SteamID, and no session traffic flows until the host verifies it. Steam can later revoke the ticket, for example after a VAC ban or a cancelled ticket, and the host then drops the player. A VAC-banned or unlicensed account is refused. Another game on the same machine under the host's own Steam account, such as a play-in-editor client, is accepted without a ticket, only over the localhost socket that release builds never open. Each such client gets its own player id, so several play-in-editor clients can join one host with join authentication on.
+
+Join authentication is off by default. Turn it on with **Require Ticket Auth** on the Project › Platform page, the `net.auth.SteamSession` console variable, or `FNetSessionSettings::requireJoinAuth` for one session. The [online platforms](/docs/multiplayer/online-platforms/) page describes the settings and the provider.
 
 ## Related
 
 - [Sessions and hosting](/docs/multiplayer/sessions-and-hosting/) for the session layer above the transport.
-- [Online platforms](/docs/multiplayer/online-platforms/) for the Steam backend, relay and ticket authentication.
-- API: [`FCompositeTransport`](/docs/api/networking/fcompositetransport/), [`FGnsTransport`](/docs/api/networking/fgnstransport/), [`FNetTransportFactory`](/docs/api/networking/fnettransportfactory/), [`INetworkTransport`](/docs/api/networking/inetworktransport/), [`FNetCrypto`](/docs/api/networking/fnetcrypto/), [`FNetCryptoSession`](/docs/api/networking/fnetcryptosession/), [`ENetEncryptionMode`](/docs/api/networking/enetencryptionmode/).
+- [Online platforms](/docs/multiplayer/online-platforms/) for Steam, the relay and join authentication.
+- API: [`FNetTransportFactory`](/docs/api/networking/fnettransportfactory/), [`INetworkTransport`](/docs/api/networking/inetworktransport/).

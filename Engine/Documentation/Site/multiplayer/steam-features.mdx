@@ -7,7 +7,7 @@ sources:
   - Engine/Source/Network/Networking/Api/Networking/OnlineService.h
   - Engine/Source/Network/Networking/Api/Networking/Achievements.h
   - Engine/Source/Network/Networking/Api/Networking/PlatformInit.h
-  - Engine/Source/Network/Networking/Api/Networking/CompositeTransport.h
+  - Engine/Source/Network/Networking/Api/Networking/NetTransportFactory.h
   - Engine/Source/Network/Networking/Api/Networking/Subsystems/MPlatformSubsystem.h
   - Engine/Source/Network/Networking/Api/Networking/Session/NetSessionPlatform.h
   - Engine/Source/Network/Networking/Api/Networking/Session/NetSessionTypes.h
@@ -19,9 +19,9 @@ sources:
 verifiedAt: d6595b8426
 ---
 
-The Steam Feature or Kit covers more than lobbies and invites. This page covers the parts a co-op game uses most: achievements and stats, rich presence with friends-list parties, Steam Input, Remote Play Together, the Workshop, and hosting through the Steam relay without exposing the host's IP address.
+The Steam Feature covers more than lobbies and invites. This page covers the parts a co-op game uses most: achievements and stats, rich presence with friends-list parties, Steam Input, Remote Play Together, the Workshop, and hosting through the Steam relay without exposing the host's IP address.
 
-Every feature goes through `IOnlineService`, so game code calls `MPlatformSubsystem` <Source symbol="MPlatformSubsystem" /> from C++ or from a Visual Scripting graph and never includes a Steam header. Discord and Mowo Online answer the same calls with a safe no-op where they have no equivalent. Set up the Feature or Kit first: see [Online platforms](/docs/multiplayer/online-platforms/).
+Every feature goes through `IOnlineService`, so game code calls `MPlatformSubsystem` <Source symbol="MPlatformSubsystem" /> from C++ or from a Visual Scripting graph and never includes a Steam header. Discord answers the same calls with a safe no-op where they have no equivalent. Set up the Feature first: see [Online platforms](/docs/multiplayer/online-platforms/).
 
 <Callout type="warning">
 <Status /> These features are covered by tests that use a stand-in platform, and by a single-machine run against the live Steam client with Valve's test app. The two-machine live run (friends invites, joining over the relay, what a friend's list shows) has not been done yet.
@@ -31,34 +31,34 @@ Every feature goes through `IOnlineService`, so game code calls `MPlatformSubsys
 
 ### Declare them
 
-Achievements and stats are declared in `Config/Achievements.ini` in your project. A packaged game reads the copy in its own `Config/` folder. The ids are the API names you create on the Steamworks partner site.
+Achievements and stats are declared in `Config/Achievements.yaml` in your project. A packaged game reads the copy in its own `Config/` folder. The ids are the API names you create on the Steamworks partner site.
 
-```ini title="Config/Achievements.ini"
-[Settings]
-; Seconds without a new write before the values are uploaded.
-StoreDelaySeconds=2
+```yaml title="Config/Achievements.yaml"
+Settings:
+# Seconds without a new write before the values are uploaded.
+  StoreDelaySeconds: 2
 
-[Achievement ACH_FIRST_SCAN]
-Name=First Light
-Description=Fire the scanner once.
+Achievement ACH_FIRST_SCAN:
+  Name: First Light
+  Description: Fire the scanner once.
 
-[Achievement ACH_CARTOGRAPHER]
-Name=Cartographer
-Description=Scan 1000 surfaces.
-ProgressStat=STAT_SCANS
-ProgressMax=1000
+Achievement ACH_CARTOGRAPHER:
+  Name: Cartographer
+  Description: Scan 1000 surfaces.
+  ProgressStat: STAT_SCANS
+  ProgressMax: 1000
 
-[Achievement ACH_IT_SAW_YOU]
-Name=It Saw You
-Hidden=True
+Achievement ACH_IT_SAW_YOU:
+  Name: It Saw You
+  Hidden: true
 
-[Stat STAT_SCANS]
-Type=Int
-Default=0
+Stat STAT_SCANS:
+  Type: Int
+  Default: 0
 
-[Stat STAT_DISTANCE]
-Type=Float
-Default=0
+Stat STAT_DISTANCE:
+  Type: Float
+  Default: 0
 ```
 
 An achievement with a `ProgressStat` unlocks itself once that stat reaches `ProgressMax`. `Hidden` marks it secret for your own achievement screen; Steam keeps its own hidden flag on the partner site.
@@ -85,7 +85,7 @@ static void OnSurfaceScanned(Mowo::MPlatformSubsystem& platform) {
 
 ### How the values reach Steam
 
-Every write lands in a local store first, so your game reads its own values back with no Steam client running, and you can test unlock logic in Play in Editor. The store is `AchievementProgress.ini` beside the player's save games; in the editor it is in the project's `.Mowo/Saved/SaveGames`, so a test never touches a player's store.
+Every write lands in a local store first, so your game reads its own values back with no Steam client running, and you can test unlock logic in Play in Editor. The store is `AchievementProgress.yaml` beside the player's save games; in the editor it is in the project's `.Mowo/Saved/SaveGames`, so a test never touches a player's store.
 
 <Flow steps={["UnlockAchievement", "Local store", "Queue", "Steam has the player's values", "Debounced StoreStats"]} highlight={2} caption="Writes wait in the queue until Steam has loaded the player's values." />
 
@@ -232,16 +232,9 @@ The player's subscribed and installed Workshop items load as mods, verified like
 
 Steam is a commerce provider through the Steam Inventory Service: each item definition is an offer, the account's inventory is what it owns, and `PurchaseOffer` opens Steam's overlay checkout, so the game never handles a payment. `QueryOffers`, `QueryEntitlements`, `GetCachedEntitlements` and `ConsumeEntitlement` work as for any store. `RedeemEntitlements` does nothing on Steam: grants arrive on their own, a stack is spent with `ConsumeEntitlement`, and a key is activated in the Steam client. The calls and the item-definition properties are described in [Online platforms](/docs/multiplayer/online-platforms/#selling-things-offers-and-entitlements).
 
-## Network privacy
+## Relay and privacy
 
-A listen server with Steam running hosts through the Steam relay only, so no player learns the host's IP address. **Network Privacy** on the Project › Platform page decides it for the project:
-
-| Setting | Effect |
-|---|---|
-| **Relay only** (default) | Hosting opens no UDP port. Friends join through Steam. |
-| **Allow direct** | The host also opens its UDP port, so players can join by IP address on a LAN or over the internet. Every player sees the host's IP. |
-
-A single session can ask for direct hosting with `FNetSessionSettings::directListen`, for a LAN game. Dedicated servers always listen directly. See [Hosting on both](/docs/multiplayer/transport-and-encryption/#hosting-on-both).
+A listen server with Steam running hosts on the Steam Datagram Relay, so no player learns the host's IP address and nothing needs a forwarded port. Players join by the host's SteamID64: through an invite, a friend's **Join**, or a lobby. Outside release builds the host also opens a localhost socket for play-in-editor clients on the same machine. There is no setting that opens a public IP port. See [Transport and encryption](/docs/multiplayer/transport-and-encryption/).
 
 ## Related
 

@@ -3,46 +3,37 @@ title: Frame pipeline
 description: Every pass SceneRenderer records in a frame, in order, with what each one reads, writes and replaces.
 order: 1
 sources:
-  - Engine/Source/Gameplay/SceneRenderer/Api/Renderer/SceneRenderer.h
+  - Engine/Source/Gameplay/SceneRenderer/Api/Renderer/ISceneRenderer.h
   - Engine/Source/Gameplay/SceneRenderer/Api/Renderer/RenderPassExtension.h
   - Engine/Source/RHI/RHI/Api/RHI/RenderGraph.h
   - Engine/Source/RHI/RHI/Api/RHI/ProjectRenderFeatures.h
-  - Engine/Source/Gameplay/SceneRenderer/Api/Renderer/ShadingPath.h
   - Engine/Source/Gameplay/SceneRenderer/Api/Renderer/RenderScene.h
   - Engine/Source/Gameplay/SceneTypes/Api/SceneTypes/Components/MeshRendererComponent.h
-verifiedAt: 74ffc4b08c
+verifiedAt: 1311af54a9
 ---
 
 `SceneRenderer` is a deferred renderer. Opaque geometry writes a G-Buffer, lighting runs once per pixel over it, translucent surfaces are drawn forward afterward, and post-processing finishes the frame. It records a whole frame in `SceneRenderer::RenderFrame`, after the host has called `BeginScene`, submitted its draws and called `EndScene`. This page walks through that function in the order the passes run. Use it to find where an effect happens, what it depends on, and what replaces it on another tier.
 
-Some passes also need their project switch (Project Settings > Rendering > Features, all off for a new project): the GI volumes, SDF build, probe and screen-probe gather, SDF reflections and GI composite need **Global Illumination**; the ray scene, RT sun shadow and the path trace need **Ray Tracing**; the MegaLights passes need **MegaLights**; the raymarched clouds and cloud shadow need **Volumetric Clouds**; the froxel fog needs **Volumetric Fog**. With a switch off its passes are not recorded and their targets are never allocated, whatever the tier.
+Some passes also need their project switch (Project Settings > Rendering > Features; only Global Illumination and Virtualized Geometry are on for a new project): the GI volumes, SDF build, probe and screen-probe gather, SDF reflections and GI composite need **Global Illumination**; the ray scene, RT sun shadow and the path trace need **Ray Tracing**; the MegaLights passes need **MegaLights**; the raymarched clouds and cloud shadow need **Volumetric Clouds**; the froxel fog needs **Volumetric Fog**. With a switch off its passes are not recorded and their targets are never allocated, whatever the tier.
 
 ## Where the frame sits in the engine loop
 
 Every host runs the same loop: the game thread opens the frame (`Renderer::BeginGameFrame`: the frame's token, the low-latency sleep, the simulation-start marker), samples input and marks it, then `Renderer::BeginFrame` (on the render thread under overlap, adopting that token), then the host's `Tick` (which records scene rendering into the frame's command buffer), then `Draw` for the UI, then the swapchain pass that presents. Nothing renders after the swapchain pass.
 
-Frames are paced by fences, not by draining the queues each frame. With the render thread on, the game thread produces frame N+1 while the render thread records frame N, and the thread that records a frame waits only for the previous frame's present to have run on the RHI thread before it takes the next frame slot. The game thread never waits on the whole GPU in a steady state; a frame that does (a resize, a shader reload) says so in its `[Stall]` line. Two console variables control it, both under Performance > Frame Pacing in the editor's settings: `t.FrameFence` (1 = fences, 0 = drain the RHI queue at the top of every frame, for comparison) and `t.RhiFrameLag` (0 = the previous frame's present must have run, 1 = one frame further back).
+Frames are paced by fences, not by draining the queues each frame. With the render thread on, the game thread produces frame N+1 while the render thread records frame N, and the thread that records a frame waits only for the previous frame's present to have run on the RHI thread before it takes the next frame slot. The game thread never waits on the whole GPU in a steady state; a frame that does (a resize, a shader reload) says so in its `Stall` line. Two console variables control it, both under Performance > Frame Pacing in the editor's settings: `t.FrameFence` (1 = fences, 0 = drain the RHI queue at the top of every frame, for comparison) and `t.RhiFrameLag` (1 by default on Direct3D 12 and Vulkan = the frame before the previous one must have run, so the RHI thread may run a frame behind; 0 = the previous frame's present must have run, which Direct3D 11 and Metal always use).
 
 ## Overview
 
-<Flow steps={["GI volumes", "Shadows", "Cluster cull", "Sky + probes", "G-Buffer", "Velocity", "VSM", "Decals", "AO", "Hi-Z", "RT sun / MegaLights", "Lighting", "GI composite", "Sky + clouds", "SSR", "Fog", "Translucency", "Post", "Overlays"]} highlight={11} caption="The deferred frame. Lighting is the pivot: everything before it fills inputs, everything after it composites onto the lit HDR image." />
+<Flow steps={["GI volumes", "Shadows", "Cluster cull", "Sky + probes", "Decals", "G-Buffer", "Velocity", "VSM", "AO", "Hi-Z", "RT sun / MegaLights", "Lighting", "GI composite", "Sky + clouds", "SSR", "Fog", "Translucency", "Post", "Overlays"]} highlight={11} caption="The deferred frame. Lighting is the pivot: everything before it fills inputs, everything after it composites onto the lit HDR image." />
 
 Four facts shape the order:
 
 - The Global Illumination volume builds and the shadow passes come first, because lighting samples both.
 - Reflections are traced before translucency, so glass and particles composite over the resolved reflections instead of appearing inside them.
 - With dynamic resolution on (the game by default, the editor viewport while the project has Global Illumination or ray tracing), every pass before the upscaler runs at the scaled resolution and only the upscaler output is at output size. The scale moves in proportion to how far the GPU frame is from its target (pixel cost follows scale squared, so it aims at `scale * sqrt(target / gpuMs)`, at most 0.15 down or 0.05 up per move), and `r.DynamicRes.TargetMs` -1, the default, targets 95% of the frame the lower of `t.MaxFPS` and the display refresh allows.
-- Temporal upscalers resolve before tonemapping, on the linear HDR image, and ahead of motion blur, auto-exposure and bloom, which then work on the resolved image. Built-in TAA and the spatial upscaler run after it.
+- Temporal upscalers resolve before tonemapping, on the linear HDR image, and ahead of motion blur, auto-exposure and bloom, which then work on the resolved image. Built-in TAA runs after depth of field and before motion blur.
 
 The six [render-pass extension](/docs/rendering/extending-the-renderer/) points are marked in the tables below.
-
-## Mobile forward path
-
-Android and iOS draw with a second frame structure, selected by `r.ShadingPath`. `0` is the deferred frame described on this page; `1` is the mobile forward frame, which the Android and iOS platform config sets and which any desktop build can switch on to preview it. The value is read once when a renderer starts, so change it before the viewport or game creates its renderer. Any other value stays deferred.
-
-The path belongs to the platform, not to the level. `SceneEnvironment::renderMode` is deprecated and nothing reads it: every saved level carries Forward, so honouring it would move all of them onto the mobile path.
-
-The mobile frame shares the setup above (culling, uniforms, cascades, light lists) and then draws its own passes. The live Global Illumination, ambient occlusion, reflection, volumetric and cinematic-post passes do not run on it. One render pass draws the sky and every opaque surface into multisampled colour and depth, resolves the colour into the HDR image, and the post chain runs from there. See [Mobile rendering](/docs/rendering/mobile-rendering/) for what the path covers so far.
 
 Only the view target draws to the screen, plus each split-screen pane, each camera with an authored smaller viewport and each scene capture; another enabled camera does not render. Streaming, level of detail, terrain, water and weather follow the view the frame is drawn from. See [Cameras](/docs/gameplay/camera/).
 
@@ -53,7 +44,7 @@ Only the view target draws to the screen, plus each split-screen pane, each came
 | Vegetation deflection and GPU grass | Right after the frame uniforms, on the primary view. Pushes the deflection springs from the Vegetation Interactor components and characters, then places the GPU Scatter grass around the camera. Every later pass that draws or shadows foliage reads both. See [Weather and wind](/docs/rendering/weather-and-wind/). |
 | Ray scene | When any ray-traced consumer is active, the bottom-level structures and the per-frame top-level structure are built or refitted. See [Ray tracing](/docs/rendering/ray-tracing/). |
 | SDF build | Builds the world signed distance field that Global Illumination, SDF reflections and SDF far shadows trace. |
-| GI cascades and probes | Updates the radiance cascades and traces the irradiance probes. With the SDF build, these can run on the async-compute queue (`r.GI.AsyncCompute`); the render graph joins them before the first ALU-heavy pass or the first pass that reads them. |
+| GI probes | Traces the irradiance probes. With the SDF build, they can run on the async-compute queue (`r.GI.AsyncCompute`); the render graph joins them before the first ALU-heavy pass or the first pass that reads them. |
 | Wind field | Refreshes the world wind texture that foliage and grass sample, on the primary view, when a Weather actor is present. Compute only, before any shadow or G-Buffer pass. |
 | Shadow | Renders the sun's cascaded shadow map, then the local shadow atlas for spot, point and rect lights. |
 | Rain shelter | Renders the static geometry around the camera into the cover map and sets this frame's rain constants, on the primary view. Costs nothing without a Weather actor. See [Weather and wind](/docs/rendering/weather-and-wind/#cover). |
@@ -67,13 +58,13 @@ Only the view target draws to the screen, plus each split-screen pane, each came
 
 | Stage | What it does |
 |---|---|
-| G-Buffer | Draws opaque geometry into four color targets plus depth, after an optional depth prepass (High and up; see below). The projection is jittered when a temporal resolve consumes the jitter. At Epic and Cinematic, eligible meshes use the meshlet (mesh-shader) path where the GPU supports it. A mesh beyond its Draw Distance is dropped from every pass, shadows included (`r.Cull.DrawDistanceScale` scales the distance). The stage is three passes in order: the draw plan, which decides how each mesh draws; the Virtualized Geometry cluster cull, which walks the cluster hierarchy of the plan's streamed meshes against the main view and writes the visible cluster lists; and the raster, which draws them. |
+| G-Buffer | Draws opaque geometry into five color targets plus depth, after an optional depth prepass (High and up; see below). The projection is jittered when a temporal resolve consumes the jitter. At Epic, eligible meshes use the meshlet (mesh-shader) path where the GPU supports it. A mesh beyond its Draw Distance is dropped from every pass, shadows included (`r.Cull.DrawDistanceScale` scales the distance). The stage is three passes in order: the draw plan, which decides how each mesh draws; the Virtualized Geometry cluster cull, which walks the cluster hierarchy of the plan's streamed meshes against the main view and writes the visible cluster lists; and the raster, which draws them. |
 | **`AfterGBuffer`** | Extension point. |
 | Custom depth | Draws only meshes that opted in, into a depth plus 8-bit stencil pair that post-process materials can read. |
-| Velocity | Writes motion vectors for moving objects whenever a temporal resolve or a per-effect temporal filter needs them. The target is RGBA16F: the screen motion, the spinning-object id that rotational motion blur reads, and the depth each surface had in the previous frame, which TSR and the reactivity mask test disocclusion against. |
+| Velocity | Writes motion vectors for moving objects whenever a temporal resolve or a per-effect temporal filter needs them. The target is RGBA16F: the screen motion, the spinning-object id that rotational motion blur reads, and the depth each surface had in the previous frame, which the shared history validity and the reactivity mask test disocclusion against. |
 | VSM | Virtual shadow maps: page marking, moved-caster detection on the GPU (each caster's bounds against the bounds its pages were drawn for), page raster and resolve. Epic and up. |
-| Decals | Box-projected deferred decals, written over the G-Buffer before AO and lighting read it. |
-| GTAO | Ground-truth AO. Writes the AO term and a bent normal, the average unoccluded direction, which the Global Illumination composite uses for cone occlusion. Ray-traced AO fills this slot when `r.RTAO` is active. Off at Low. |
+| Decals | Box-projected decals, drawn after the depth prepass into the decal buffers (DBuffer) that every G-Buffer shader folds into its material as it writes; see [Decals](/docs/rendering/decals/). |
+| GTAO | Ground-truth AO. Writes the AO term and a bent normal, the average unoccluded direction, which the Global Illumination composite uses for cone occlusion. Ray-traced AO fills this slot when `r.RTAO` is active. Off at Low. The texture is the raw horizon visibility (default intensity 1, no bias); the lighting pass applies it to indirect diffuse and sky light only, through UE's multi-bounce fit with the surface's real base colour, never to direct light. |
 | Capsule shadows | Soft shadows from skinned meshes that have capsule shadows turned on (`r.CapsuleShadows`). |
 | Hi-Z | Builds the depth pyramid that the next frame's occlusion cull reads. |
 
@@ -95,7 +86,9 @@ At High and up (`r.DepthPrepass`) the geometry stage first lays depth down into 
 - **GPU-scene instanced groups and MultiDraw runs** (`r.DepthPrepass.Instanced`, default 1), through the same culled indirect commands and descriptor sets the G-Buffer draws from. Under `r.GpuScene.SingleDraws` every static draw is one, so this is most of a scene.
 - **Alpha-masked cutouts** (`r.DepthPrepass.Masked`, default 1): foliage cards, fences and grates run a depth-only pixel shader that clips on the same albedo and opacity coverage as the G-Buffer. A cutout whose mask comes from a material graph, or that has a parallax height map, stays out and draws in the G-Buffer as before.
 
-The G-Buffer then loads the depth and tests less-or-equal, so a cutout's holes stay holes and its solid texels shade once. Skinned, wind, displaced, crossfading and mesh-shader draws never enter the prepass. Both switches are A/B controls: 0 returns that class of draw to the G-Buffer alone. Below High the prepass is off and nothing changes.
+The G-Buffer then loads the depth and tests less-or-equal, so a cutout's holes stay holes and its solid texels shade once. Skinned, wind, displaced, crossfading and mesh-shader draws never enter this prepass. Both switches are A/B controls: 0 returns that class of draw to the G-Buffer alone. Below High the prepass is off and nothing changes.
+
+**Decals force a complete prepass**, as in Unreal Engine: while a decal is visible, on any tier, every opaque surface writes its depth first (skinned, wind and graph cut-outs, crossfading levels, mesh-shader and software-rasterized clusters, foliage and impostors, terrain, voxels and hair strands), so the decals have the final depth to project onto before the G-Buffer runs. Each draw runs its G-Buffer pipeline in a depth-only form; the mesh-shader cluster cull runs in the prepass, and the G-Buffer replays its result without culling again. The software rasterizer therefore runs twice in such a frame. Geometry the occlusion rebuild recovers late in the frame is not in the prepass.
 
 ### G-Buffer layout
 
@@ -105,9 +98,10 @@ The G-Buffer then loads the depth and tests less-or-equal, so a cutout's holes s
 | B | RGBA16F | World normal, roughness |
 | C | RGBA16F | Emissive, material AO |
 | D | Extended pack | Clear coat, anisotropy, light channels and the shading-model code |
+| E | R8 | Specular (dielectric reflectance is 0.08 × Specular) |
 | Depth | D32F | Scene depth |
 
-The albedo target is the one sRGB-format entry of the G-Buffer, and a graph resource aliases another only when their formats match exactly, because a physical image carries one format. The decal pass copies albedo into a transient of the same sRGB format, so the lens flare composite (a plain `RGBA8` display-format transient) no longer shares that copy's memory and keeps one frame's allocation of its own; the frame graph viewer shows the logical and physical totals.
+The albedo target is the one sRGB-format entry of the G-Buffer, and a graph resource aliases another only when their formats match exactly, because a physical image carries one format. The lens flare composite (a plain `RGBA8` display-format transient) therefore never shares memory with an sRGB image; the frame graph viewer shows the logical and physical totals.
 
 ## 3. Lighting
 
@@ -115,11 +109,11 @@ The albedo target is the one sRGB-format entry of the G-Buffer, and a graph reso
 
 - **`BeforeLighting`** extension point runs first.
 - **Ray-traced sun shadow** cone-samples the sun disc through the scene's acceleration structure before lighting reads it. See [Shadows](/docs/rendering/shadows/).
-- **Ray-traced local shadows** trace the shadows of the top-N local lights (`r.RTShadows.LocalLights`, 0 to 4) inline. Lighting reads their masks in place of the atlas samples. Epic and Cinematic use 4. The pass needs ray query support.
+- **Ray-traced local shadows** trace the shadows of the top-N local lights (`r.RTShadows.LocalLights`, 0 to 4) inline. Lighting reads their masks in place of the atlas samples. Epic uses 4. The pass needs ray query support.
 - **MegaLights** shades the shadow-casting local lights that missed the atlas budget, stochastically. The deferred pass skips those lights so nothing counts twice.
 - **Global Illumination on the async-compute queue** (`r.GI.AsyncCompute.Gather`, D3D12 and Vulkan): the gather, its temporal filter and its a-trous passes start on the second queue, reading depth, normals, albedo and motion vectors where the G-Buffer pass left them (nothing is copied). They run beside deferred lighting and the graph waits for them at the GI composite. On this path the screen traces read the previous frame's lit image, so their bounce lags one frame; see [Global Illumination](/docs/rendering/global-illumination/#how-it-fits-into-the-frame).
 - **Deferred lighting** resolves direct light for every G-Buffer pixel: sun, clustered local lights, area lights, sky lighting and contact shadows. With a Weather actor placed it also applies rain wetness and puddles, skipped under cover. See [Lights](/docs/rendering/lights/) and [Weather and wind](/docs/rendering/weather-and-wind/).
-- **Global Illumination** gathers indirect diffuse, traces SDF reflections, denoises and composites onto the HDR image; when the gather ran on the async-compute queue, only the SDF reflections and the composite run here, and the composite is where the graph waits for it. The composite weights the indirect light by the non-metal part of the albedo, so metals take no diffuse fill. With the Cinematic tier and ray tracing, a path-traced ReSTIR GI pass (`r.GI.ReSTIR`) replaces the screen-probe gather wherever the GPU supports ray query, and the gather runs everywhere else. A frame in which neither gather wrote the GI buffer (for example when the probe field is not ready) skips the denoise and composite rather than add whatever the buffer last held. After the composite the async path copies the HDR image for the next frame's screen traces. See [Global Illumination](/docs/rendering/global-illumination/).
+- **Global Illumination** gathers indirect diffuse, traces SDF reflections, denoises and composites onto the HDR image; when the gather ran on the async-compute queue, only the SDF reflections and the composite run here, and the composite is where the graph waits for it. The composite weights the indirect light by the non-metal part of the albedo, so metals take no diffuse fill. One gather runs per view. A frame in which the gather did not write the GI buffer (for example when the probe field is not ready) skips the denoise and composite rather than add whatever the buffer last held. After the composite the async path copies the HDR image for the next frame's screen traces. See [Global Illumination](/docs/rendering/global-illumination/).
 - **SSS** blurs diffuse light on subsurface pixels once direct and indirect light are both in the HDR target.
 - **`AfterLighting`** extension point.
 
@@ -136,7 +130,7 @@ The albedo target is the one sRGB-format entry of the G-Buffer, and a graph reso
 | Translucency lighting volume | Two camera-centred cascades of lit voxels (`r.TranslucencyVolume`) injected from the world light grid, right after it. A forward translucent surface reads its local lights from one lookup instead of looping the clustered lights; the sun keeps its shadowed per-pixel term. Where the fog's froxel SH runs, that wins. See [Translucency lighting volume](/docs/rendering/volumetric-fog-and-clouds/#translucency-lighting-volume). |
 | VDB volumes | Sparse volumes such as smoke and clouds from VDB files. |
 | Light coronas | A small soft glow for each point or spot light the camera is beyond the range of. See [Post-processing](/docs/rendering/post-processing-and-volumes/). |
-| Translucency front layer | The depth and normal of the nearest reflective glass, and a screen-space reflection traced from it against the lit opaque image, which the transparent pass reads (`r.Translucency.FrontLayer`). Main view only; on WebGPU only when the device allows the forward pass its two extra textures. See [Sky, fog and reflections](/docs/rendering/sky-and-reflections/#glass-reflections). |
+| Translucency front layer | The depth and normal of the nearest reflective glass, and a screen-space reflection traced from it against the lit opaque image, which the transparent pass reads (`r.Translucency.FrontLayer`). Main view only. See [Sky, fog and reflections](/docs/rendering/sky-and-reflections/#glass-reflections). |
 | **`BeforeTranslucency`** | Extension point. |
 | Transparent | Forward-shaded translucent surfaces, plus water. Sorted by lower sort priority first, then back to front by the distance to the mesh's bounds centre (plus its distance offset), with a stable order for ties. Set **Translucency Sort Priority** and **Translucency Sort Distance Offset** on the mesh. When depth of field runs, the draws are deferred to land on its result (`r.Translucency.AfterDoF`), and the reduced-resolution meshes follow them: drawn into the reduced target after the blur and upsampled onto the depth of field result. With GPU-driven culling and occlusion on, a draw whose bounds the depth Hi-Z hides behind opaque geometry is skipped on the GPU (`r.Translucency.OcclusionCull`, default 1; water is never tested). |
 | Particles | CPU and GPU particles and ribbons, then falling rain streaks (`r.Rain.Streaks`) drawn last in the pass. Then the reduced-resolution translucency: materials with Reduced Resolution and emitters with Low Resolution draw into a target at `r.Translucency.SeparateResolution` of the screen's size, composited onto the scene with a depth-aware upsample (emitters always here; meshes here unless translucency composites after depth of field). See [Post-processing](/docs/rendering/post-processing-and-volumes/#reduced-resolution-translucency). |
@@ -145,18 +139,17 @@ The albedo target is the one sRGB-format entry of the G-Buffer, and a graph reso
 
 ## 5. Post-processing
 
-<Flow steps={["DoF", "TAA", "Temporal upscale", "Motion blur", "Auto-exposure", "Bloom", "Tonemap + grading", "Post-process material", "Lens flare", "Spatial upscale", "FXAA / CAS / Final", "Point clouds", "Grid + debug draw", "Selection outline"]} highlight={[2, 3]} caption="The post chain. A temporal upscaler (TSR, FSR, DLSS, XeSS, MetalFX) resolves first, then motion blur, auto-exposure and bloom read the resolved image; built-in TAA is the alternative resolve." />
+<Flow steps={["DoF", "Temporal resolve (TAAU / FSR / DLSS / MetalFX)", "Motion blur", "Auto-exposure", "Bloom", "Tonemap + grading", "Post-process material", "Lens flare", "FXAA / CAS / Final", "Grid + debug draw", "Selection outline"]} highlight={[2, 3]} caption="The post chain. A temporal upscaler (TAAU, FSR, DLSS, MetalFX) resolves first, then motion blur, auto-exposure and bloom read the resolved image; the scene's own TAA pass is the alternative resolve." />
 
 - **Depth of field and translucency** run on the HDR image. When depth of field is on, translucent surfaces composite onto its result, so in-focus glass stays sharp over a blurred background.
-- **Motion blur, auto-exposure and bloom** run after the temporal resolve (TSR, FSR, DLSS, XeSS or the HDR TAA), on its output. Bloom and the exposure histogram on the raw jittered image made small bright objects far away flicker with the jitter, and blurring the jittered image smeared what the history is built from. Auto-exposure runs before bloom, because the bloom threshold works on exposed luminance, and meters the HDR TAA's resolved image as well as an upscaler's. Motion Blur's Max Velocity is written in output pixels; the velocity pass converts it to the render resolution it works in. With a temporal upscaler the blur runs at output resolution (velocity stays at render resolution), the histogram walks the output image at the render-resolution pixel count, and bloom takes a half-resolution downsample of the resolved image.
+- **Motion blur, auto-exposure and bloom** run after the temporal resolve (TAAU, upscaling or at 100%, FSR, DLSS or MetalFX), on its output. Bloom and the exposure histogram on the raw jittered image made small bright objects far away flicker with the jitter, and blurring the jittered image smeared what the history is built from. Auto-exposure runs before bloom, because the bloom threshold works on exposed luminance, and meters the HDR TAA's resolved image as well as an upscaler's. Motion Blur's Max Velocity is written in output pixels; the velocity pass converts it to the render resolution it works in. With a temporal upscaler the blur runs at output resolution (velocity stays at render resolution), the histogram walks the output image at the render-resolution pixel count, and bloom takes a half-resolution downsample of the resolved image.
 - **Temporal upscale** consumes the linear HDR scene after depth of field and before motion blur. After it, the rest of the chain runs at output resolution. A volume that sets an anti-aliasing method (FXAA, SMAA or TAA) replaces the upscaler the quality tier picked, and the render scale stays at the dynamic-resolution ceiling until the volume lets the upscaler resume.
 - **Tonemap** applies the operator and the grading chain.
 - **`AfterTonemap`** extension point.
 - **Post-process material** is a PostProcess-domain material evaluated as a fullscreen pass.
-- **TAA** runs only when no temporal upscaler is active. By default (`r.PostOrder 1`, the Unreal Engine order) it resolves the HDR image right after depth of field and before motion blur, bloom and the tonemap, with a luminance-compressed neighbourhood clamp and the history rescaled when exposure changes, so one very bright pixel cannot dominate the result. Lens flare and the editor overlays still draw after it and never enter its history. `r.PostOrder 0` restores the previous order, TAA on the tonemapped image after the post-process material.
-- **Spatial upscale** (FSR1) is the only resolve after tonemapping.
+- **TAA** runs only when no temporal upscaler is active. In the Unreal Engine order it resolves the HDR image right after depth of field and before motion blur, bloom and the tonemap, with a luminance-compressed neighbourhood clamp and the history rescaled when exposure changes, so one very bright pixel cannot dominate the result. Lens flare and the editor overlays still draw after it and never enter its history.
 - **Final** runs FXAA when no temporal resolve ran, or contrast-adaptive sharpening, or a plain copy.
-- **Overlays** draw last on the presentable target: point clouds, then the grid and debug lines, then the selection outline. They stay out of the temporal history, the upscaler and the exposure histogram.
+- **Overlays** draw last on the presentable target: the grid and debug lines, then the selection outline. They stay out of the temporal history, the upscaler and the exposure histogram.
 - **`BeforeUI`** extension point.
 
 See [Post-processing and volumes](/docs/rendering/post-processing-and-volumes/) and [Upscaling and anti-aliasing](/docs/rendering/upscaling-and-anti-aliasing/).
@@ -181,5 +174,5 @@ Dead-pass culling is off unless `r.RDG.CullDeadPasses` is 1 (see [Dead-pass cull
 
 ## API reference
 
-- [SceneRenderer module](/docs/api/scenerenderer/): `SceneRenderer`, `SceneRenderer::Options`
+- [SceneRenderer module](/docs/api/scenerenderer/): `ISceneRenderer`, `ISceneRenderer::Options`
 - [Renderer module](/docs/api/renderer/): `RenderFrameData`

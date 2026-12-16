@@ -16,7 +16,7 @@ sources:
   - Engine/Source/Gameplay/SceneRenderer/Api/Renderer/PostSharpen.h
   - Engine/Source/Gameplay/SceneRenderer/Api/Renderer/PostEffectBudget.h
   - Engine/Source/Gameplay/SceneRenderer/Api/Renderer/PostTechniqueMath.h
-verifiedAt: 8a645e89cc
+verifiedAt: 1311af54a9
 ---
 
 The post-processing chain turns the lit HDR image into the final frame: depth of field, motion blur, auto-exposure, bloom, tonemapping, color grading, lens flare and sharpening. Each scene has a baseline set of post-process values. **Volumes** override those values in regions of the world, or everywhere, and blend between each other as the camera moves.
@@ -27,7 +27,7 @@ The post-processing chain turns the lit HDR image into the final frame: depth of
 
 | Effect | Notes | Main controls |
 |---|---|---|
-| Depth of field | Circle of confusion from depth, gathered at half resolution in two layers: the far field (the blur behind the focus plane) and the near field (the blur in front of it, kept with a coverage alpha so a defocused foreground covers the sharp background behind it with a soft edge). Both layers are recombined with the sharp image at full resolution. A gaussian falloff over the blur disc below Epic, a flat circular bokeh disk at Epic and Cinematic. Bright, strongly defocused points are drawn as sprites in the aperture's shape (scatter bokeh, below). With the physical camera on, the blur follows the f-stop, the focal length and the focus distance (see below). | `r.DoF.Bokeh` (-1 tier, 0 gaussian, 1 disk), `r.DoF.Scatter`, `r.DepthOfField.PhysicalCamera` |
+| Depth of field | Circle of confusion from depth, gathered at half resolution in two layers: the far field (the blur behind the focus plane) and the near field (the blur in front of it, kept with a coverage alpha so a defocused foreground covers the sharp background behind it with a soft edge). Both layers are recombined with the sharp image at full resolution. A gaussian falloff over the blur disc below Epic, a flat circular bokeh disk at Epic. Bright, strongly defocused points are drawn as sprites in the aperture's shape (scatter bokeh, below). With the physical camera on, the blur follows the f-stop, the focal length and the focus distance (see below). | `r.DoF.Bokeh` (-1 tier, 0 gaussian, 1 disk), `r.DoF.Scatter`, `r.DepthOfField.PhysicalCamera` |
 | Motion blur | Tile-based; uses per-object velocity when available. Off at Low. Skipped on a view's first frame, on a camera cut (a jump of more than 25 m or a turn past 90 degrees) and on the frame after a stall of more than 0.25 s, so a teleport or a load hitch never smears the picture. A moving object that also turned by more than `r.MotionBlur.Rotational.MinAngle` degrees since the last frame (a wheel, a propeller, a rotor) is blurred along the arc it swept about its pivot, not along the straight chord, up to `r.MotionBlur.Rotational.MaxAngle` degrees on each side. A still camera blurs nothing: the velocity comes from the motion-vector pass, which excludes the temporal anti-aliasing jitter. | `r.MotionBlurObject` (default 1), `r.MotionBlur.Rotational` (default 1) |
 | Auto-exposure | Runs before bloom, so the bloom threshold works on exposed luminance. Meters the resolved image when a temporal upscaler ran, not the jittered one, so exposure does not follow the jitter | `r.AutoExposure.*` |
 | Local exposure | Lifts shadows and holds highlights locally after lighting. It compares each pixel with its neighbourhood after exposure, so the result does not drift while eye adaptation settles | `r.LocalExposure` (-1 scene, 0 off, 1 on) |
@@ -50,13 +50,14 @@ The project-wide defaults are on **Project Settings > Engine > Post Process**.
 | Value | Operator |
 |---|---|
 | -1 | The scene's setting |
-| 0 | ACES (fitted curve). The operator scenes saved before AgX became the default keep. |
-| 1 | AgX. The default for a new level; it keeps the hue of bright saturated lights, where the fitted ACES curve shifts them (blue toward purple, orange toward yellow). |
+| 0 | Film, the default: the filmic curve Unreal Engine 5 uses, evaluated in ACES AP1. Bright saturated colours are expanded toward a wider gamut, then each channel runs through a toe, a straight segment and a shoulder, with a blue correction that keeps blues from shifting toward purple. The **Film** rows of the Tonemap group shape it (slope 0.88, toe 0.55, shoulder 0.26, black clip 0, white clip 0.04, blue correction 0.6, expand gamut 1). Scenes saved before this version take it on load. |
+| 1 | AgX. It keeps the hue of bright saturated lights, where the fitted ACES curve shifts them (blue toward purple, orange toward yellow). |
 | 2 | Reinhard |
 | 3 | Clamp |
 | 4 | ACES reference transform with an output transform for the display () |
 | 5 | A display LUT from `r.DisplayLUT` or the scene, a `.cube` file indexed in log2 stops around mid-grey; falls back to 4 without one |
 | 6 | Khronos PBR Neutral, the operator glTF viewers use for product and material work. Base colours below its compression start come out close to the authored values (the curve only removes a 0.04 black offset), and only highlights are compressed and desaturated toward white. |
+| 7 | ACES (fitted curve), the Narkowicz approximation older scenes used before the film curve became the default. |
 
 For HDR displays, see [Display, frame rate and HDR](/docs/rendering/display-and-hdr/#hdr-output).
 
@@ -80,9 +81,9 @@ Manual exposure is a multiplier, default 1.8. Turn on the **physical camera** in
 
 The **Exposure Method** setting (Auto or Manual, in the Auto Exposure group of the scene's post-process settings and of a volume profile) chooses who decides. Auto, the default, adapts to the frame. Manual skips adaptation and uses the authored multiplier or physical camera as is, which suits a scene lit for one fixed look: adapting over a small bright area under a large sky otherwise lifts exposure to its ceiling and clips. The metering, compensation, EV100 and speed settings below apply only in Auto. A volume can switch the method; it switches at once and is never blended. Returning to Auto starts adapting from a fresh measurement of the frame rather than from the exposure the view had before.
 
-In Auto, auto-exposure is on at every tier. It meters the scene's absolute luminance over about 30 stops (2^-10 to 2^20 cd/m2), so a scene lit in lux or lumens meters correctly: a white wall under a 100000 lux sun and the same wall under moonlight both settle on mid-grey with one camera setup. Metering is average, spot, center-weighted or a histogram percentile window (`r.AutoExposure.Metering`). The histogram percentile window is the default for a scene that never chose a mode: it ignores the darkest half and the brightest 5 percent of the pixels by default, so a sky filling the frame as the camera looks up does not drag the whole image's exposure with it. Sky pixels (at the far plane) also count at a reduced weight, `r.AutoExposure.SkyWeight`, so a sky that is dark but not black and fills the frame does not outvote the lit geometry and lift the exposure until the geometry clips to white; a frame that is all sky still meters on the sky. A scene saved with an explicit metering mode keeps it. Adaptation advances by the smoothed frame time, capped at 1/30 second, so a frame hitch (a shader or asset stall, a sky recapture) moves exposure no further than a slow frame would. The renderer keeps the HDR image pre-scaled to a safe range and reads the adapted exposure back a few frames late; it pairs each read-back with the pre-scale it was written under, and only starts or stops following the exposure once it leaves or re-enters a band with separate edges, so the pre-scale does not hunt around a threshold.
+In Auto, auto-exposure is on at every tier. It meters the scene's absolute luminance over about 30 stops (2^-10 to 2^20 cd/m2), so a scene lit in lux or lumens meters correctly: a white wall under a 100000 lux sun and the same wall under moonlight both settle on mid-grey with one camera setup. Metering is average, spot, center-weighted or a histogram percentile window (`r.AutoExposure.Metering`). The histogram percentile window is the default for a scene that never chose a mode: it ignores the darkest tenth and the brightest tenth of the pixels by default (Unreal Engine's 10 to 90 window), so one lamp or one pool of black does not decide the whole image's exposure. Every pixel counts alike, sky included: there is no separate sky weight. The compensation defaults to +1 EV, Unreal Engine's exposure bias, which its film curve is tuned for. A scene saved with an explicit metering mode keeps it. Adaptation advances by the smoothed frame time, capped at 1/30 second, so a frame hitch (a shader or asset stall, a sky recapture) moves exposure no further than a slow frame would. The renderer keeps the HDR image pre-scaled to a safe range and reads the adapted exposure back a few frames late; it pairs each read-back with the pre-scale it was written under, and only starts or stops following the exposure once it leaves or re-enters a band with separate edges, so the pre-scale does not hunt around a threshold.
 
-The limits of the adapted exposure are **Min EV100** and **Max EV100** (the **AUTO EXPOSURE** group of **World Settings** and of a Volume Profile; a new scene starts with a Min of -10), on the same scale as the physical camera (exposure = 1 / (1.2 x 2^EV100)). Min EV100 is the darkest scene the adaptation lifts to, Max EV100 the brightest it darkens for. The defaults (about -4.3 and 4.1) reproduce the fixed 0.05 to 16 clamp older scenes used, which suits lights authored in Legacy units; for a scene lit in lux or lumens widen the range (about -6 to 18 covers moonlight to a noon sun). Scenes saved before the range was EV100 are converted on load, so they look the same.
+The limits of the adapted exposure are **Min EV100** and **Max EV100** (the **AUTO EXPOSURE** group of **World Settings** and of a Volume Profile; the defaults are -10 and 20, Unreal Engine's extended luminance range), on the same scale as the physical camera (exposure = 1 / (1.2 x 2^EV100)). Min EV100 is the darkest scene the adaptation lifts to, Max EV100 the brightest it darkens for. The default range covers moonlight to a noon sun, so a physically lit scene is never pinned; narrow it to keep a dark room dark. Scenes saved with the older 0.05 to 16 clamp (about -4.3 and 4.1) take the new range on load unless the author changed it.
 
 The variables below override the scene's values for testing:
 
@@ -92,7 +93,6 @@ The variables below override the scene's values for testing:
 | `r.AutoExposure.MinEV100`, `r.AutoExposure.MaxEV100` | Limits of the adapted exposure in EV100. Raise the minimum to stop a dark scene being lifted to grey. |
 | `r.AutoExposure.SpeedUp`, `r.AutoExposure.SpeedDown` | Adaptation rates toward brighter and darker scenes |
 | `r.AutoExposure.LowPercent`, `r.AutoExposure.HighPercent` | The percentile window for histogram metering |
-| `r.AutoExposure.SkyWeight` | Weight, 0 to 1 (default 0.125), of sky pixels in the metering; geometry keeps weight 1. 1 makes the sky count like any other pixel |
 | `r.AutoExposure.BlackBucketInfluence` | Weight, 0 to 1 (default 0), of pixels darker than the histogram floor. At 0 a black sky or a dark band is ignored instead of pulling the exposure up |
 
 The exposure limits belong on volumes in a real scene: a dark room can raise the minimum and release it outdoors.
@@ -131,7 +131,7 @@ The convolution runs as a forward FFT of the bright pass, a multiply by the kern
 
 ### Bloom shaping and lens dirt
 
-The mip chain can be shaped per level. In the Bloom group of the scene's post-process settings, **Level 0 to 5 Size** scales the filter radius of that level's blend (1 is the unshaped chain; level 0 is the fine glow, higher levels the wide halo) and **Level 0 to 5 Tint** colours the light scattered into it. Because the chain composes upward, a tint carries into every wider level behind it, so tint a high level for a coloured halo and a low one for a coloured glow. The convolution method ignores both.
+The bloom follows Unreal Engine's Gaussian bloom settings. Six levels, from the fine glow (level 0) to the widest halo (level 5), each with a **Size** (percent of the screen width: 0.3, 1, 2, 10, 30, 64) and a **Tint** (how much of the frame's light the level adds, 0.3465, 0.138, 0.1176, 0.066, 0.066, 0.061). **Size Scale** (default 4) multiplies every size, and **Intensity** (default 0.675) is applied as intensity x the sum of the tints / 6, so the six levels together add about 9 percent of the frame's light by default. **Threshold** is -1 by default, which means no threshold: the whole frame scatters and only the level weights decide what glows; a value above 0 is the exposed luminance where the bright pass starts. The chain approximates each level's Gaussian with the mip pyramid's tent filters, widened or narrowed relative to the default sizes. A coloured tint colours the light that level adds. The convolution method ignores the level sizes and tints, and takes the same overall gain. Scenes saved with the old defaults (intensity 0.15, threshold 1, all sizes and tints 1) take Unreal Engine's on load.
 
 **Dirt Mask** names an image of the lens's smudges (white where dirt catches light), **Dirt Tint** colours it and **Dirt Intensity** (0 is off) sets its strength. The tonemap multiplies the bloom it adds by `1 + mask x tint x intensity`, so the smudges light up only where bloom already is. Dirt intensity, tint and mask are also slots of a volume profile; the per-level arrays are scene settings.
 
@@ -141,7 +141,7 @@ Big soft translucent surfaces and particles (smoke, haze, glow shells) cost far 
 
 Water, thin translucent and Modulate materials stay at full resolution, since they read or multiply the scene behind them. So do Multiply emitters. A material graph goes to the reduced target only with Alpha blending. With translucency after depth of field (`r.Translucency.AfterDoF 1`, the default) on a frame where depth of field runs, the reduced meshes go where the rest of the translucents go: they are drawn into the reduced target after the blur and upsampled onto the depth of field result over the full-resolution translucents, so in-focus glass stays sharp at either resolution. Emitters always draw, and composite, before depth of field.
 
-Under sustained GPU overload the [render budget governor](/docs/technology/render-budget-governor/) lowers `r.Translucency.SeparateResolution` 0.1 at a time, never below 0.5, after the dynamic resolution floor and the post-effect budgets, and raises it back to the project's value once the frame has headroom. A project that set it below 0.5 is left where it is, and a project that set it to 1 (off) is never switched on. `r.Particles.LowRes` picks the emitters: 0 none, 1 those with Low Resolution (default), 2 every alpha and additive emitter.
+`r.Particles.LowRes` picks the emitters: 0 none, 1 those with Low Resolution (default), 2 every alpha and additive emitter.
 
 ### Accessibility
 
@@ -158,10 +158,9 @@ Who sharpens depends on the upscaler that produced the frame:
 | Upscaler | Sharpening |
 |---|---|
 | None, TAA, FXAA, SMAA | The sharpening pass |
-| TSR | The upscaler's own sharpening, at the strength below, or at `r.TSR.Sharpness` when the strength is 0. The pass stays off, so the image is never sharpened twice. |
-| FSR 1 (Spatial) | FSR 1's own sharpening, at the strength below, or at `r.FSR1.Sharpness` when the strength is 0. `r.FSR1.Sharpness 0` turns FSR 1's sharpening off: the sharpening pass then runs on FSR 1's output at the strength below. |
-| FSR 2 and later | The upscaler, when the strength is above 0 |
-| DLSS, XeSS, MetalFX | The sharpening pass. These upscalers do not sharpen. |
+| TAAU | The upscaler's own RCAS, at the strength below, or at `r.TAA.UpsampleSharpness` when the strength is 0. The pass stays off, so the image is never sharpened twice. |
+| FSR | The upscaler, when the strength is above 0 |
+| DLSS, MetalFX | The sharpening pass. These upscalers do not sharpen. |
 
 The strength comes from `r.Sharpness` in percent (-1, the default, uses the scene's or the volume's value). Turn it off with `r.Sharpen 0`, with **Sharpen** in World Settings or a post-process volume, or with **Sharpening** in the game's graphics settings. Buffer visualisation view modes never sharpen.
 
@@ -169,15 +168,15 @@ The strength comes from `r.Sharpness` in percent (-1, the default, uses the scen
 
 With `r.PostBudget 1`, each post effect has a GPU time budget, set per scalability tier. When an effect stays over its budget, it steps down one level at a time, in this order: lower quality, half resolution, fewer samples, off. An effect skips the steps it has no setting for.
 
-| Effect | Steps | Budget (ms), Low / Medium / High / Epic / Cinematic |
+| Effect | Steps | Budget (ms), Low / Medium / High / Epic |
 |---|---|---|
-| Ambient occlusion | Half resolution, half the slices, off | 0.6 / 0.8 / 1.0 / 1.5 / 3.0 |
-| Reflections | Half-resolution screen trace, half the march steps, screen-space reflections off | 0.8 / 1.2 / 1.6 / 2.5 / 5.0 |
-| Depth of field | Gaussian instead of the bokeh disk, off | 0.4 / 0.6 / 0.8 / 1.2 / 3.0 |
-| Motion blur | 8 samples instead of 15, off | 0.3 / 0.4 / 0.6 / 0.8 / 2.0 |
-| Bloom | Two fewer mips, off | 0.3 / 0.4 / 0.5 / 0.7 / 1.5 |
-| Lens flare | Half the ghosts, off | 0.2 / 0.25 / 0.3 / 0.5 / 1.0 |
-| Sharpening | Off | 0.15 / 0.2 / 0.25 / 0.3 / 0.6 |
+| Ambient occlusion | Half resolution, half the slices, off | 0.6 / 0.8 / 1.0 / 1.5 |
+| Reflections | Half-resolution screen trace, half the march steps, screen-space reflections off | 0.8 / 1.2 / 1.6 / 2.5 |
+| Depth of field | Gaussian instead of the bokeh disk, off | 0.4 / 0.6 / 0.8 / 1.2 |
+| Motion blur | 8 samples instead of 15, off | 0.3 / 0.4 / 0.6 / 0.8 |
+| Bloom | Two fewer mips, off | 0.3 / 0.4 / 0.5 / 0.7 |
+| Lens flare | Half the ghosts, off | 0.2 / 0.25 / 0.3 / 0.5 |
+| Sharpening | Off | 0.15 / 0.2 / 0.25 / 0.3 |
 
 Budgets follow the tier groups: reflections follow `sg.ReflectionQuality`, every other effect follows `sg.PostProcessQuality`, and both fall back to `r.Quality`. When the tier changes, every effect goes back to full quality.
 
@@ -201,7 +200,7 @@ A post-process material is a material graph in the PostProcess domain that runs 
 | Before Tonemap | The HDR scene | An HDR image | The tonemapper, bloom grading and exposure see the result. Bloom was already built from the unmodified scene. |
 | Replace Tonemapper | The HDR scene, after the Before Tonemap materials | An LDR image that takes the tonemapped picture's place | The material owns the tonemap and the bloom composite. The built-in tonemap still runs underneath for the passes that read its image, so this point does not save its cost. |
 | After Tonemap | The tonemapped image | An LDR image | The default, and the only point the single `r.PostProcessMaterial` path used before. |
-| After TAA | The anti-aliased image | An LDR image | Never enters the temporal history, so a scanline or a grain effect does not smear. With the default `r.PostOrder 1` TAA has already resolved before the tonemap, so this point runs right after After Tonemap on the same image. |
+| After TAA | The anti-aliased image | An LDR image | Never enters the temporal history, so a scanline or a grain effect does not smear. TAA has already resolved before the tonemap, so this point runs right after After Tonemap on the same image. |
 
 At one point materials run in priority order, lowest first, and a tie runs in path order. At most eight run at a point. Each has a weight from 0 to 1 that blends its result over its input (`lerp(input, result, weight)`, on top of the graph's own opacity), so an effect fades in and out without a shader change.
 
@@ -255,7 +254,7 @@ The renderer reads the blended `ScenePostProcess` at `BeginScene`, so it needs n
 
 | Group | Slots |
 |---|---|
-| Tonemap and exposure | Tonemap on/off, exposure; the tone curve (on/off, slope, toe, shoulder, black and white clip); exposure method, auto-exposure metering, compensation, minimum and maximum EV100, adaptation speeds, low and high percentiles |
+| Tonemap and exposure | Tonemap on/off, exposure; the film curve (scene only: slope, toe, shoulder, black and white clip, blue correction, expand gamut); the tone curve (on/off, slope, toe, shoulder, black and white clip); exposure method, auto-exposure metering, compensation, minimum and maximum EV100, adaptation speeds, low and high percentiles |
 | Bloom | On/off, intensity, threshold, clamp, method, convolution kernel and kernel size, lens dirt intensity, tint and mask |
 | SSAO | On/off, radius, intensity, bias |
 | SSR | On/off, intensity, max distance, max steps, thickness, roughness cutoff |

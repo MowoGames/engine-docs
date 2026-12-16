@@ -9,10 +9,10 @@ sources:
   - Engine/Source/Gameplay/Game/Api/Renderer/DecalSystem.h
   - Engine/Source/Gameplay/SceneTypes/Api/SceneTypes/Components/MeshRendererComponent.h
   - Engine/Source/Simulation/Particles/Api/Particles/Components/ParticleEmitterComponent.h
-verifiedAt: d6595b8426
+verifiedAt: d481a0cbf0
 ---
 
-A decal is a box that paints a material onto whatever surfaces fall inside it. The box does not add geometry: the renderer reads the depth and normals already in the G-Buffer, finds which pixels lie inside the box, and rewrites their base color, normal, metallic and roughness. Because the result lands in the G-Buffer, decals are lit, shadowed and reflected like the surface under them, and they follow any mesh, terrain or skinned character the box touches.
+A decal is a box that paints a material onto whatever surfaces fall inside it. The box does not add geometry: the renderer reads the scene depth, finds which pixels lie inside the box, and records the decal's base color, normal, metallic, specular, roughness, emissive and ambient occlusion in a set of decal buffers (the DBuffer). Every surface then folds those values into its own material as it writes the G-Buffer. Because the result lands in the G-Buffer, decals are lit, shadowed and reflected like the surface under them, and they follow any mesh, terrain, foliage, voxel or skinned character the box touches.
 
 ## Place a decal
 
@@ -57,7 +57,7 @@ Anything spawned at runtime (bullet holes, scorch marks, blood) needs a finite l
 
 ## Keep a mesh clean
 
-Every mesh renderer has a **Receive Decals** option, on by default. Turn it off for a mesh that decals must not land on, such as a weapon model, a pickup or a held item. A decal box that crosses such a mesh leaves it untouched and still paints the surface behind it. The renderer builds a one-channel receiver mask from the meshes that opt out, so it only costs a pass when at least one mesh does.
+Every mesh renderer has a **Receive Decals** option, on by default. Turn it off for a mesh that decals must not land on, such as a weapon model, a pickup or a held item. Such a mesh ignores the decal buffers when it writes the G-Buffer, so it stays untouched; the decal still lands where the box meets other surfaces around it. The option costs nothing: it is a flag on the mesh's material record.
 
 ## Decals from particles
 
@@ -65,19 +65,23 @@ An emitter whose **Render Mode** is **Decal** projects one decal per live partic
 
 ## Runtime decals and impacts
 
-Bullet impacts spawn decals through an impact table, which maps a surface type to a decal, an effect and a sound (see [Weapons and melee](/docs/gameplay/weapons-and-melee/#impacts)). Those decals come from a ring of fixed capacity: `weapon.DecalPoolCapacity` (default 64) is the most live at once, and past it the oldest is recycled, so the cost stays flat however fast the player fires. Decals you place in the level are not part of the ring and are never recycled.
+Bullet impacts spawn decals through an impact table, which maps a surface type to a decal, an effect and a sound. Those decals come from a ring of fixed capacity: `weapon.DecalPoolCapacity` (default 64) is the most live at once, and past it the oldest is recycled, so the cost stays flat however fast the player fires. Decals you place in the level are not part of the ring and are never recycled.
 
 From C++, `FDecalPool::Spawn(position, normal, size, materialPath, lifetime)` places one that projects along `-normal`; `SetCapacity` sets the ring size, and 0 leaves it unbounded, which is what the editor uses so authoring is never truncated.
 
 ## How the pass works
 
-<Flow steps={["G-Buffer", "Copy depth, normals, albedo", "Receiver mask", "Cull and sort boxes", "Draw boxes into G-Buffer", "AO and lighting"]} highlight={4} caption="Decals sit between the G-Buffer and lighting." />
+<Flow steps={["Depth prepass (complete)", "Cull and sort boxes", "Draw boxes into the DBuffer", "G-Buffer base pass applies the DBuffer", "AO and lighting"]} highlight={2} caption="Decals sit between the depth prepass and the G-Buffer." />
 
-Each decal is a cube drawn over the G-Buffer. The shader rebuilds the world position from the depth copy, rejects pixels outside the box, applies the angle fade, and blends the material over the pre-decal values.
+The renderer follows Unreal Engine's DBuffer design:
 
-- **Culling.** A box is skipped when its bounding sphere is outside the camera frustum or covers less than 0.2 % of the screen.
-- **Order.** Boxes sort by **Draw Order**, then by material to keep state changes low.
-- **Overlap.** Each decal blends against a copy of the G-Buffer taken before it, so a decal drawn over another would erase it. The renderer therefore groups decals into batches whose screen rectangles do not overlap, and refreshes the copy between batches. Decals that do not overlap on screen, the common case, share one batch and one copy. Stacked decals cost one extra copy each time the overlap chain breaks.
+1. **Depth first.** While a decal is visible, the frame runs a complete depth prepass: every opaque surface (static, skinned, mesh-shader, foliage, impostors, terrain, voxels, hair and crossfading levels, cut-outs included) writes its depth before anything else, whatever the depth prepass setting says.
+2. **Decal buffers.** Each decal is a cube drawn into four targets. The shader rebuilds the world position and a surface normal from that depth, rejects pixels outside the box and applies the angle fade. The first three targets hold base color, normal, and metallic-specular-roughness, each weighted by its opacity, plus how much of the surface still shows through. The fourth adds emissive and multiplies ambient occlusion.
+3. **Base pass.** Every G-Buffer shader reads the four targets at its pixel and blends them into its own material before writing, so nothing is written over the G-Buffer afterwards.
+
+- **Culling.** A box is skipped when its bounding sphere is outside the camera frustum or covers less than 0.2 % of the screen. A frame with no visible box skips the complete prepass and leaves the decal buffers empty.
+- **Shader compile.** The complete prepass pipelines compile in the background. While one is still compiling, the decals wait for the frame: the first draw does not block on the compiler.
+- **Order.** Boxes sort by **Draw Order**, then by material to keep state changes low. Overlapping decals stack in that order through the blend itself, so any number of them cost one draw each.
 
 <Callout type="engine">
 The renderer logs `[Decals] N drawn, M frustum-culled, K screen-area-culled` whenever those counts change, which is the quickest way to see whether a decal is being dropped.
@@ -85,13 +89,15 @@ The renderer logs `[Decals] N drawn, M frustum-culled, K screen-area-culled` whe
 
 ## Tiers and platforms
 
-Decals run at every quality tier on desktop. On mobile they need the High tier and a device that can read the depth the render pass is still holding on chip; elsewhere they are off. See [Mobile rendering](/docs/rendering/mobile-rendering/).
+Decals run at every quality tier.
 
 ## Limits
 
 - A decal paints the visible surface only. It does not wrap around a corner, and two surfaces at different depths inside the box both take it.
 - Emissive and ambient occlusion outputs of a decal graph are written only when the decal's affect mask carries the Emissive and AO channels. The Decal actor and the particle path set base color, normal, metallic and roughness only.
-- Translucent surfaces are drawn after the decal pass and are not decaled.
+- Metallic, specular and roughness share one opacity, as in Unreal Engine: a decal that affects metallic or roughness writes all three.
+- Translucent surfaces are drawn after the base pass and are not decaled, and hair strands do not take decals either.
+- A surface that becomes visible this frame only after the occlusion rebuild is not in the prepass yet: for that one frame a decal behind it can show on it.
 
 ## API reference
 

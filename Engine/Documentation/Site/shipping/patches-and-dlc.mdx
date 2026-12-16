@@ -1,11 +1,11 @@
 ---
 title: Patches, chunks and DLC
-description: Ship updates as binary .mpatch bundles or patch paks, split content into chunks with Config/Chunks.ini, and package DLC with --dlc and --base.
+description: Ship updates as binary .mpatch bundles or patch paks, split content into chunks with Config/Chunks.yaml, and package DLC with --dlc and --base.
 order: 6
 sources:
   - Engine/Source/Gameplay/AssetSystem/Api/AssetSystem/DlcManager.h
   - Engine/Source/Platform/Filesystem/Api/Filesystem/PackagePaks.h
-verifiedAt: d6595b8426
+verifiedAt: 0ff6884be0
 ---
 
 A released game changes after launch. Mowo gives you three tools for that: **binary patches** that turn one installed package into the next, **content chunks** that split the base game into separately deliverable archives, and **DLC** packs that mount over the base game when the player owns them.
@@ -34,7 +34,7 @@ So a patch pak overrides the base, and DLC overrides both, by shipping the same 
 
 ### What goes into a patch
 
-The bundle is a zip with a `patch.json` manifest and one payload per changed file:
+The bundle is a zip with a `patch.yaml` manifest and one payload per changed file:
 
 | Change | Stored as |
 |---|---|
@@ -55,84 +55,82 @@ To keep an update small, record each version with `mbt package --release` and pa
 
 ## Patch paks
 
-For a content-only update you can ship one small archive of the changed files instead. A pak whose descriptor says `kind` `patch` mounts at priority 205, above the base content, in its `order`. A hand-packed one must carry that descriptor: the game mounts by descriptor and never reads a file name, so **a patch pak without a descriptor no longer mounts**, whatever it is called or where it sits in `Packs/`. `MeafBuilder create` needs the descriptor as a `__pak.mdf` entry, which a pack list gives it. First the descriptor, a text file (`order` is higher for a newer patch):
+For a content-only update you can ship one small archive of the changed files instead. A pak whose descriptor says `kind` `patch` mounts at priority 205, above the base content, in its `order`. A hand-packed one must carry that descriptor: the game mounts by descriptor and never reads a file name, so **a patch pak without a descriptor no longer mounts**, whatever it is called or where it sits in `Packs/`. `MpfBuilder create` needs the descriptor as a `__pak.yaml` entry, which a pack list gives it. First the descriptor, a text file (`order` is higher for a newer patch):
 
-```text title="patch.descriptor"
-MowoPak {
-    kind: "patch"
-    mount: ""
-    order: 2
-}
+```yaml title="patch.descriptor"
+- MowoPak: ~
+  kind: patch
+  mount: ""
+  order: 2
 ```
 
 Then a pack list of tab-separated `<file on disk>`, flag and key columns, the descriptor on the `P` flag under the reserved key:
 
 ```text title="patch.list"
 D:/Hotfix/Hero.mtex	-	Assets/Characters/Hero.mtex
-D:/Hotfix/patch.descriptor	P	__pak.mdf
+D:/Hotfix/patch.descriptor	P	__pak.yaml
 ```
 
 ```powershell
-MeafBuilder create -o <Product>.Data/Packs/<any-name>.meaf -i D:/Hotfix -f patch.list -c default -q
+MpfBuilder create -o <Product>.Data/Packs/<any-name>.mpf -i D:/Hotfix -f patch.list -c default -q
 ```
 
-Use the same `Assets/...` keys as the base, and copy the archive into `<Product>.Data/Packs/` under any file name (a UUID keeps it in line with the others). `mbt package --release <version> --based-on <older> --patch-out <dir>` writes the patch pak for you, with the descriptor and an order derived from the version, and a `Patch.<version>.report.json` beside it listing each changed pak by its readable name and file. The order is `(((major*1000 + minor)*1000 + patch)*10 + build)*2`, plus 1 for a release and 0 for a pre-release, so `1.2.0-beta.1` mounts below `1.2.0`; an unparsable version warns and gets order 1.
+Use the same `Assets/...` keys as the base, and copy the archive into `<Product>.Data/Packs/` under any file name (a UUID keeps it in line with the others). `mbt package --release <version> --based-on <older> --patch-out <dir>` writes the patch pak for you, with the descriptor and an order derived from the version, and a `Patch.<version>.report.yaml` beside it listing each changed pak by its readable name and file. The order is `(((major*1000 + minor)*1000 + patch)*10 + build)*2`, plus 1 for a release and 0 for a pre-release, so `1.2.0-beta.1` mounts below `1.2.0`; an unparsable version warns and gets order 1.
 
 ## Content chunks
 
-Without configuration, a package splits content by category. A `Config/Chunks.ini` replaces that split with chunks you define, for install-on-demand store depots, size budgets or late downloads:
+Without configuration, a package splits content by category. A `Config/Chunks.yaml` replaces that split with chunks you define, for install-on-demand store depots, size budgets or late downloads:
 
-```ini title="Config/Chunks.ini"
-[Chunk 0]
-BudgetMB=2048
+```yaml title="Config/Chunks.yaml"
+Chunk 0:
+  BudgetMB: 2048
 
-[Chunk 1]
-+Scenes=Assets/Scenes/Expansion.mmap
-+Dirs=Assets/Expansion
-BudgetMB=512
+Chunk 1:
+  Scenes: !add Assets/Scenes/Expansion.scene
+  Dirs: !add Assets/Expansion
+  BudgetMB: 512
 
-[Chunk 2]
-+Scenes=Assets/Scenes/BonusLevel.mmap
+Chunk 2:
+  Scenes: !add Assets/Scenes/BonusLevel.scene
 ```
 
 | Key | Meaning |
 |---|---|
-| `+Scenes=` | An entry level. Its whole dependency closure joins the chunk. One line per level. |
-| `+Dirs=` | Every cooked file under this key prefix |
-| `+Features and Kits=` | Every key under `Features/<Name>/` or `Kits/<Name>/` |
+| `Scenes` (a list) | An entry level. Its whole dependency closure joins the chunk. One list entry per level. |
+| `Dirs` (a list) | Every cooked file under this key prefix |
+| `Features` (a list) | Every key under `Features/<Name>/` |
 | `BudgetMB=` | Optional. The cook warns when the chunk exceeds it; it never fails |
 
-Chunk 0 is the base chunk; declare it only to give it a budget. A project with the older `Config/Chunks.mdf` is still read as it is.
+Chunk 0 is the base chunk; declare it only to give it a budget.
 
-The manifest can also be generated from primary asset rules in `Config/DefaultGame.ini`: `mbt asset primary <project> --write-chunks` writes it, and never replaces a hand-written one. See [Content pipeline](/docs/content-pipeline/) for primary assets and cook rules.
+The manifest can also be generated from primary asset rules in `Config/DefaultGame.yaml`: `mbt asset primary <project> --write-chunks` writes it, and never replaces a hand-written one. See [Content pipeline](/docs/content-pipeline/) for primary assets and cook rules.
 
 **The partition rule.** Every cooked file lands in exactly one archive. A file reached by several chunks goes to the lowest-numbered one, and a file reached by none goes to chunk 0. So chunk 0 is self-contained, and a higher chunk never holds a file a lower one needs. Cooked texture and mesh derivatives follow their source.
 
-In a package, every chunk becomes an opaque UUID-named pak whose descriptor carries the chunk id as its `order`. The chunk report, `<Product>-chunks.json`, is written beside the package folder and lists each chunk's archive, size and keys. It is the package's content identity: the `buildId` in `BuildInfo.json` is a hash of it.
+In a package, every chunk becomes an opaque UUID-named pak whose descriptor carries the chunk id as its `order`. The chunk report, `<Product>-chunks.yaml`, is written beside the package folder and lists each chunk's archive, size and keys. It is the package's content identity: the `buildId` in `BuildInfo.yaml` is a hash of it.
 
 A missing chunk archive is not an error at runtime. Its keys do not resolve, which is what an optional download looks like before it finishes.
 
 ## DLC
 
-DLC is an ordinary content Feature or Kit in your project's `Features/` or `Kits/` folder, marked as DLC in its `.mfeature`:
+DLC is an ordinary content Feature in your project's `Features/` folder, marked as DLC in its `.mfeature`:
 
-```json title="Features/SwampExpansion/SwampExpansion.mfeature"
-{
-  "name": "SwampExpansion",
-  "version": "1.0.0",
-  "content": true,
-  "dlc": true,
-  "minBaseBuild": "",
-  "storeIds": { "steamAppId": 480 }
-}
+```yaml title="Features/SwampExpansion/SwampExpansion.mfeature"
+name: SwampExpansion
+version: 1.0.0
+content: true
+dlc: true
+minBaseBuild: ""
+storeIds:
+  steamAppId: 480
 ```
 
-- `"dlc": true` keeps the Feature or Kit's content out of the base cook.
-- `"version"` is the DLC's own version, used in its zip name.
-- `"minBaseBuild"` optionally names the exact base `buildId` the DLC requires. Empty accepts any base build.
-- `"storeIds.steamAppId"` is the Steam DLC app id.
+- `dlc: true` keeps the Feature's content out of the base cook.
+- `version` is the DLC's own version, used in its zip name.
+- `minBaseBuild` optionally names the exact base `buildId` the DLC requires. Empty accepts any base build; quote a build id so it stays text.
+- `storeIds.steamAppId` is the Steam DLC app id.
 
-In the editor the Feature or Kit mounts like any other content Feature or Kit, so you author DLC content as `Features/SwampExpansion/...`. DLC content may reference base content; base content must never reference DLC content, and the DLC build fails when the base package ships a key under the DLC's prefix.
+In the editor the Feature mounts like any other content Feature, so you author DLC content as `Features/SwampExpansion/...`. DLC content may reference base content; base content must never reference DLC content, and the DLC build fails when the base package ships a key under the DLC's prefix.
 
 ### Package DLC
 
@@ -143,25 +141,25 @@ Package the base game first, then the DLC against it:
 ./mbt.cmd package --project D:/Projects/MyGame/MyGame.mproject --dlc SwampExpansion --base D:/Projects/MyGame/Saved/Packaged/MyGame
 ```
 
-`--base` defaults to the package output folder. The DLC build computes the closure of the Feature or Kit's content, subtracts everything the base package's chunk report already ships, and packs the rest into:
+`--base` defaults to the package output folder. The DLC build computes the closure of the Feature's content, subtracts everything the base package's chunk report already ships, and packs the rest into:
 
 ```text
 <base package>/<Product>.Data/Packs/
-  <uuid>.meaf
-  <uuid>.json
+  <uuid>.mpf
+  <uuid>.yaml
 ```
 
-The two share one opaque stem. The `.json` carries `"kind": "dlc"` (how the game tells it from any other JSON in the folder), the name, version, a `buildId` for the DLC, `minBaseBuild`, a content hash, the archive name and the store ids. A `<Name>-<version>-DLC.zip` lands beside the base package. It unzips straight into a package root, which is also the layout of a Steam DLC depot rooted at the install folder.
+The two share one opaque stem. The `.yaml` carries `kind: dlc` (how the game tells it from any other YAML file in the folder), the name, version, a `buildId` for the DLC, `minBaseBuild`, a content hash, the archive name and the store ids. A `<Name>-<version>-DLC.zip` lands beside the base package. It unzips straight into a package root, which is also the layout of a Steam DLC depot rooted at the install folder.
 
 ### How the game finds and gates DLC
 
-After the base archives mount, the game scans the JSON files in `Packs/` for `"kind": "dlc"` with <Source symbol="FDlcManager" />:
+After the base archives mount, the game scans the YAML files in `Packs/` for `kind: dlc` with <Source symbol="FDlcManager" />:
 
 1. `minBaseBuild` is checked against the package's `buildId`. A mismatch is refused with a logged reason; a development build (`buildId` `dev`) accepts anything.
 2. An entitlement policy decides ownership. The default, `FLocalDlcEntitlement`, treats a present archive as owned, which suits DRM-free releases and stores that install only owned DLC. `FSteamDlcEntitlement` asks Steam by `storeIds.steamAppId` and falls back to the file check without Steam; install it, or a policy of your own, with `FDlcManager::Get().SetEntitlement(...)` before content mounts.
-3. An unsigned DLC archive is hashed and must match the content hash in its JSON, so a truncated download mounts nothing. A signed archive already proves its bytes when it loads.
+3. An unsigned DLC archive is hashed and must match the content hash in its `.yaml`, so a truncated download mounts nothing. A signed archive already proves its bytes when it loads.
 4. Granted DLC mounts at priority 210.
-5. The DLC's own entries in the asset registry (the archive carries `Features/<Name>/AssetRegistry.mdfb` (`Kits/<Name>/` for a Kit), written by `mbt package --dlc` from the DLC's finished staging folder, so it lists only what the DLC ships; packing the DLC fails without a dev or debug `MowoGame` build to write it) are added to the live registry, so UUID- and path-routed loads find DLC-only assets. Unmounting removes them and restores any base entry a DLC entry replaced.
+5. The DLC's own entries in the asset registry (the archive carries `Features/<Name>/AssetRegistry.mbd`, written by `mbt package --dlc` from the DLC's finished staging folder, so it lists only what the DLC ships; packing the DLC fails without a dev or debug `MowoGame` build to write it) are added to the live registry, so UUID- and path-routed loads find DLC-only assets. Unmounting removes them and restores any base entry a DLC entry replaced.
 6. `FDlcManager::Get().OnDlcMounted()` broadcasts each mounted DLC's name, so you can refresh menus or unlock content.
 
 ```cpp wrap title="MyGameModule.cpp"
@@ -175,15 +173,7 @@ In multiplayer, the join handshake carries the client's `buildId` and a hash of 
 
 ### Steam depots for chunks and DLC
 
-Map chunk 0 and the binaries to the base depot, each optional chunk's pak to its own depot, and each DLC's archive and JSON pair in `<Product>.Data/Packs/` to the depot of its DLC app. The files have opaque names, so look them up in `<Product>-paks.json` beside the package (the DLC build adds its entry from the base product name). Everything installs into the same root, and the game mounts whatever the store installed. Use the same app id in the Feature or Kit's `storeIds.steamAppId` so the Steam entitlement check matches the depot.
-
-## Beta, private channels and rollbacks in the Mowo Games Launcher
-
-A game distributed through the Mowo Games Launcher installs and updates from the chunk store `mbt publish-mowo` writes, so a player downloads only the chunks that changed between two builds, and a rollback to the previous build is a delta too.
-
-Each build is published to a channel. `live` is what everyone gets. Any other channel name is offered to every owner as a beta they can switch to from the game's **Manage** menu, and a private channel appears only for players who enter its access key. A player picks, per game and channel, whether updates install automatically, only notify, or wait for them; a required build still installs itself unless the player chose to wait. **Roll back to the previous build** installs the build before the installed one and keeps it until the player switches channel or updates by hand. Each build's patch notes show on the game's **Patch notes** tab.
-
-The launcher passes the player's privacy choice to the game it starts in the `MOS_CRASH_REPORTING` and `MOS_TELEMETRY` environment variables (`1` agreed, `0` declined). A packaged game applies them at startup: declined keeps crash reports on disk and turns analytics off; agreed counts as the player's consent to upload crash reports.
+Map chunk 0 and the binaries to the base depot, each optional chunk's pak to its own depot, and each DLC's archive and `.yaml` pair in `<Product>.Data/Packs/` to the depot of its DLC app. The files have opaque names, so look them up in `<Product>-paks.yaml` beside the package (the DLC build adds its entry from the base product name). Everything installs into the same root, and the game mounts whatever the store installed. Use the same app id in the Feature's `storeIds.steamAppId` so the Steam entitlement check matches the depot.
 
 ## Related
 

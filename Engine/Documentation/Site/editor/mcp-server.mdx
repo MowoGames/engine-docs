@@ -5,7 +5,7 @@ description: Let an AI agent such as Claude Code drive the editor over the Model
 order: 24
 sources:
   - Engine/Source/Editor/EditorFramework/Api/EditorFramework/McpServer.h
-verifiedAt: d6595b8426
+verifiedAt: 0ff6884be0
 ---
 
 The editor serves its own tools over the **Model Context Protocol** (MCP), so an AI agent such as Claude Code, or any MCP client, can work in the editor the way a person does: open and save levels, place and edit actors, read and write Visual Scripting graphs, start and stop Play, take screenshots and run tests. Every tool goes through an operation the editor already has, so an agent's edit is undoable and validated like a click.
@@ -22,7 +22,7 @@ With stdio, the editor reads one JSON-RPC message per line on standard input, an
 
 When the transports are up the editor prints one stable line to standard error, `MOWO-MCP-READY transport=<stdio|http> pid=<n>` (HTTP adds `port=<n> endpoint=<file>`); a launcher that spawns the editor waits for it before sending `initialize`. With HTTP, `--mcp-print-endpoint` also prints the endpoint JSON (URL, port, token, pid) to standard output on one line, so a script needs no file. Several editors can run side by side, each on its own project copy: if the requested port is busy the editor takes a free one instead, logs the port it chose and writes it to the endpoint file, and a file left by an editor that crashed (its `pid` is no longer running) is removed when the next one starts. Give each editor its own `--mcp-endpoint-file=<path>`, or use stdio, which opens no port at all.
 
-Two tokens guard the HTTP transport. The **endpoint token** is new on every enable or rotate and is written, with the port and access level, to `.Mowo/Saved/Config/Editor/McpServer.json` (per user, never committed; `--mcp-endpoint-file=<path>` picks another file). The file is created readable by the current user only (owner permissions on POSIX, an `icacls` rewrite to the current user on Windows). It authorises `initialize` and nothing else. The `initialize` reply carries a **session token** in the `Mcp-Session-Id` header; every later request must send it back next to the bearer header, which the MCP client libraries do by themselves. The session token is never written to disk or the log; a session ends on an HTTP `DELETE` with its header, after an idle hour, when you rotate the token or stop the listener, and the oldest of more than 16 sessions is dropped. A request with no session id answers 400 and an unknown or ended one 404, so a client initializes again. The endpoint token is still a long-lived secret for as long as the listener runs: anything that can read the file as you can open its own session, so keep the file private. The status bar's **AI agents** popover shows the endpoint and token and copies the command that attaches Claude Code:
+The HTTP listener binds 127.0.0.1 only; it is never reachable from another machine. Two tokens guard the HTTP transport. The **endpoint token** is new on every enable or rotate and is written, with the port and access level, to `.Mowo/Saved/Config/Editor/McpServer.json` (per user, never committed; `--mcp-endpoint-file=<path>` picks another file). The file is created readable by the current user only (owner permissions on POSIX, an `icacls` rewrite to the current user on Windows). It authorises `initialize` and nothing else. The `initialize` reply carries a **session token** in the `Mcp-Session-Id` header; every later request must send it back next to the bearer header, which the MCP client libraries do by themselves. The session token is never written to disk or the log; a session ends on an HTTP `DELETE` with its header, after an idle hour, when you rotate the token or stop the listener, and the oldest of more than 16 sessions is dropped. A request with no session id answers 400 and an unknown or ended one 404, so a client initializes again. The endpoint token is still a long-lived secret for as long as the listener runs: anything that can read the file as you can open its own session, so keep the file private. The status bar's **AI agents** popover shows the endpoint and token and copies the command that attaches Claude Code:
 
 ```bash
 claude mcp add --transport http mowo-editor http://127.0.0.1:52801/mcp --header "Authorization: Bearer <token>"
@@ -40,19 +40,36 @@ Sessions are required by default and that is the safe setting. If your MCP clien
 | --- | --- |
 | Enable MCP server | Starts or stops the listener on the next frame (`editor.mcp.enabled`) |
 | Port | `editor.mcp.port` |
-| Allow remote connections | Off listens on 127.0.0.1 only; on listens on every interface. Use it only on a network you trust |
 | Access token | The running token, masked. **Copy** copies it; **Rotate** issues a new one on the same port |
 | Commands agents may run | **Read only** (the default), **Read + edit (no delete)** or **Everything** |
 
-Both transports start at the access chosen here. `--mcp-access=read|edit|full` on the command line changes it for that session. Nothing an agent can reach changes it.
+Both transports start at the access chosen here. `--mcp-access=read|edit|full` on the command line changes it for that session. The server enforces this ceiling on every call, and nothing an agent can reach changes it.
 
 ## Tools and access
 
 Each tool has an access level. A tool above the allowed level is left out of the tool list, and calling it returns an error that names the preference.
 
+Every tool row in `tools/list` carries a `title`, `annotations` (`title`, `readOnlyHint` true for Read tools, `destructiveHint` true for Full tools), an `inputSchema` declared as JSON Schema 2020-12 and `_meta` with `com.mowoengine/toolset` and `com.mowoengine/access`.
+
+### Toolsets and tool search
+
+Every tool belongs to a toolset: `editor`, `level`, `inspect`, `play`, `agent`, `ui`, `discovery`, `features`, `runtime`, `data`, `assets`, `materials`, `visual_scripting`, `settings`, `game`, `sequencer`, `import` and others. For a client with a small context budget, turn on the console variable `editor.mcp.ToolSearch` (Editor Preferences, category Editor/MCP Server, off by default). `tools/list` then lists only three tools:
+
+| Tool | What it does |
+| --- | --- |
+| `list_toolsets` | The toolsets with their descriptions and how many tools this session may call in each |
+| `describe_tools` | The full rows of a `toolset`, of the tools in `names`, or of the tools a `query` matches |
+| `call_tool` | Runs the tool `name` with `arguments` exactly as `tools/call` would |
+
+Every tool stays callable by name with or without the variable.
+
+### Undo
+
+Every call to an Edit or Full tool is one undo step named after the tool, so one <Kbd>Ctrl+Z</Kbd> takes it back; a call that fails or is cancelled reverts what it had applied. While a `transaction_begin` is open the edits go into that transaction instead. A call that waits for frames never holds a step open between frames. Tools that drive the history themselves or stand in for a person's input are not wrapped: `undo`, `redo`, `transaction_begin`, `transaction_end`, `transaction_cancel`, `open_level`, `new_level`, `pie_start`, `pie_stop`, `console`, `run_script`, `run_tests`, `compile_game_module`, `editor_quit`, `viewport_pie_input`, `ui_click`, `ui_type` and `ui_key`. In a `tool_batch` each step is its own undo step.
+
 | Access | Tools |
 | --- | --- |
-| Read | `editor_status`, `list_actors`, `find_actors`, `get_property`, `list_properties`, `list_component_types`, `read_log`, `undo_history`, `get_selection`, `select_actor`, `camera_set`, `screenshot`, `scene_visual_review`, `screenshot_sequence`, `viewpoint_list`, `profiler_snapshot`, `tool_batch`, `open_asset`, `visual_script_read`, `visual_script_nodes`, `multiuser_status`, `compile_status` |
+| Read | `editor_status`, `list_actors`, `find_actors`, `get_property`, `list_properties`, `list_component_types`, `read_log`, `undo_history`, `get_selection`, `select_actor`, `camera_set`, `screenshot`, `scene_visual_review`, `screenshot_sequence`, `viewpoint_list`, `profiler_snapshot`, `tool_batch`, `open_asset`, `visual_script_read`, `visual_script_nodes`, `compile_status` |
 | Edit | `open_level`, `new_level`, `save_level`, `spawn_actor`, `set_property`, `undo`, `redo`, `set_cvar`, `import_asset`, `pie_start`, `pie_stop`, `viewpoint_save`, `screenshot_compare`, `report_issue` |
 | Full | `delete_actor`, `console`, `run_script`, `run_tests`, `compile_game_module`, `visual_script_write`, `editor_quit` |
 
@@ -65,12 +82,12 @@ Each tool has an access level. A tool above the allowed level is left out of the
 | Path | Reaches |
 | --- | --- |
 | `Light.intensity`, `Transform.position`, `Transform.position.x` | A field of a component on `actor` (display or C++ type name, any case; `.x .y .z .w` or `.r .g .b .a` pick a vector part) |
-| `MeshRenderer.material_path`, `MeshRenderer.material_slots[1]` | Array elements and nested struct fields by `[index]` and `.field`; setting past the end grows an array (up to 4096) |
-| `Environment.sky_background`, `Environment.fog_density` | The level's Environment block, by its serialized key; no `actor` needed |
+| `MeshRenderer.material_path`, `MeshRenderer.material_slots[1]` | Array elements and nested struct fields by `index` and `.field`; setting past the end grows an array (up to 4096) |
+| `Environment.sky_background`, `Environment.ambient_intensity` | The level's Environment block, by its serialized key; no `actor` needed |
 | `Environment.PostProcess.auto_exposure_min_ev100`, `PostProcess.bloom_intensity` | The level's post-process block |
 | `Environment.Navigation.cell_size` | The level's navigation bake settings |
 
-Vectors take `"x,y,z"` or `[x,y,z]`, enums a name or a number, and a struct or array a JSON value. Every set is one undo step. A component the actor lacks is an error that lists the components it has; pass `"add_component": true` to add it first. A path that does not exist answers with the closest valid paths. `list_properties` answers every settable path with its type, range, enum values, units and current value (for `target` `environment`, `postprocess`, `navigation`, a component type, or all components of `actor`), and `list_component_types` lists the component types, marking those `actor` carries.
+Vectors take `"x,y,z"` or `x,y,z`, enums a name or a number, and a struct or array a JSON value. Every set is one undo step. A component the actor lacks is an error that lists the components it has; pass `"add_component": true` to add it first. A path that does not exist answers with the closest valid paths. `list_properties` answers every settable path with its type, range, enum values, units and current value (for `target` `environment`, `postprocess`, `navigation`, a component type, or all components of `actor`), and `list_component_types` lists the component types, marking those `actor` carries.
 
 ### New levels and placing meshes
 
@@ -84,7 +101,7 @@ A failed tool call has `isError: true` and, for the tools that know why, a JSON 
 
 ### Importing assets
 
-`import_asset` copies `source` into the project folder `folder` (project-relative, created when missing, `Content` by default) and imports it there. `source` may be a path inside the project, or an absolute path under the project, the user's Downloads folder or the temp folder, at Edit access; any other absolute path needs Full access, and executables, scripts and project files are refused. It answers `{"path", "id", "folder"}`: the final project-relative path and the asset id of the imported file.
+`import_asset` copies `source` into the project folder `folder` (project-relative, created when missing, `Content` by default) and imports it there. `source` may be a path inside the project, or an absolute path under the project, the user's Downloads folder or the temp folder, at Edit access; any other absolute path needs Full access. Only importable source types are accepted (images, models, audio, fonts, video and data files); anything else is refused. It answers `{"path", "id", "folder"}`: the final project-relative path and the asset id of the imported file.
 
 ### Whole-game authoring
 
@@ -104,7 +121,7 @@ Past those, the authoring tools reach the structure of every asset kind a game i
 | --- | --- |
 | `class` | The actor's class name, empty for an entity that has no actor |
 | `bases` | Its base classes, nearest first |
-| `position` | World position `[x, y, z]`, as of the last frame |
+| `position` | World position `x, y, z`, as of the last frame |
 | `localPosition` | Position relative to the parent |
 | `parent`, `parentId` | The parent actor's name and id, `null` for a root |
 | `tag` | The actor's tag |
@@ -171,19 +188,25 @@ A tool that saves files and runs builds can execute code, so the server is locke
 
 - Every HTTP request must carry the endpoint token, and every request after `initialize` the session token too (unless `editor.mcp.RequireSession` is 0, which leaves a sessionless request with Read tools only). The endpoint file is readable by the current user only. A request from a browser page (a foreign `Origin`) is refused even with the tokens.
 - Every path a tool takes must resolve inside the project, after following links. Network share paths are refused.
-- Each tool writes only its own file type: `screenshot` a `.png`, `save_level` a `.mmap`, `visual_script_write` a `.vscript`.
-- `import_asset` reads only from the project, Downloads and the temp folder below Full access, and never an executable or script.
-- `set_cvar` refuses security settings (such as `editor.mcp.*`, `net.encrypt`, `net.psk`) and anything the console itself may not set, and its changes are session-only unless a Full-access caller passes `persist`.
+- Each tool writes only its own file type: `screenshot` a `.png`, `save_level` a `.scene`, `visual_script_write` a `.vscript`. `screenshot` with `path` at Read access writes only under the project's Saved folder (`.Mowo/Saved`); Edit and Full may write anywhere in the project.
+- `import_asset` reads only from the project, Downloads and the temp folder below Full access, and accepts only importable source types (images, models, audio, fonts, video, data).
+- `set_cvar` refuses security settings (such as `editor.mcp.*`, `mods.*`, `liveops.*`) and anything the console itself may not set, and its changes are session-only unless a Full-access caller passes `persist`.
 - `tool_batch` holds every step to the access level of the batch call itself and cannot nest; `viewpoint_save`, `screenshot_compare` and `report_issue` write only fixed names under the project's Saved folder.
 - `run_tests` and the script `run` command start `mbt` without a shell, and the test filter accepts a test name only.
 
 ## Protocol
 
-MCP 2025-06-18 over JSON-RPC 2.0: `initialize`, `ping`, `tools/list`, `tools/call`, `resources/list`, `resources/read`, `resources/templates/list`, `prompts/list` and `prompts/get`. Tools that declare an `outputSchema` also return `structuredContent`. The tools that create and edit assets, materials, graphs, settings and data are on [Authoring through MCP](/docs/editor/mcp-authoring/); the tools that teach the surface, drive the UI and play the game, and the headless mode, are on [Agent surface](/docs/editor/mcp-agent-surface/). The HTTP transport answers `POST /mcp` with `application/json` and `DELETE /mcp` ends a session; batches are refused.
+MCP over JSON-RPC 2.0: `initialize`, `ping`, `tools/list`, `tools/call`, `resources/list`, `resources/read`, `resources/templates/list`, `prompts/list` and `prompts/get`. `initialize` negotiates revision 2025-11-25 (the newest) or 2025-06-18: a client that asks for one of them gets it, and any other request gets 2025-11-25. Every HTTP request after `initialize` may carry `MCP-Protocol-Version`; a version the server does not speak, or one different from what the session settled on, is answered 400. Tools that declare an `outputSchema` also return `structuredContent`.
+
+`tools/list`, `resources/list`, `resources/templates/list` and `prompts/list` are paged at 100 rows; `nextCursor` names the next page, and an unknown cursor is invalid params (-32602).
+
+**Cancellation.** `notifications/cancelled` with a `requestId` from the same session cancels a pending call. A dropped HTTP connection, a session that is deleted, expires or is evicted, and a closed stdio input cancel that session's calls too. A cancelled call gets no answer (HTTP 202 while the connection is open). `run_script` stops between commands, and `run_tests`, `package_project`, `localization_gather` and the other tools that run `mbt` stop its process tree. The status bar's client list is per session: a client disappears when its session ends.
+
+**Progress.** A `tools/call` with `params._meta.progressToken` receives `notifications/progress`. Over HTTP the reply then becomes a `text/event-stream` (events `event: message`) when the client's `Accept` includes it, and a plain JSON reply without progress otherwise. `run_tests` reports about once a second. The tools that create and edit assets, materials, graphs, settings and data are on [Authoring through MCP](/docs/editor/mcp-authoring/); the tools that teach the surface, drive the UI and play the game, and the headless mode, are on [Agent surface](/docs/editor/mcp-agent-surface/). The HTTP transport answers `POST /mcp` with `application/json` and `DELETE /mcp` ends a session; JSON-RPC batches are refused.
 
 ## Adding your own tools
 
-An editor Feature or Kit can register tools in <Source symbol="FMcpToolRegistry" />. A tool has a name, a description, an input schema, an access level (Full when not set) and a handler that returns an <Source symbol="FMcpToolResult" />. Arguments, schemas and results are <Source symbol="FMcpJson" /> values: `Value(key, fallback)` reads an argument and falls back when it is missing or of another type, `Get(key)` reaches a nested object, and `Parse` / `Dump` convert to and from JSON text, so a Feature or Kit needs no JSON library of its own. Return `FMcpToolResult::Wait()` to be called again next frame. Unregister the tool when your module shuts down. `FMcpToolResult::Failure(code, message, hint)` returns the structured error described above. See [Features and Kits and extensions](/docs/editor/features-and-kits-window/).
+A static reflected function is the shortest way to add a tool; see [Reflected tools](/docs/editor/mcp-authoring/#reflected-tools). An editor Feature can register tools in <Source symbol="FMcpToolRegistry" />. A tool has a name, a description, an input schema, an access level (Full when not set) and a handler that returns an <Source symbol="FMcpToolResult" />. Arguments, schemas and results are <Source symbol="FMcpJson" /> values: `Value(key, fallback)` reads an argument and falls back when it is missing or of another type, `Get(key)` reaches a nested object, and `Parse` / `Dump` convert to and from JSON text, so a Feature needs no JSON library of its own. Return `FMcpToolResult::Wait()` to be called again next frame. Unregister the tool when your module shuts down. `FMcpToolResult::Failure(code, message, hint)` returns the structured error described above. See [Features and extensions](/docs/editor/features-window/).
 
 ```cpp title="MyFeatureMcpTools.cpp"
 #include <EditorFramework/McpServer.h>

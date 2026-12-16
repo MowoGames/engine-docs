@@ -1,14 +1,14 @@
 ---
 title: Serialization and versioning
-description: Pick between the binary archive, MDF and JSON, and learn how the engine versions saved data so an older build never silently damages a newer file.
+description: Pick between the binary archive and data documents (YAML), and learn how the engine versions saved data so an older build never silently damages a newer file.
 order: 17
 sources:
   - Engine/Source/Core/Serialization/Api/Serialization/FArchive.h
-  - Engine/Source/Core/Serialization/Api/Serialization/JsonDocument.h
-  - Engine/Source/Core/Serialization/Api/Serialization/MdfCompat.h
-  - Engine/Source/Core/Serialization/Api/Serialization/MdfSchemaVersion.h
+  - Engine/Source/Core/Data/Api/Data/DataPlainFile.h
+  - Engine/Source/Core/Serialization/Api/Serialization/DataMath.h
+  - Engine/Source/Core/Serialization/Api/Serialization/DataSchemaVersion.h
   - Engine/Source/Core/Reflection/Api/Reflection/TypeDescriptor.h
-  - Engine/Source/Core/MDF/Api/mdf/mdf_document.h
+  - Engine/Source/Core/Data/Api/Data/DataDocument.h
   - Engine/Source/Gameplay/AssetSystem/Api/Scene/ContentVersionStamp.h
   - Engine/Source/Gameplay/Game/Api/Game/ActorSerializer.h
   - Engine/Source/Gameplay/Game/Api/Game/MSaveGame.h
@@ -22,11 +22,11 @@ The engine has three serialization tools and each has one job. This page tells y
 | Data | Use | Why |
 | --- | --- | --- |
 | Cooked blobs, network packets, in-memory snapshots | `FArchive` | Binary, compact, one `<<` line for both directions. |
-| Game data: levels, prefabs, materials, actors, saves | MDF (`MdfNode`, `MdfDocument`) | Readable, diffable, mergeable, and the format the editor round-trips. See [MDF](/docs/content-pipeline/mdf/). |
-| Tool and manifest files (`.mproject`, `.mfeature`, settings a script must read) | `JsonDocument` | Anything a CI script or outside tool may need to open. |
-| Project and engine settings | INI | See [Settings classes](/docs/programming/settings-classes/) and [Config files](/docs/content-pipeline/config-files/). |
+| Game data: levels, prefabs, materials, actors, saves | Data documents (`FDataNode`, `FDataDocument`) | YAML text that is readable, diffable and mergeable, and the format the editor round-trips. See [Data documents](/docs/content-pipeline/data-documents/). |
+| Manifest and settings files (`.mproject`, `.mfeature`, `.mmod`, preferences) | Plain YAML documents (`FDataPlainFile`) | One mapping tree a person, a script or `mbt` can read and merge. |
+| Project and engine settings | YAML config | See [Settings classes](/docs/programming/settings-classes/) and [Config files](/docs/content-pipeline/config-files/). |
 
-Game data stays on MDF. Do not put scene, prefab, material or save data in JSON.
+Nothing the engine writes for itself is JSON. JSON is kept only for formats someone else defines (the MCP server, the Visual Scripting debugger, glTF, web services).
 
 ## FArchive: one line for both directions
 
@@ -73,56 +73,55 @@ Rules that matter:
 - **The persistent layout is little-endian.** Arithmetic types and enums are swapped on a big-endian host. A struct taking the trivially-copyable blob overload is copied raw and is not swapped, so write a struct field by field when it must round-trip across endianness.
 - `FMemoryArchive` has `Bytes()`, `TakeBytes()`, `Cursor()` and `AtEnd()`. Derive from `FArchive` and implement `Serialize(void*, size_t)` to write to another sink.
 
-## MDF in C++
+## Data documents in C++
 
-An `MdfNode` is `Type "Name" { properties... children... }`. Properties keep their authoring order and are looked up by key; children are other nodes.
+An `FDataNode` has a type, an optional name, properties and children; in YAML it is a mapping whose first key is the type and whose value is the name. Properties keep their authoring order and are looked up by key; children are other nodes.
 
 ```cpp wrap
-#include "Serialization/MdfCompat.h"
+#include "Serialization/DataMath.h"
 
 using namespace Mowo;
 
-MdfNode root("Quest", "FindTheKey");
+FDataNode root("Quest", "FindTheKey");
 root.SetProperty("schema_version", 1);
 root.SetProperty("title", "Find the key");
-root.SetProperty("reward", FMdfCompat::MakeMdfValue(Vec3(0.0f, 1.0f, 2.0f)));
+root.SetProperty("reward", FDataMath::MakeDataValue(Vec3(0.0f, 1.0f, 2.0f)));
 
-MdfNode& stage = root.AddChild("Stage", "Search");
+FDataNode& stage = root.AddChild("Stage", "Search");
 stage.SetProperty("target_count", 3);
 
-const MdfValue* title = root.TryGetProperty("title");
-const MdfNode* found = root.FindChild("Stage", "Search");
+const FDataValue* title = root.TryGetProperty("title");
+const FDataNode* found = root.FindChild("Stage", "Search");
 ```
 
-`MdfCompat.h` imports the MDF types into `Mowo` and converts `Vec2`, `Vec3`, `Vec4` and `Quat` through `FMdfCompat`. Prefer `TryGetProperty` over a `HasProperty` and `GetProperty` pair. For reading and writing whole files and the text and binary encodings, see [MDF](/docs/content-pipeline/mdf/).
+`DataMath.h` includes the Data types (namespace `Mowo`) and converts `Vec2`, `Vec3`, `Vec4` and `Quat` through `FDataMath`. Prefer `TryGetProperty` over a `HasProperty` and `GetProperty` pair. For reading and writing whole files and the YAML and `.mbd` encodings, see [Data documents](/docs/content-pipeline/data-documents/).
 
 ### Reflected data does this for you
 
-You rarely write the node by hand. Every reflected `MPROPERTY` of an actor, component or `MSaveGame` has a stable MDF spelling, and the serializer writes it for you: booleans, integer widths, floats, `Vec2` to `Vec4`, `Quat`, strings, enums by name, vectors, maps and sets of simple keys, `MSTRUCT` members, class references, and references to other actors by their UUID. A field marked runtime-only is never written. A scene or prefab stores only what differs from the class default (the asset form), so raising a class default reaches every asset that never overrode it. An `MSaveGame` stores the full set instead, because a patch that raises a default must not rewrite what the player had.
+You rarely write the node by hand. Every reflected `MPROPERTY` of an actor, component or `MSaveGame` has a stable data spelling, and the serializer writes it for you: booleans, integer widths, floats, `Vec2` to `Vec4`, `Quat`, strings, enums by name, vectors, maps and sets of simple keys, `MSTRUCT` members, class references, and references to other actors by their UUID. A field marked runtime-only is never written. A scene or prefab stores only what differs from the class default (the asset form), so raising a class default reaches every asset that never overrode it. An `MSaveGame` stores the full set instead, because a patch that raises a default must not rewrite what the player had.
 
 Custom types register a handler through the property type registry; see [Reflection](/docs/programming/reflection/).
 
-## JsonDocument
+## Plain YAML files
 
-`JsonDocument` wraps `nlohmann::json` with dot-path getters. Getters never throw: they return your default when the path is missing or the leaf is the wrong type.
+A manifest or settings file is a plain document: one mapping tree of `FDataValue`, not a list of nodes. `FDataPlainFile` reads and writes it (the write is an atomic replace), and `At` / `SetAt` take a dotted path. The `FDataValue` getters with a default never throw: a missing key, or one of the wrong type, gives your default.
 
 ```cpp wrap
-#include "Serialization/JsonDocument.h"
+#include "Data/DataPlainFile.h"
 
 #include <string>
 
-Mowo::JsonDocument doc;
+Mowo::FDataValue doc;
 std::string error;
-if (Mowo::JsonDocument::LoadFromFile("MyTool.json", doc, &error)) {
-	const std::string channel = doc.GetString("engine.version.channel", "stable");
-	const int retries = doc.GetInt("net.retries", 3);
-	const Mowo::Vec3 spawn = doc.GetVec3("level.spawn");
-	doc.SetBool("ui.dark", true);
-	doc.WriteToFile("MyTool.json");
+if (Mowo::FDataPlainFile::ReadFile("MyTool.yaml", doc, &error)) {
+	const std::string channel = Mowo::FDataPlainFile::At(doc, "release.channel").AsString(std::string("stable"));
+	const int64_t retries = Mowo::FDataPlainFile::At(doc, "net.retries").AsInt(int64_t(3));
+	Mowo::FDataPlainFile::SetAt(doc, "ui.dark", true);
+	Mowo::FDataPlainFile::WriteFile("MyTool.yaml", doc);
 }
 ```
 
-`SetString`, `SetInt`, `SetBool` and `SetDouble` create intermediate objects as needed. Vectors and quaternions are stored as `[x, y, z, w]` arrays. `Json()` gives you the underlying `nlohmann::json` for anything else. On a parse failure `error` holds a `file:offset: reason` message.
+`SetAt` creates the intermediate mappings. A key that itself contains a dot (such as `engine.version` in `EngineManifest.yaml`) is read with `doc.Get("engine.version")`. On a parse failure `error` holds a `file:line:col: reason` message.
 
 ## Versioning
 
@@ -130,11 +129,11 @@ Saved data outlives the build that wrote it. Three layers keep that safe.
 
 ### Schema version on every asset
 
-An asset root carries `schema_version` and, when written through `FMdfSchemaStamp::Stamp`, an `engine_version` (major and minor). A loader reads them back with `CheckMdfSchemaVersion`:
+An asset root carries `schema_version` and, when written through `FDataSchemaStamp::Stamp`, an `engine_version` (major and minor). A loader reads them back with `CheckDataSchemaVersion`:
 
 ```cpp
-const EMdfSchemaCompat compat = CheckMdfSchemaVersion(root, kSupportedVersion, "Quest", assetName);
-if (compat == EMdfSchemaCompat::Newer) {
+const EDataSchemaCompat compat = CheckDataSchemaVersion(root, kSupportedVersion, "Quest", assetName);
+if (compat == EDataSchemaCompat::Newer) {
 	return false; // a newer engine wrote it: refuse rather than load it lossy
 }
 ```
@@ -157,7 +156,7 @@ A reflected component's `TypeDescriptor` has a `version` and a `migrate` functio
 
 ```cpp
 // Renames and splits happen on the node, before the normal read path.
-static void MigrateLight(uint32_t from, Mowo::MdfNode& node) {
+static void MigrateLight(uint32_t from, Mowo::FDataNode& node) {
 	if (from < 2) {
 		// move "color" to "tintColor", then:
 		from = 2;
@@ -179,6 +178,6 @@ Add fields freely: a field a saved file lacks keeps its default, and a field the
 
 ## Where to go next
 
-- [MDF](/docs/content-pipeline/mdf/) for the grammar and the tools.
+- [Data documents](/docs/content-pipeline/data-documents/) for the YAML spelling and the tools.
 - [Reflection](/docs/programming/reflection/) for what `MPROPERTY` makes serializable.
 - [Strings, names and containers](/docs/programming/strings-names-containers/) for the types you will serialize.

@@ -1,37 +1,31 @@
 ---
 title: Matchmaking
-description: "Find a match for a player: tickets, skill and region rules, parties, the Mowo matchmaker, Steam lobbies, server allocation and Visual Scripting nodes."
+description: "Find a match for a player: tickets, skill and region rules, Steam lobbies and Visual Scripting nodes."
 order: 14
 sources:
   - Engine/Source/Network/Networking/Api/Networking/MatchmakingService.h
   - Engine/Source/Network/Networking/Api/Networking/Subsystems/MMatchmakingSubsystem.h
-  - Engine/Features/MowoMatchmaking/MowoMatchmaking.mfeature
   - Engine/Features/SteamPlatform/SteamPlatform.mfeature
 verifiedAt: 55c5fb2c28
 ---
 
-Matchmaking turns "this player wants a game of mode X" into "join this address". The engine owns one small interface, `IMatchmakingService`, and a facade, `FMatchmaking`, that every game uses the same way. What actually finds the match is a Feature or Kit behind that interface, in the way Steam and Discord sit behind `IOnlineService`:
+Matchmaking turns "this player wants a game of mode X" into "join this address". The engine owns one small interface, `IMatchmakingService`, and a facade, `FMatchmaking`, that every game uses the same way. What actually finds the match is a Feature behind that interface, in the way Steam and Discord sit behind `IOnlineService`. The engine ships one: the **Steam Platform** Feature, which searches Steam lobbies and hosts one when none fits; players then connect over the Steam transport.
 
-| Service | Feature or Kit | Finds a match by |
-|---|---|---|
-| `Mowo` | Mowo Matchmaking | Asking a **MowoMatchmaker** server you host (queues, skill and region rules, game-server allocation) |
-| `Steam` | Steam Platform | Searching Steam lobbies and hosting one when none fits; players then connect over the Steam transport |
-
-Both are off until a project enables the Feature or Kit. A game that enables neither simply has no service, and a search answers `NotAvailable`.
+It is off until a project enables the Feature. A game that does not has no service, and a search answers `NotAvailable`.
 
 ## Turn it on
 
-1. Enable the Feature or Kit you want for the project (Features and Kits list).
-2. Open **Project Settings › Engine › Matchmaking**. Pick the **Matchmaking Service** (Automatic uses the first available one), enter the **Matchmaker Address** and **Access Token** for the Mowo service, and set the search defaults: **Default Mode**, **Default Region**, **Search Timeout** and **Status Poll Interval**.
+1. Enable the Steam Platform Feature for the project (Features list).
+2. Open **Project Settings › Engine › Matchmaking**. Pick the **Matchmaking Service** (Automatic uses the first available one) and set the search defaults: **Default Mode**, **Default Region**, **Search Timeout** and **Status Poll Interval**.
 3. Call the Visual Scripting nodes below, or `FMatchmaking::StartSearch` from C++.
 
-The settings are the console variables `net.mm.Service`, `net.mm.Url`, `net.mm.Token`, `net.mm.DefaultMode`, `net.mm.DefaultRegion`, `net.mm.TimeoutSeconds`, `net.mm.MaxLatencyMs` and `net.mm.PollSeconds`.
+The settings are the console variables `net.mm.Service`, `net.mm.DefaultMode`, `net.mm.DefaultRegion`, `net.mm.TimeoutSeconds`, `net.mm.MaxLatencyMs` and `net.mm.PollSeconds`.
 
-<Screenshot id="multiplayer-matchmaking-settings" alt="Mowo Editor Project Settings window on Engine › Matchmaking, showing the SERVICE section (Matchmaking Service, Matchmaker Address, Access Token) and the SEARCH DEFAULTS section" caption="Matchmaking settings in Project Settings." />
+<Screenshot id="multiplayer-matchmaking-settings" alt="Mowo Editor Project Settings window on Engine › Matchmaking, showing the SERVICE section (Matchmaking Service) and the SEARCH DEFAULTS section" caption="Matchmaking settings in Project Settings." />
 
 ## A search
 
-A search is a **ticket**. You describe what the player wants, the service answers with a ticket id at once, and the ticket moves through its states while the matchmaker works:
+A search is a **ticket**. You describe what the player wants, the service answers with a ticket id at once, and the ticket moves through its states while the service works:
 
 | Status | Meaning |
 |---|---|
@@ -97,16 +91,16 @@ The nodes below are the C++ API too: `MMatchmakingSubsystem` is an engine subsys
 | Get Matchmaking Status / Status Code / Error / Message | The ticket's state; an empty ticket id from the start node means it failed, and Get Matchmaking Error says why |
 | Get Matchmaking Elapsed Seconds, Estimated Wait Seconds, Players Found, Players Needed | Progress for a waiting screen |
 | Consume Matchmaking Update | True once for each change since the last call |
-| Get Match Connect String, Address, Port, Join Key, Session Id, Map, Property | Where to play |
+| Get Match Connect String, Address, Port, Session Id, Map, Property | Where to play |
 | Set Matchmaking Max Latency, Set Matchmaking Region Latency, Clear Matchmaking Region Latencies | The latency limit and the per-region round trips the next search carries |
 | Add Matchmaking Party Member, Set Matchmaking Party Id, Clear Matchmaking Party, Get Matchmaking Party Size | The party the next search carries |
 | Is Matchmaking Available, Supports Matchmaking Parties | Whether to show the button |
 
-Pass **Get Match Connect String** (`address:port#key`) to the lobby screen's join address or to `--connect`; the session layer joins from it exactly as it does for a hosted game. A Steam match gives the host's SteamID64 as the address and the property `transport` = `steam`.
+Pass **Get Match Connect String** to the lobby screen's join address or to `--connect`; the session layer joins from it exactly as it does for a hosted game. A Steam match gives the host's SteamID64 as the address and the property `transport` = `steam`.
 
 ## Parties
 
-A party is one ticket: the matchmaker adds the members' skills into an average, counts every member toward the match size and never splits them. Build the party with the nodes above, or install a provider once and every search without its own party uses it:
+A service that carries parties treats one party as one ticket and never splits it. Build the party with the nodes above, or install a provider once and every search without its own party uses it:
 
 ```cpp title="PartyProvider.cpp"
 #include "Networking/MatchmakingService.h"
@@ -121,83 +115,7 @@ void InstallLobbyParty() {
 }
 ```
 
-The Mowo service carries parties. Steam lobbies do not: the provider is ignored for them and a party in the criteria is refused with `InvalidCriteria`.
-
-## The Mowo matchmaker
-
-`MowoMatchmaker` is a small program you host yourself: HTTP for tickets, a WebSocket that pushes ticket changes, in-memory queues and no database. The Mowo Matchmaking Feature or Kit follows each ticket over that WebSocket and falls back to polling the ticket whenever the socket is down or silent (turn the socket off with **Follow Tickets Over WebSocket**, `net.mm.UseWebSocket`). Run it somewhere your players reach and put its address in **Matchmaker Address**. It refuses to start without a player token and a different server token (`--insecure` for a local test), listens on `127.0.0.1` until you pass `--bind`, and speaks plain HTTP: put a TLS-terminating reverse proxy in front of any public deployment. The player token is the one the game carries; game servers register with the server token (`--allocator-token`), which only they hold.
-
-The shared player token is a development convenience: anyone who holds it can claim any player id. For a real deployment give the matchmaker the Mowo ID signing key (`--id-jwt-secret`, or `--id-jwt-public-key` for RS256/ES256, with `--id-jwt-issuer` and `--id-jwt-audience`) and the game sends each player's own ID token as the bearer instead. The matchmaker takes the player id from the token's subject, so a ticket can only be made, read and cancelled by the player it belongs to. `--no-shared-player-token` refuses the shared token once keys are set.
-
-```bash title="Run the matchmaker"
-MowoMatchmaker --port 7780 --player-token PLAYER_SECRET --server-token SERVER_SECRET --config modes.json
-```
-
-```json title="modes.json"
-{
-  "restrictToConfiguredModes": true,
-  "skillBucketWidth": 100,
-  "modes": {
-    "deathmatch": { "playersPerMatch": 8, "minPlayers": 4, "startAfterSeconds": 20 },
-    "coop-4": { "playersPerMatch": 4 }
-  }
-}
-```
-
-How it matches:
-
-- **Mode**: only identical modes meet. A mode in the config sets the match size; `minPlayers` lets a match start short once the oldest ticket has waited `startAfterSeconds`.
-- **Skill**: skill divided by `skillBucketWidth` is the bucket. Tickets match in the same bucket, and the allowed gap grows by one bucket every `skillWidenSeconds` of waiting, so a long search finds someone a little further away instead of nobody.
-- **Region**: the same region (or an empty one) matches at once; different regions only after both tickets waited `regionWidenSeconds`.
-- **Attributes**: a key both tickets carry must agree. `map` is also sent to the game server as the map to load.
-- **Latency**: the game measures its own round trip to each region and sends it as `RegionLatencyMs` (Visual Scripting: Set Matchmaking Region Latency) with a limit (`MaxLatencyMs`, **Max Latency** in settings, Set Matchmaking Max Latency). The matchmaker never offers a match to a game server whose region is farther than any ticket in the match allows; a region with no reported latency is not held against a server. A match whose only servers are too far ends as `NoCapacity` with a latency message. The Feature or Kit applies the same limit to the connection it is handed.
-
-### Start short and fill with bots
-
-A mode can start with whoever is there. Set `backfillBots` and the matchmaker forms the match once `minHumans` players (at least one) have waited `startAfterSeconds`, the max wait, instead of waiting for the full size. The allocation it hands the game server carries the bot rules, and the server fills every empty slot up to `playersPerMatch` with AI bots. A player matched while the match is inside its backfill window is sent to that same server and takes a bot's slot. After the window the roster is fixed: nobody joins and a player who leaves is not replaced.
-
-```json title="modes.json"
-{
-  "modes": {
-    "battle-royale": { "playersPerMatch": 100, "startAfterSeconds": 20, "backfillBots": true, "minHumans": 1, "backfillWindowSeconds": 90 }
-  }
-}
-```
-
-| Setting | Default | Meaning |
-|---|---|---|
-| `playersPerMatch` | 2 | Target size: humans plus bots |
-| `startAfterSeconds` | 30 | Max wait before the match starts with fewer humans |
-| `backfillBots` | false | Turns the whole feature on for this mode |
-| `minHumans` | 1 | Fewest humans that start the match. 1 keeps bots from playing alone; 0 lets a soak queue start a match whose ticket player is filled out by bots |
-| `backfillWindowSeconds` | 60 | Time after the start in which humans replace bots |
-
-The bot rules travel to the server as the allocation attributes `bots.enabled`, `bots.target`, `bots.max_wait`, `bots.min_humans` and `bots.backfill_window`. Only the matchmaker's mode configuration sets them: a `bots.` attribute on a ticket is dropped, so a client cannot turn bots on or change the size. A server must advertise a capacity of the full target to be offered a bot match. How the server runs the bots is on the [Dedicated server](/docs/multiplayer/dedicated-server/) page.
-
-<Callout type="note">
-The matchmaker keeps everything in memory. Restarting it drops every queued ticket and every registered game server; clients see their ticket fail and servers register again on their own.
-</Callout>
-
-## Dedicated servers
-
-A match needs a game server. Start `MowoServer` with `--allocator <matchmaker url>` and the Mowo Matchmaking Feature or Kit enabled for the project, and the server registers itself:
-
-```bash title="A server that takes matches"
-MowoServer --project Game.mproject --port 7777 --maxclients 8 --allocator http://matchmaker.example.com:7780 --allocator-region eu --allocator-address game1.example.com --allocator-modes deathmatch,coop-4
-```
-
-| Flag | Use |
-|---|---|
-| `--allocator <url>` | The matchmaker to register with |
-| `--allocator-token`, `--allocator-id` | Bearer token; a stable server id (otherwise the matchmaker assigns one) |
-| `--allocator-address` | The address players connect to; empty uses the address the matchmaker sees |
-| `--allocator-region`, `--allocator-modes` | Where the server is and which modes it hosts (comma separated) |
-| `--allocator-heartbeat` | Seconds between state reports |
-| `--allocator-oneshot` | Exit when the allocated match ends, for containers started per match |
-
-Every heartbeat reports the server's state (`ready`, `allocated`, `full`, `draining`), players and capacity. The matchmaker offers a formed match to one free server of the right region and mode; the server accepts it (the session id and expected players are stored, and the map is loaded when the match names one) or declines, and the matchmaker tries the next. With no server within the allocation timeout the tickets end as `NoCapacity`. When every player has left, the server returns to `ready` for the next match.
-
-A server that cannot reach the matchmaker keeps running and keeps retrying; it is unlisted until it registers.
+Steam lobbies do not carry parties: the provider is ignored for them and a party in the criteria is refused with `InvalidCriteria`.
 
 ## Steam lobbies
 

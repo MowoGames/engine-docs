@@ -25,12 +25,12 @@ Engine/Documentation/
                                  every reflected type (→ /docs/api/)
     console.json                 user-facing console variables and commands (→ /docs/reference/console-*/)
     cli.json                     the mbt commands a project uses (→ /docs/reference/mbt-cli/)
-    facts.json                   version, API modules, Features and Kits, templates, RHIs, file types, counts
+    facts.json                   version, API modules, Features, templates, RHIs, file types, counts
                                  (→ <Fact>, /docs/reference/file-types/)
 ```
 
 What the API, console and CLI references publish is decided in MBT
-(`ScriptingApi` and `PublishedReference`; see the MBT `CLAUDE.md`). A console
+(a module's `bPublicSdk` rules flag and `PublishedReference`; see the MBT `CLAUDE.md`). A console
 variable whose help starts with `Debug:` stays off the site.
 
 `ROADMAP.md`, `ARCHITECTURE.md`, the audits, `Security/` and `Internal/` stay
@@ -55,8 +55,6 @@ with those capitals on every mention. Code identifiers stay literal and in
 backticks where the reader has to type or search them: the `MowoEngine.VisualScripting`
 module, `.vscript` files, class names, console variables such as `r.GI.BakedSdf`.
 
-The Mowo World Technologies also have public names. Write the full name with its short name in titles and on first mention in a page, e.g. "Mowo Traffic Intelligence (MTI)", and the short name (MTI) after that: **Mowo Trace** (MTR), **Mowo World Cells** (MWC), **Mowo Predictive Streaming** (MPS), **Mowo Simulation Lattice** (MSL), **Mowo Adaptive World** (MAW), **Mowo Render Budget Governor** (MRBG), **Mowo Unified World Interaction** (MUWI), **Mowo Unified Detail Field** (MUDF), **Mowo Temporal Geometry** (MTG), **Mowo Material Intelligence** (MMI), **Mowo Environmental Memory** (MEM), **Mowo Virtual Interiors** (MVI), **Mowo Traffic Intelligence** (MTI) and **Mowo Animation Scheduler** (MAS). Never write "Neural" in a name, and never describe Material Intelligence or the Animation Scheduler as machine learning: they are not. Code identifiers stay literal (`StreamingManager`, `SectorCoord`). Claims of originality are limited to Mowo's data models, prioritisation, integration, tools and measured behaviour, never the general technique.
-
 ## Frontmatter
 
 ```yaml
@@ -78,13 +76,13 @@ verifiedAt: 63a35e050          # required: the engine commit the page was last c
 - A published page needs `sources`, `tracks` or both. The site lists `sources` on
   the page, so they may only name what the installed build ships: public headers
   (`Engine/Source/<Runtime|Editor>/<Module>/Public|Classes/...`), `Engine/Config/`,
-  `Templates/`, `Samples/`, `Engine/Documentation/Generated/`, and Feature or Kit manifests,
+  `Templates/`, `Samples/`, `Engine/Documentation/Generated/`, and Feature manifests,
   config and public headers. Everything else the page was checked against
   (`.cpp` files, MBT, shaders) goes under `tracks`, which `mbt docs --bundle`
   strips before publishing.
 - An `Internal/` page lists everything under `sources` and has no `tracks`. It is
   never in the public bundle; `mbt docs --bundle --internal` publishes `Internal/`
-  alone to a private repository the site shows only to Mowo ID users with a role.
+  alone to a private repository the site shows only to users with a role.
 - Both list code, config and data files, never other docs. When one of them
   changes after `verifiedAt`, `mbt docs --lint` lists the page as stale: re-read
   the page against the change, fix it, and move `verifiedAt` to the new commit.
@@ -104,11 +102,11 @@ built from `##`/`###`.
 - `<CodeTabs>` wrapping several fenced blocks, each with `tab="C++"` in the fence meta.
 - `<Source symbol="AActor::BeginPlay" />` cites a symbol of the published API; the site resolves the file and line from `Generated/api`. Use the qualified name as the API reference shows it (`Type`, `Type::Member`, or a free function name). A symbol outside the published API is an error on a published page.
 - `<Source path="Engine/Source/Gameplay/Game/Api/Game/AActor.h" />` cites a file with no symbol to name. On a published page it must be something the installed build ships (see `sources`); an `Internal/` page may cite any file, and `path=` beside `symbol=` for a private symbol. Do not add `line=`: line numbers go stale with every edit.
-- `<Fact id="engine.version" />` prints a value from `Generated/facts.json` so numbers never go stale. Paths are dotted: `engine.version`, `engine.versionShort`, `counts.consoleVariables`, `counts.publicTypes`, `features.length`, `kits.length`, `templates.length`, `modules.length` (the API modules), `rhiBackends` (a list prints comma-separated).
+- `<Fact id="engine.version" />` prints a value from `Generated/facts.json` so numbers never go stale. Paths are dotted: `engine.version`, `engine.versionShort`, `counts.consoleVariables`, `counts.publicTypes`, `features.length`, `templates.length`, `modules.length` (the API modules), `rhiBackends` (a list prints comma-separated).
 - `<Kbd>F5</Kbd>`, `<Status />` (renders "In development").
 - `<Screenshot id="editor-viewport-toolbar" alt="…" caption="…" />`. Every screenshot is a placeholder the team captures later, so put one wherever a reader would benefit from seeing the UI. Make `alt` a precise capture instruction: what window, what state, what is selected. `id` must be unique across the docs (kebab-case, prefixed with the section). Keep an existing id when the page still shows the same UI: ids key the capture queue.
 
-Fenced code: ` ```cpp title="MyActor.cpp" `. Languages: `cpp`, `hlsl`, `csharp`, `json`, `mdf`, `ini`, `bash`, `powershell`, `text`.
+Fenced code: ` ```cpp title="MyActor.cpp" `. Languages: `cpp`, `hlsl`, `csharp`, `json`, `yaml` (assets, levels, sidecars and config), `ini`, `bash`, `powershell`, `text`.
 Escape `{`, `}` and `<` in prose (MDX): write `\{`, `\}`, `&lt;`, or put them in backticks. A placeholder such as `<first asset>` in prose fails the site build as an unclosed tag, and `mbt docs --lint` reports it.
 
 ## Links

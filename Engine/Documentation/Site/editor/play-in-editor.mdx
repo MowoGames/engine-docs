@@ -1,13 +1,13 @@
 ---
 title: Play in editor
-description: Test your level in the editor with Play, Play in New Window, Simulate and Standalone Game, and run local multiplayer with a dedicated or listen server.
+description: Test your level in the editor with Play, Play in New Window, Simulate and Standalone Game, and run local multiplayer with the editor as the listen server.
 order: 8
 verifiedAt: aa10044e9b
 ---
 
 Play in editor (PIE) runs your game inside Mowo Editor so you can test a change seconds after making it. Play runs in a copy of the level, so the level you edit is never touched by the game, and stopping returns you to it as it was. The editor offers several ways to play and a multiplayer mode that runs a local server with extra clients.
 
-<Screenshot id="editor-pie-play-menu" alt="The toolbar Play split button with its dropdown open: Play (F5), Play in New Window, Simulate (Alt+S), Play As Client, the Multiplayer Clients, Net Mode and Client Windows submenus, and Standalone Game." />
+<Screenshot id="editor-pie-play-menu" alt="The toolbar Play split button with its dropdown open: Play (F5), Play in New Window, Simulate (Alt+S), Play As Client, the Multiplayer Clients and Client Windows submenus, and Standalone Game." />
 
 ## The play modes
 
@@ -34,13 +34,16 @@ Two commands choose where the pawn starts without clicking in the level. Both ar
 
 <Flow steps={["Copy the level", "Mark the undo history", "Start game mode and camera", "Playing / Paused", "Stop: discard the copy", "Replay live edits onto the level"]} highlight={[0, 4]} caption="Play runs in a copy; Stop discards it." />
 
-1. The editor makes a play copy of the level, including unsaved terrain edits, and marks the undo history.
-2. Asset hot reload pauses so a file change cannot free data that live actors are using.
-3. The game starts. In Play mode the project's game mode spawns the player.
+1. If the assets the game mode needs (the player's pawn, its HUD and the prefabs they name) are still loading, Play waits for them under a **Preparing Play** toast, for at most `editor.PiePreloadWaitMs` (3000 ms by default; 0 starts at once). The editor starts loading them, and compiling their material shaders, as soon as the level opens, so the wait is usually zero. Pressing Stop while it waits cancels the Play.
+2. The editor makes a play copy of the level, including unsaved terrain edits, and marks the undo history.
+3. Asset hot reload pauses so a file change cannot free data that live actors are using.
+4. The game starts. In Play mode the project's game mode spawns the player.
+
+The play copy is the same level to the renderer, so Global Illumination, distance fields, virtual shadow map pages, reflection probes and the sky capture carry over into Play and back at Stop; only the temporal history (anti-aliasing, motion vectors, denoising) starts over. Travel to another level rebuilds them.
 
 When you stop:
 
-1. The play copy is discarded. The level you edit was never ticked, so it is exactly as before.
+1. The play copy is discarded a few frames later, and its memory is collected in the background. The level you edit was never ticked, so it is exactly as before. Cooked collision shapes are kept for the next Play.
 2. Edits you made in the editor while playing are replayed onto the level, which is marked unsaved. Your undo history from before Play is kept.
 3. Changes captured with **Keep Simulation Changes** are applied as one undo entry.
 
@@ -93,33 +96,32 @@ Session-only commands and file operations are not replayed. If the game travels 
 
 | Submenu | Choices |
 | --- | --- |
-| Multiplayer Clients | How many clients in total |
-| Net Mode | **Dedicated Server**: a headless `MowoServer` process loads the level and the viewport connects as the first client. **Listen Server (viewport hosts)**: the editor's own play world hosts and the extra clients connect to it |
+| Multiplayer Clients | How many players in total: the editor's viewport hosts and plays, and each further player is a `MowoGame` client process that joins it |
 | Client Windows | **Inside the Editor**: extra clients draw in floating windows inside the editor. **Separate Windows**: each extra client opens its own OS window |
 
 Extra clients are `MowoGame` processes. With **Inside the Editor**, each client window has a tab strip with the client's number, its net role, frame rate and round-trip time, and a close button. Click a window to give it keyboard and mouse input; close it to make that client leave.
 
 <Steps>
-<Step title="Save the level">
-Servers and extra clients load the level from disk, so it must have a file.
+<Step title="Start Steam">
+The session runs over Steam Networking Sockets, so the Steam client must be running and signed in (an App ID of 480 is used until your project has its own). Without it the editor says so and the session does not start; single-player Play never needs Steam.
 </Step>
 <Step title="Pick the setup">
-Choose the client count, net mode and client windows from the Play menu.
+Choose the client count and client windows from the Play menu.
 </Step>
 <Step title="Start">
-Choose **Play As Client**. The editor picks a free loopback UDP port, starts the processes and connects.
+Choose **Play As Client**. The editor's play world starts hosting on a loopback port the system picks, then launches the extra clients with `--connect 127.0.0.1:<port>`. The level need not be saved: the viewport plays what the editor holds and the clients receive the world from the host.
 </Step>
 <Step title="Watch the session">
-The **PIE Session** panel lists each child process and streams the server's output.
+The **PIE Session** panel lists each client process and streams its output.
 </Step>
 </Steps>
 
 While a session runs, the editor watches `Assets/`: a changed Visual Scripting class or material is reloaded and every client follows.
 
-The child processes are tied to the editor: on Windows and Linux they end if the editor exits without stopping the session. On macOS they are ended from the editor's own shutdown and crash paths only, so a force-quit editor can leave a server holding the port.
+The child processes are tied to the editor: on Windows they end if the editor exits without stopping the session. On macOS they are ended from the editor's own shutdown and crash paths only, so a force-quit editor can leave client processes running.
 
 <Callout type="warning">
-`MowoServer` (for a dedicated server) and `MowoGame` (for extra clients) must be built and sit next to the editor executable. If one is missing the session does not start and the Message Log says which.
+`MowoGame` (for extra clients) must be built and sit next to the editor executable. If it is missing the session does not start and the Message Log says so.
 </Callout>
 
 ### Network debugging
@@ -132,9 +134,15 @@ The child processes are tied to the editor: on Windows and Linux they end if the
 
 **Window > Debug > Rewind Debugger** records every actor's transform, animation clip and time, and physics body velocity once per frame while the game plays, into a ring of the last 600 frames. Drag the strip to scrub: the actors of that frame are drawn in the viewport as a ghost with their velocity, and the list shows each actor's values. **Live** returns to following the newest frame; **Restore to this frame** writes the chosen frame's transforms, animation times and body velocities back into the running game. A new Play starts an empty recording; pausing keeps it so you can scrub.
 
+## Play matches the game
+
+Play renders the way the packaged game does on this machine. It uses the game's upscaler, screen percentage and dynamic resolution; it forces the Lit view mode and the game's show flags (no grid, gizmos or selection outline); and it applies the project's `GameUserSettings` file, the one the game reads, putting the editor's own values back at End Play. The viewport caption and the Play readout name the graphics API in use. The editor's own graphics API is remembered apart from the game's (`editor.graphics_api` in your user configuration); the **Graphics API** row in the Rendering page of Project Settings sets the game's. Run `r.DumpRenderParity` in both to diff every resolved render input.
+
+To check that for a level, take a picture from each: `screenshot noui <path>` in the editor console during Play, and `--screenshot=<path>` (with `--screenshot-frame`, `--width` and `--height`) on a development build of the game or a standalone launch. Pin `r.Quality`, `r.Upscaler`, `r.RenderScale` and `r.DynamicRes` on both so no automatic pick differs, and give the game a window the size of the Play picture; the pictures then differ only by the temporal noise of running the same path twice.
+
 ## Standalone Game
 
-**Standalone Game** (also **Build ▸ Launch Standalone Game**) runs `MowoGame` with `--project` and `--scene` pointing at your project and the open level. It is the closest thing to a packaged game without cooking. Because it loads the level from disk, the editor asks whether to save first when the level has unsaved changes. To run the game on a phone or tablet, use the toolbar's **Launch On** entries or the [Device Manager](/docs/editor/device-manager/).
+**Standalone Game** (also **Build ▸ Launch Standalone Game**) runs `MowoGame` with `--project` and `--scene` pointing at your project and the open level. It is the closest thing to a packaged game without cooking. Turn on `editor.Standalone.FreshUserConfig` (Editor Preferences, Play) to start it with `--no-user-config`, so nothing in this machine's user configuration reaches it. Because it loads the level from disk, the editor asks whether to save first when the level has unsaved changes.
 
 ## Troubleshooting
 
@@ -144,6 +152,7 @@ The child processes are tied to the editor: on Windows and Linux they end if the
 | The game ignores the mouse | Click in the viewport to give it the cursor |
 | An error toast says the game mode was not found | The class named in the project settings or World Settings is not registered, usually because its game module failed to load. The Output Log line has the module's reason |
 | A fixed error still shows | The Message Log's play page clears on the next Play |
+| Play takes long to start | The Output Log's `[pie] start breakdown` line splits the start into copy, swap-in and first tick and counts the shader pipelines compiled since Play; a `[pie] first 30 GPU frames after Play` line follows. A `[render] World caches reset` line on Play means the renderer rebuilt its caches |
 
 ## Related
 

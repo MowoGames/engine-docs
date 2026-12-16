@@ -1,0 +1,112 @@
+---
+title: AI crowds
+sidebarTitle: Crowds
+description: Scale AI with significance and crowd tiers, and build ambient behavior with cover, smart objects, schedules and situations.
+order: 23
+sources:
+  - Engine/Source/Gameplay/Game/Api/Gameplay/SignificanceProvider.h
+  - Engine/Source/FeatureModules/AINavigation/Api/AINavigation/CrowdSystem.h
+  - Engine/Source/FeatureModules/AINavigation/Api/AINavigation/CrowdMemberComponent.h
+  - Engine/Source/FeatureModules/AINavigation/Api/AINavigation/CrowdSpawnerComponent.h
+  - Engine/Source/FeatureModules/AINavigation/Api/AINavigation/MCrowdStatics.h
+  - Engine/Source/FeatureModules/AINavigation/Api/AINavigation/CoverSystem.h
+  - Engine/Source/FeatureModules/AINavigation/Api/AINavigation/CoverPointComponent.h
+  - Engine/Source/FeatureModules/AINavigation/Api/AINavigation/ACoverPointActor.h
+  - Engine/Features/StateTree/Api/StateTree/SmartObjectComponent.h
+  - Engine/Features/StateTree/Api/StateTree/SmartObjectSystem.h
+  - Engine/Features/StateTree/Api/StateTree/MSmartObjectStatics.h
+  - Engine/Source/FeatureModules/AINavigation/Api/AINavigation/ScheduleAsset.h
+  - Engine/Source/FeatureModules/AINavigation/Api/AINavigation/ScheduleComponent.h
+  - Engine/Source/FeatureModules/AINavigation/Api/AINavigation/ScheduleSystem.h
+  - Engine/Source/FeatureModules/AINavigation/Api/AINavigation/SituationSystem.h
+  - Engine/Source/FeatureModules/AINavigation/Api/AINavigation/MSituationStatics.h
+  - Engine/Source/Gameplay/Game/Api/Game/Components/SmartPointComponent.h
+verifiedAt: d6595b8426
+---
+
+These systems take AI from a handful of enemies to a living level: hundreds of ambient characters at three levels of detail, and data-driven cover, smart objects, daily schedules and world events that witnesses react to and gossip about.
+
+## Significance
+
+The optional [Significance](/docs/gameplay/significance/) Feature scores entities from 0 to 1 against the main camera. While it is on, the score lowers the cost of unimportant characters: perception, behavior trees, animation, audio voice priority and crowd tiers all read it, and with it off each of them falls back to its own distance rules. <Source symbol="ISignificanceProvider" />
+
+## Crowds
+
+Crowd members carry a `CrowdMember` component and are ranked by significance (or, without the Significance Feature, by distance to the camera) into three tiers. Changing tier swaps only the brain; the entity keeps its identity and position. <Source symbol="FCrowdSystem" />
+
+| Tier | Cap | Simulation |
+| --- | --- | --- |
+| Full | `ai.Crowd.MaxFull` (32) | A real AI: nav agent with avoidance, perception, optional behavior tree |
+| Bulk | `ai.Crowd.MaxBulk` (256) | A shared idle, walk and flee state machine with avoidance; no perception |
+| Particle | Unbounded | Flow steering with neighbor separation; no nav agent |
+
+Both caps are console variables, so a project sets them for its platform. Navigation steers up to `nav.MaxCrowdAgents` (default 1024, about 1 KB per slot per agent type, fixed when the lane comes up) agents through dtCrowd; keep it above `MaxFull` plus `MaxBulk` and whatever other navigating agents the level holds.
+
+Promotions wait `ai.Crowd.TierDwell` (1 s) and incumbents get a small score bonus, so camera jitter does not make members flicker between tiers.
+
+Populate with a `CrowdSpawner` component: `count` members in a disc of `radius`, with `archetypeCount` variants, a `walkSpeed` and a `seed`. Spawning ramps up at `ai.Crowd.SpawnPerFrame` per frame, and members despawn with the spawner. <Source symbol="CrowdSpawnerComponent" />
+
+`MCrowdStatics::BroadcastCrowdReaction(position, radius, type)` panics members in the radius; full-tier AIs hear it as a noise. `GetCrowdFullCount`, `GetCrowdBulkCount` and `GetCrowdParticleCount` report the tiers. <Source symbol="MCrowdStatics" />
+
+## Cover
+
+The cover system generates cover points from the level's static collision at the start of play, spread over several frames, and classifies each as `Low` (crouch) or `High` (full) cover. Place an `ACoverPointActor`, or add a `CoverPoint` component, for hand-placed points. <Source symbol="FCoverSystem" />
+
+Behavior trees use four native tasks: `FindCover` reserves the best point away from the threat in the blackboard, `MoveToCover` walks there, `InCover` checks the agent is still covered and not flanked, and `LeaveCover` releases the reservation.
+
+## Smart objects
+
+Smart objects belong to the optional **State Tree** Feature, off by default: enable it in the Features window (or `StateTree=True` under `Features` in the project's `Config/Features.yaml`).
+
+A smart object is something an agent can claim and use: a bench, a terminal, a window. The `SmartObject` component sets its `activity`, `slotCount`, `slotSpacing`, `useDuration` and `cooldown`. Each agent holds at most one claim, and a claim dies with either end, so a despawned NPC never keeps a seat. <Source path="Engine/Features/StateTree/Api/StateTree/SmartObjectComponent.h" />
+
+### Tags, priority and cooldowns
+
+An object advertises `activityTags` and each slot can add its own: `slotTags` lists them per slot, slots separated by `;` and tags by `,` (`Size.Small;Size.Large`). `requiredUserTags` and `blockedUserTags` say which agents may claim it, judged against the agent's `AITags`. `cooldown` rests a released slot and `userCooldown` keeps the same agent from claiming the same object again for a while.
+
+`FindSlots` takes an `FSmartObjectQuery`: an optional activity, a gameplay tag query over the slot's tags, a radius, and the user and priority that would claim. `Claim(slot, user, priority)` takes a free slot, or takes a held one from a claimant of lower priority and fires `OnClaimPreempted` with the evicted agent. In a behavior tree, `FindSmartObject` reads a comma separated tag list from its asset reference and then needs no activity. The Navigation debug layer draws every slot (green free, amber resting, red claimed), where it faces and who holds it.
+
+Use them from a behavior tree with the `FindSmartObject` and `UseSmartObject` native tasks, or from Visual Scripting with `MSmartObjectStatics::ClaimNearestSmartObject(actor, activity, radius)`, `ReleaseSmartObject` and `GetSmartObjectSlotLocation`. <Source path="Engine/Features/StateTree/Api/StateTree/MSmartObjectStatics.h" />
+
+## Schedules
+
+NPCs can follow a daily routine. Mark activity spots with `ASmartPointActor` or a `SmartPoint` component (`activityTag`, optional `pointName`, `capacity`, `useFacing`), and give the NPC a `Schedule` component naming a `.schedule` asset. <Source symbol="SmartPointComponent" />
+
+```yaml title="Assets/AI/TownWorker.schedule"
+- Schedule: TownWorker
+  schema_version: 1
+  $children:
+    - Act: work
+      start_hour: 8.0
+      end_hour: 12.0
+      activity: work
+      behavior: GoToAndIdle
+    - Act: sleep
+      start_hour: 20.0
+      end_hour: 8.0
+      activity: sleep
+      behavior: Wander
+```
+
+Hours follow the day-night clock and wrap across midnight; the first matching act wins. Behaviors are `GoToAndIdle`, `GoToAndLoop`, `Patrol` and `Wander`. `ai.Schedule.HourOverride` forces an hour for testing. <Source symbol="ScheduleAsset" />
+
+A schedule asset that is not loaded yet is read in the background the first time an NPC needs it. Until it arrives, that NPC keeps doing what it was doing, and it joins its routine on the frame the asset is ready, so the first Play frame never waits on schedule files. <Source symbol="FScheduleSystem" />
+
+## Situations
+
+A situation is a world event that witnesses learn about: `Gunshot`, `Explosion`, `BodyFound`, `Vandalism`, `Suspicious` or `Custom`. <Source symbol="FSituationSystem" />
+
+- Full AIs within earshot learn it, through the same walls-and-portals hearing the player's voice uses, and get blackboard keys such as `KnowsAboutSituation`, `SituationType` and `SituationPosition`. Crowd members in range panic.
+- Two AIs that stay within `ai.Situation.ConversationRange` for `ai.Situation.ConversationTime` pass what they know to each other.
+- `BodyFound` starts dormant and activates only when someone sees the body, or, for an agent with sight off, comes within its touch radius. Deaths raise one automatically (`ai.AutoBodyFound`).
+- Situations decay after a per-type lifetime (`ai.Situation.GunshotLifetime` and so on).
+- While the level's sound geometry is still being built at the start of Play, a situation you raise is kept but nobody learns about it yet, because hearing through walls that are not built would reach the whole level. Once the geometry is ready, waiting situations are witnessed `ai.Situation.DeferredActivationsPerFrame` at a time (default 4). The system's work starts up one part per frame (decay, then body discovery, then propagation), so no single frame pays the first-run cost of all of them.
+
+Raise and resolve them with `MSituationStatics::RaiseSituation(type, position, radius, severity)`, `ResolveSituation(id)` and `ResolveSituationsAt(position, radius)`. <Source symbol="MSituationStatics" />
+
+## Related
+
+- [AI](/docs/gameplay/ai/)
+- [Navigation](/docs/gameplay/navigation/)
+- [Console variables](/docs/reference/console-variables/) for every `ai.*` setting
+- API: [AINavigation module](/docs/api/ainavigation/), [Game module](/docs/api/game/)

@@ -37,12 +37,11 @@ sources:
   - Engine/Source/Simulation/Physics/Api/Physics/MeshCollision.h
   - Engine/Source/Simulation/Physics/Api/Physics/CollisionCooking.h
   - Engine/Source/Simulation/Physics/Api/Physics/PhysicsShapeCook.h
-  - Engine/Source/Simulation/Physics/Api/Physics/PhysicsVoxel.h
   - Engine/Source/Gameplay/Game/Api/Game/Components/FPhysicsInteractableComponent.h
   - Engine/Source/Gameplay/Game/Api/Game/MPhysicsInteractableStatics.h
   - Engine/Source/Gameplay/Game/Api/Game/MPhysicsStatics.h
   - Engine/Source/Gameplay/Game/Api/Game/MConstraintStatics.h
-verifiedAt: 2b2dc4b571
+verifiedAt: 0ff6884be0
 ---
 
 Mowo simulates physics with [Jolt Physics](https://github.com/jrouwe/JoltPhysics). You describe bodies with reflected ECS components, a `PhysicsSystem` steps the simulation at a fixed rate, and a `PhysicsWorld` answers ray casts, sweeps and overlaps. Each scene has its own physics world.
@@ -61,7 +60,6 @@ The physics step runs at a fixed tick, 60 Hz (1/60 s) unless the project sets an
 | `p.InterpolateCharacters` | on | Renders character controllers at the lerp between their last two fixed-step positions. Off shows the latest step as is. |
 | `p.Deterministic` | off | Single-threaded Jolt jobs and contact events sorted by body pair, for bit-identical replays on the same binary and CPU |
 | `p.Threads` | -1 | Upper bound on Jolt worker threads; -1 uses the whole engine pool |
-| `p.HeightFieldEditHeadroom` | 2 m | Room below a height field's lowest sample that its collision can encode, so run-time edits such as [Temporal Geometry](/docs/technology/temporal-geometry/) ruts and craters sink the ground in place; a deeper edit rebuilds the shape in the same body. Read when a height field is built. C++ pushes edited samples with `PhysicsSystem::RefreshHeightFieldRegion`. |
 | `p.VelocitySteps` | 10 | Solver velocity iterations per step (Jolt's default). More settle tall stacks and piles harder; fewer make the step cheaper. Read when the world comes up |
 | `p.PositionSteps` | 2 | Solver position iterations per step (Jolt's default): how hard penetrations are pushed apart. Read when the world comes up |
 | `p.CharacterEdgeRemoval` | off | Character controllers spend extra effort removing ghost contacts on the internal edges of a triangle mesh, so a capsule slides over seams instead of catching. Read when a controller is created |
@@ -165,7 +163,7 @@ A character honours the [contact modifiers](#contact-modifiers) of what it touch
 
 ## Capacity
 
-Jolt fixes its limits when a world is built. The defaults above suit most levels; a destruction or voxel level that fills them gets a warning in the log (`manifold cache full`, `body pair cache full`, `contact constraint buffer full`) and the **query joins / capacity errors** rows on `stat physics`, because Jolt drops the contacts it has no room for and bodies interpenetrate. Raise the limits for the whole project with the `p.Max*` variables (Project Settings, Console Variables), or for one level in **World Settings › Physics**: Max Bodies, Max Body Pairs, Max Contact Constraints and Temp Allocator MB, where 0 means the project default. A level's values rebuild the empty world when Play starts. Memory grows with the limits, so raise only what the warning names.
+Jolt fixes its limits when a world is built. The defaults above suit most levels; a destruction level that fills them gets a warning in the log (`manifold cache full`, `body pair cache full`, `contact constraint buffer full`) and the **query joins / capacity errors** rows on `stat physics`, because Jolt drops the contacts it has no room for and bodies interpenetrate. Raise the limits for the whole project with the `p.Max*` variables (Project Settings, Console Variables), or for one level in **World Settings › Physics**: Max Bodies, Max Body Pairs, Max Contact Constraints and Temp Allocator MB, where 0 means the project default. A level's values rebuild the empty world when Play starts. Memory grows with the limits, so raise only what the warning names.
 
 ## Scene queries
 
@@ -241,7 +239,7 @@ physics->OnCollisionEnterEvents().Add([](uint64_t entityId, const Mowo::Collisio
 `SetOnCollisionEnter` and its siblings hold a single callback each, so a second caller silently replaces the first. Use the multicast event above.
 </Callout>
 
-Collision and trigger **stay** events are produced only while something consumes them (an `OnCollisionStay` / `OnTriggerStay` handler, a bound stay delegate, the contact buffer or the contact debug draw), so a scene with no stay handler pays nothing for resting contacts. A trigger or channel overlap still reports every step. The multicast event runs inside the physics step, once per contact. For a reaction (a sound, an effect, damage, a noise for AI), consume the **Impact** and **Scrape** channels of the world's interaction event router instead: the step only buffers contacts, and the router delivers them right after the step, before the PostPhysics systems run, so a reaction lands in the frame of the contact: one per body pair per frame, small knocks on one tile merged, in an order you choose. The engine's contact sounds, destruction states, breakables, vehicle damage, vehicle audio and the Visual Scripting **On Hit** event all work this way. See [Mowo Unified World Interaction](/docs/technology/unified-world-interaction/).
+Collision and trigger **stay** events are produced only while something consumes them (an `OnCollisionStay` / `OnTriggerStay` handler, a bound stay delegate, or the contact debug draw), so a scene with no stay handler pays nothing for resting contacts. A trigger or channel overlap still reports every step. The multicast event (`PhysicsSystem::OnCollisionEnterEvents`, the engine's `OnComponentHit`) runs right after the step on the game thread, once per side of every contact, and carries the surface type of each side's physical material in `CollisionInfo`. A handler should record what it was told and act on it in its own system's update rather than spawning or destroying entities from inside the dispatch. The engine's contact sounds, destruction states, breakables, vehicle damage, vehicle audio and the Visual Scripting **On Hit** event all listen this way (`FPhysicsContactListener` is the helper they share).
 
 ## Retune a live body
 
@@ -386,15 +384,15 @@ A `Rope` component simulates a rope as a chain of `segments` points held togethe
 
 ## Contact sounds
 
-Hits, scrapes and rolls can drive sound without per-actor code. Physics reports each contact with the surface type of both shapes, the interaction event router delivers it as an Impact or Scrape event, and the contact sound system gathers them into one event per body pair at 30 Hz: an impact carries the impulse, a slide the tangential speed and a roll the spinning speed. A second hit on the same pair inside 0.12 s is swallowed, and a body that has gone to sleep makes no sound. <Source symbol="FContactAudioAggregator" />
+Hits, scrapes and rolls can drive sound without per-actor code. Physics reports each contact with the surface type of both shapes (the surface type authored on their physical materials), the enter and stay delegates hand it to the contact sound system, and the contact sound system gathers them into one event per body pair at 30 Hz: an impact carries the impulse, a slide the tangential speed and a roll the spinning speed. A second hit on the same pair inside 0.12 s is swallowed, and a body that has gone to sleep makes no sound. <Source symbol="FContactAudioAggregator" />
 
 Rules in an `FContactSoundTable` choose the sound: a rule names the kind, optionally one or both surfaces, and a cue. The most specific rule wins (a surface pair beats a single surface beats the catch-all) and a pair matches in either order. Volume and pitch follow the impulse or speed between `minInput` and `maxInput`. Impacts are limited to a budget per time window so a pile collapsing does not flood the voice budget, and a slide or roll is a loop that starts with the contact, follows its speed and stops a moment after it ends. <Source symbol="FContactSoundSystem" />
 
-Author the table as a `.mcontactsound` asset: each rule names the kind, the two surfaces (or `Any`), the sound, the input range that maps to volume and the pitch range. Open it in the asset editor like any data asset, then load it at level start with `FContactSoundSystem::LoadTableAsset(path)` or the Visual Scripting node `LoadContactSoundTable`. With no rules nothing plays. Rules can also be added from code with `GetTable().AddRule(...)`. <Source symbol="ContactSoundTableAsset" />
+Author the table as a `.contactsound` asset: each rule names the kind, the two surfaces (or `Any`), the sound, the input range that maps to volume and the pitch range. Open it in the asset editor like any data asset, then load it at level start with `FContactSoundSystem::LoadTableAsset(path)` or the Visual Scripting node `LoadContactSoundTable`. With no rules nothing plays. Rules can also be added from code with `GetTable().AddRule(...)`. <Source symbol="ContactSoundTableAsset" />
 
 ## Record and compare physics
 
-Set `p.Record 1` to record every body's pose after each physics step into a `FPhysicsRecording`, and `p.Record 0` to stop. Frames store only the bodies that moved, so a settled scene costs a few bytes per step. `FPhysicsRecording::SaveToFile` writes a `.mphysrec` file and `LoadFromFile` reads it back. `FPhysicsRecording::FindDivergence(a, b, tolerance)` names the first frame and body where two recordings part, which is how a determinism or net-sync difference is found: record both runs and compare. Two runs only match when the simulation is deterministic, so turn on `p.Deterministic` for both. Bodies are compared in the order they were created, because entity ids differ from run to run. <Source symbol="FPhysicsRecorderSystem" />
+Set `p.Record 1` to record every body's pose after each physics step into a `FPhysicsRecording`, and `p.Record 0` to stop. Frames store only the bodies that moved, so a settled scene costs a few bytes per step. `FPhysicsRecording::SaveToFile` writes a `.physrec` file and `LoadFromFile` reads it back. `FPhysicsRecording::FindDivergence(a, b, tolerance)` names the first frame and body where two recordings part, which is how a determinism or net-sync difference is found: record both runs and compare. Two runs only match when the simulation is deterministic, so turn on `p.Deterministic` for both. Bodies are compared in the order they were created, because entity ids differ from run to run. <Source symbol="FPhysicsRecorderSystem" />
 
 ## Physics materials and surfaces
 
@@ -402,7 +400,7 @@ Each collider carries a physics material: `friction`, `restitution`, `density` a
 
 To author a material once and reuse it, save it as a `.physmat` asset and reference it from the collider. A referenced asset replaces the collider's inline values. <Source symbol="FPhysicsMaterialAsset" />
 
-The surface type answers "what is this made of": `Default`, `Concrete`, `Stone`, `Metal`, `Wood`, `Dirt`, `Grass`, `Gravel`, `Sand`, `Snow`, `Ice`, `Water`, `Mud`, `Glass`, `Carpet` or `Flesh`. Footsteps, impact effects, decals and the scanner all read it from the hit. A mesh collider can carry one surface per triangle, and a terrain takes each collision square's surface from its heaviest painted layer. <Source path="Engine/Source/Simulation/Physics/Api/Physics/SurfaceType.h" />
+The surface type answers "what is this made of": `Default`, `Concrete`, `Stone`, `Metal`, `Wood`, `Dirt`, `Grass`, `Gravel`, `Sand`, `Snow`, `Ice`, `Water`, `Mud`, `Glass`, `Carpet` or `Flesh`. There is no separate lookup per system: the surface type authored on the physical material is the key of three tables, each owned by the system that plays it. A footstep reads `<cueFolder>/<Surface>` of its `Footstep` component, an impact effect reads the surface entry of the impact table, and a contact sound reads the surface-pair rule of the contact sound table. Decals and the scanner read it from the hit as well. A mesh collider can carry one surface per triangle, and a terrain takes each collision square's surface from its heaviest painted layer. <Source path="Engine/Source/Simulation/Physics/Api/Physics/SurfaceType.h" />
 
 | Where | Read |
 | --- | --- |
@@ -425,24 +423,7 @@ A `Mesh` or `ConvexHull` collider with no vertices of its own takes its geometry
 
 A hull collider on a concave mesh with no authored collision is split into several hulls automatically. Set the hull budget in the Static Mesh editor's collision view. Cooked shapes are shared between every instance of the same mesh. <Source path="Engine/Source/Simulation/Physics/Api/Physics/CollisionCooking.h" />
 
-## Voxel colliders and async cooking
-
-A game that builds its world from a grid of cells (a block terrain, a destructible wall) should not turn every chunk into a triangle mesh: the mesh costs milliseconds to build on the game thread and has to be rebuilt on every edit. A voxel chunk body collides against the grid itself. <Source path="Engine/Source/Simulation/Physics/Api/Physics/PhysicsVoxel.h" />
-
-```cpp
-Mowo::FVoxelColliderDesc chunk;
-chunk.origin = Vec3(0, 0, 0);      // minimum corner of the grid
-chunk.voxelSize = 0.25f;           // metres
-chunk.Resize(32, 32, 32);          // cells, all empty
-chunk.SetSolid(3, 0, 5, true);     // one bit per cell
-
-FPhysicsBodyId body = world.CreateVoxelChunkBody(chunk);   // static
-world.UpdateVoxelChunk(body, editedChunk);                 // after an edit
-```
-
-Rays, sweeps, overlaps, point queries, dynamic bodies and character capsules all work against it. Under the hood each exposed cell face is two triangles with the silhouette edges marked active, the same flag a baked mesh carries, so a character walking across a flat floor of cells meets one flat surface, not a diagonal normal at every seam. A cell enclosed on all six sides is skipped. `UpdateVoxelChunk` swaps the bit grid on the existing body, moves its bounds in the broad phase and wakes the bodies resting on it; nothing is remeshed. The body is static and must not be scaled.
-
-A chunk edge is treated as open: two chunks that meet at the same height have a silhouette edge along the border. Cloth does not collide with voxel chunks.
+## Async cooking
 
 Hull, mesh and compound shapes can be cooked ahead of their bodies on the job system at background priority. <Source path="Engine/Source/Simulation/Physics/Api/Physics/PhysicsShapeCook.h" />
 
@@ -457,7 +438,7 @@ if (ticket.IsReady()) {
 }
 ```
 
-`CreateBodiesFromShapes` and `CreateVoxelChunkBodies` add a whole set through Jolt's prepare and finalize pair, and rebuild the broad phase once when the batch has 64 bodies or more (the threshold is a parameter). The bodies a `ColliderComponent` creates still build their shape on the game thread.
+`CreateBodiesFromShapes` adds a whole set through Jolt's prepare and finalize pair, and rebuild the broad phase once when the batch has 64 bodies or more (the threshold is a parameter). The bodies a `ColliderComponent` creates still build their shape on the game thread.
 
 ## Physics interactables
 

@@ -10,12 +10,12 @@ sources:
   - Engine/Source/RHI/RHI/Api/RHI/BlasCompaction.h
   - Engine/Source/RHI/RHI/Api/RHI/ProjectRenderFeatures.h
   - Engine/Source/RHI/RHI/Api/RHI/RayTracingCapability.h
-verifiedAt: 788bf7aefd
+verifiedAt: 0ff6884be0
 ---
 
 Mowo uses hardware ray tracing to improve four real-time effects: reflections, ambient occlusion, sun shadows and the Global Illumination gather. MegaLights also traces its shadow rays against the same scene. Every one is optional: when the device has no ray query, or the ray-tracing scene is not ready, each falls back to its raster or screen-space version for that frame. A progressive path tracer uses the same scene as a reference.
 
-Ray tracing is **off for a new project**, like Unreal's **Support Hardware Ray Tracing**. Turn it on in **Project Settings > Rendering > Features > Ray Tracing** (`r.RayTracing.EnableForProject 1`). While it is off no tier and no `r.*` cvar below enables a ray-traced feature, no ray-tracing scene is built, no ray-tracing pipeline compiles, the path tracer view mode stays dark and DLSS Ray Reconstruction does not run. The LiDAR scanner is gameplay, not rendering, and still builds the scene it traces.
+Ray tracing is **off for a new project**, like Unreal's **Support Hardware Ray Tracing**. Turn it on in **Project Settings > Rendering > Features > Ray Tracing** (`r.RayTracing.EnableForProject 1`). While it is off no tier and no `r.*` cvar below enables a ray-traced feature, no ray-tracing scene is built, no ray-tracing pipeline compiles, the path tracer view mode stays dark. The LiDAR scanner is gameplay, not rendering, and still builds the scene it traces.
 
 ## Hardware requirements
 
@@ -36,17 +36,15 @@ With **Ray Tracing** on in Project Settings:
 
 | Feature | cvar | Replaces | On by default at |
 |---|---|---|---|
-| Ray-traced reflections | `r.RTReflections` | The world leg of screen-space reflections | Epic, Cinematic |
-| Ray-traced AO | `r.RTAO` | GTAO | Epic, Cinematic |
-| Hardware ray-traced GI gather | `r.GI.HWRTGather` | The distance-field trace of the screen-probe gather | Epic, Cinematic |
-| Ray-traced sun shadows | `r.RTShadows` | The cascade and virtual-map lookup in lighting | Cinematic |
-| Ray-traced local light shadows | `r.RTShadows.LocalLights` | The atlas shadow of the top four local lights | Epic, Cinematic |
-| MegaLights shadow rays | `r.MegaLights` | A screen-space depth march | Epic, Cinematic, when a ray scene exists |
-| Path-traced indirect light (ReSTIR GI) | `r.GI.ReSTIR` | The screen-probe gather, where the path tracer can run | Cinematic |
+| Ray-traced reflections | `r.RTReflections` | The world leg of screen-space reflections | Epic |
+| Ray-traced AO | `r.RTAO` | GTAO | Epic |
+| Hardware ray-traced GI gather | `r.GI.HWRTGather` | The distance-field trace of the screen-probe gather | Epic |
+| Ray-traced local light shadows | `r.RTShadows.LocalLights` | The atlas shadow of the top four local lights | Epic |
+| MegaLights shadow rays | `r.MegaLights` | A screen-space depth march | Epic, when a ray scene exists |
 
 Each cvar takes `-1` for the tier value and `0` or `1` to force the feature.
 
-ReSTIR GI traces one diffuse bounce per pixel through the scene structure and reuses those samples across neighbouring pixels and frames. It needs the Global Illumination project switch as well as Ray Tracing. A device without ray query or 64-bit shader integers runs the screen-probe gather instead, so the same tier works on every device.
+The hardware GI gather needs the Global Illumination project switch as well as Ray Tracing. A device without ray query runs the distance-field trace of the same screen-probe gather, so the same tier works on every device.
 
 ### Can this machine run it?
 
@@ -88,7 +86,7 @@ Ray-traced reflections share the screen-space reflections' inputs, output and de
 | cvar | Default | Meaning |
 |---|---|---|
 | `r.RTReflections.RoughnessCutoff` | tier | Rougher surfaces fall back to distance-field or environment reflections |
-| `r.RTReflections.HitLighting` | 1 | How a hit is shaded: 0 flat per-instance data, 1 the Global Illumination radiance cache with a near-hit blend |
+| `r.RTReflections.HitLighting` | 1 | How a hit is shaded: 0 flat per-instance data, 1 the Global Illumination surface cache, then the world probes, with a near-hit blend |
 | `r.RTReflections.Pipeline` | -1 | Trace through a ray-tracing pipeline with per-material hit shaders instead of inline ray query. -1 (auto) uses the pipeline wherever `r.RTReflections` and `r.Reflections.Continuation` are on and the device has ray-tracing pipelines (D3D12 and Vulkan); 0 forces the inline query, 1 forces the pipeline. Read once when the graph is built. |
 | `r.RTReflections.SecondBounce` | 1 | With the pipeline, a smooth metal hit traces one more reflection ray |
 | `r.RTReflections.HitShading` | 1 | With the pipeline, shade a hit from its real material, real lights and the Global Illumination caches (below); 0 keeps the earlier flat shading |
@@ -103,13 +101,13 @@ Through the pipeline path a reflected hit is shaded in three layers instead of a
 
 - **Material.** The texture's albedo is read at a mip chosen by a ray cone: the cone starts as the camera pixel's footprint, widens with the surface's roughness and curvature and with distance, and so a far brick wall reflects filtered instead of shimmering. The material's albedo, normal and metallic-roughness maps are sampled at the hit, each at its own mip: albedo times the material's base colour, roughness from the map's green channel and metalness from its blue, and the normal map applied in the frame built from the mesh's vertex tangents (a mesh without tangents keeps its vertex normal). Emission comes from the instance's record. Each distinct material takes up to three slots in the bindless texture table; `r.RT.HitTextures 0` skips them and shades from the flat colour and scalars instead.
 - **Direct light.** The sun and the two strongest local lights at the hit (by unshadowed contribution) each trace a shadow ray; every other local light streams through one weighted reservoir and costs one more ray in total, so a many-light scene costs the same per hit. Only lights that survived the view-frustum cull take part, IES profiles are honoured, and cookies and light functions are not sampled in a reflection.
-- **Indirect light.** A hit reads the same world caches the diffuse Global Illumination reads, so a reflection and the surface it shows agree about the bounce: the mesh-card surface cache first (one card per face, so the two sides of a thin wall never share a value), then the world radiance under it, with the sky's irradiance where neither reaches.
+- **Indirect light.** A hit reads the same world caches the diffuse Global Illumination reads, so a reflection and the surface it shows agree about the bounce: the mesh-card surface cache first (one card per face, so the two sides of a thin wall never share a value), then the world probes' radiance in the ray's direction, with the sky's irradiance where neither reaches.
 
 The inline path (Metal, D3D11, or `r.RTReflections.Pipeline 0`) keeps the earlier flat shading. With the checkerboard the untraced half is rebuilt in the reflection temporal pass from the reprojected history and the traced neighbours; it is off while DLSS Ray Reconstruction replaces the engine's denoisers.
 
 ## Ray-traced ambient occlusion
 
-Ray-traced AO runs in the AO slot in place of GTAO and writes the same target. It casts `r.RTAO.Rays` rays per pixel (2 at Epic, 3 at Cinematic) and accumulates them over about 25 frames on a still pixel (`r.RTAO.TemporalAlpha`, default 0.96). It falls back to GTAO when the ray-tracing scene is unavailable.
+Ray-traced AO runs in the AO slot in place of GTAO and writes the same target. It casts `r.RTAO.Rays` rays per pixel (2 at Epic) and accumulates them over about 25 frames on a still pixel (`r.RTAO.TemporalAlpha`, default 0.96). It falls back to GTAO when the ray-tracing scene is unavailable.
 
 GTAO marches the shared AO radius in screen space and ray-traced AO uses it as a world-space ray length, and both read it as metres. Ray-traced AO multiplies it by `r.RTAO.RadiusScale` (default 1, so the default 0.5 radius is a half-metre ray) and applies a gain (`r.RTAO.Calibration`, default 1.32). With both defaults, the scene keeps the same average darkening when a tier change swaps GTAO for ray-traced AO. `r.RTAO.Radius` sets the ray length directly and overrides the product. The rays, radius scale, calibration and history are also in **Project Settings > Engine > Global Illumination**, under **Ambient Occlusion**.
 
@@ -129,9 +127,9 @@ These are covered on their own pages:
 
 ## AMD FidelityFX denoiser
 
-On Direct3D 12 with `amd_fidelityfx_denoiser_dx12.dll` beside the executable, `r.RT.Denoiser 1` swaps the engine's temporal and spatial stages for AMD's FidelityFX Denoiser on four signals: reflections, ray-traced ambient occlusion, ray-traced sun shadows and diffuse Global Illumination. Every other device, and every signal on a frame the provider refuses, keeps the engine's own stage; DLSS Ray Reconstruction and MetalFX keep the frame when they denoise it. Each signal has its own denoiser context, because the SDK keeps the temporal history inside the context and the signals meet the frame at different points. A context that faults or cannot be created turns that signal back to the engine's filter until `r.RT.Denoiser` changes, and the log says so.
+On Direct3D 12 with `amd_fidelityfx_denoiser_dx12.dll` beside the executable, `r.RT.Denoiser 1` swaps the engine's temporal and spatial stages for AMD's FidelityFX Denoiser on four signals: reflections, ray-traced ambient occlusion, ray-traced sun shadows and diffuse Global Illumination. Every other device, and every signal on a frame the provider refuses, keeps the engine's own stage; MetalFX keeps the frame when it denoises it. Each signal has its own denoiser context, because the SDK keeps the temporal history inside the context and the signals meet the frame at different points. A context that faults or cannot be created turns that signal back to the engine's filter until `r.RT.Denoiser` changes, and the log says so.
 
-Every signal gets the same guides, converted from the engine's targets: signed linear depth, motion as previous minus current UV, an octahedral normal with roughness, and where the SDK asks for them the diffuse and specular albedo the DLSS Ray Reconstruction guides carry. The signals differ in what they hand over:
+Every signal gets the same guides, converted from the engine's targets: signed linear depth, motion as previous minus current UV, an octahedral normal with roughness, and where the SDK asks for them the diffuse and specular albedo guides. The signals differ in what they hand over:
 
 | Signal | Where it replaces the engine | What the denoiser reads | What the engine feeds it |
 |---|---|---|---|
@@ -142,19 +140,17 @@ Every signal gets the same guides, converted from the engine's targets: signed l
 
 Two inputs are stand-ins, because the engine's passes do not keep them. The sun trace averages several cone rays, so it has no blocker distance: an occluded draw reports 5 m, which sets the penumbra width the denoiser reconstructs (2 × distance × tan of half the sun's angle). The gathered diffuse light has no ray length either, and the denoiser reads 10 m for it. Both are constants in `SceneRendererRtProviders.cpp`. A signal's engine history restarts when the engine takes the signal back.
 
-The AMD neural radiance cache is not part of this. `r.GI.RadianceCache.Provider 1` puts it behind the Global Illumination world probe rays instead, where it trains on their hits and answers them (see Global Illumination).
-
 ## Turn on ray tracing for your project
 
 <Steps>
 <Step title="Turn on the project switch">
-**Project Settings > Rendering > Features > Ray Tracing**. It is saved in `Config/Engine.ini`; a project can also set `r.RayTracing.EnableForProject=1` under `[ConsoleVariables]` in `Config/DefaultEngine.ini`. Global Illumination's hardware gather also needs **Global Illumination** on.
+**Project Settings > Rendering > Features > Ray Tracing**. It is saved in `Config/Engine.yaml`; a project can also set `r.RayTracing.EnableForProject=1` under `ConsoleVariables` in `Config/DefaultEngine.yaml`. Global Illumination's hardware gather also needs **Global Illumination** on.
 </Step>
 <Step title="Use a backend with ray query">
 D3D12 or Vulkan on a capable GPU, or Metal. D3D11 has no ray tracing. See [Backends](/docs/rendering/backends/).
 </Step>
-<Step title="Choose Epic or Cinematic, or enable features one by one">
-Epic turns on ray-traced reflections, AO, local light shadows and the GI gather. Cinematic adds ray-traced sun shadows and path-traced indirect light (ReSTIR GI). On other tiers, set the individual cvars.
+<Step title="Choose Epic, or enable features one by one">
+Epic turns on ray-traced reflections, AO, local light shadows and the GI gather. Ray-traced sun shadows are opt-in with `r.RTShadows`. On other tiers, set the individual cvars.
 </Step>
 <Step title="Use the settings pages">
 **Project Settings > Rendering** has **Reflection Method** (screen space or ray traced). Players have **Reflection Method**, **Ray-Traced Scene** and **Ray-Traced Sun Shadows** rows in the **Graphics** settings.
@@ -168,7 +164,7 @@ Switch the viewport to the **Reflections** buffer view (`r.ViewMode 15`). Object
 
 ## Path tracer
 
-The path tracer is a progressive, physically based reference renderer. It accumulates samples across frames until the image converges, and it is what the real-time Global Illumination, reflections and shadows are checked against. It traces the same scene as the real-time features with a diffuse plus GGX specular BRDF, samples the material's albedo, normal and metallic-roughness maps at each hit (`r.PathTracer.Textures`), samples the sun and local lights directly, and reads the sky cubemap on a miss.
+The path tracer is a progressive, physically based reference renderer. It accumulates samples across frames until the image converges, and it is what the real-time Global Illumination, reflections and shadows are checked against. It traces the same scene as the real-time features with the same DefaultLit BRDF the real-time passes shade with (GGX, Smith-joint visibility, Schlick Fresnel with the multiple-scattering energy terms, through the lookup table's analytic fit) and the same physical light falloff, samples the material's albedo, normal and metallic-roughness maps at each hit (`r.PathTracer.Textures`), samples the sun and local lights directly, and reads the sky cubemap on a miss.
 
 ### Use it
 
@@ -202,7 +198,7 @@ Use **Project Settings > Engine > Path Tracer** or the cvars below.
 For a reference frame without the editor, render with a static camera and write a screenshot after N frames:
 
 ```powershell
-MowoGame.exe --project=MyGame.mproject --scene=Assets/Maps/MyMap.mmap --screenshot=out.png --screenshot-frame=96 --cvar=r.PathTracer.Enable=1
+MowoGame.exe --project=MyGame.mproject --scene=Assets/Maps/MyMap.scene --screenshot=out.png --screenshot-frame=96 --cvar=r.PathTracer.Enable=1
 ```
 
 This needs a `dev` or `debug` build, because a `release` build drops `--cvar=` and `--scene`.
@@ -222,4 +218,4 @@ This needs a `dev` or `debug` build, because a `release` build drops `--cvar=` a
 
 ## API reference
 
-- [SceneRenderer module](/docs/api/scenerenderer/): `SceneRenderer::Options`
+- [SceneRenderer module](/docs/api/scenerenderer/): `ISceneRenderer::Options`
