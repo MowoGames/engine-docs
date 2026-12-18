@@ -66,9 +66,9 @@ order: 2                       # sidebar order inside the section (index.mdx ord
 icon: Rocket                   # index.mdx only: Rocket, LayoutDashboard, Sun, Gamepad2, Workflow, PanelsTopLeft, Network, FolderInput, PackageCheck, Hammer, FlaskConical, Braces, Boxes, Layers, FileText
 status: partial                # optional: available, partial or in-development; shows a status badge under the title
 sources:                       # shown on the page: public headers, Engine/Config, Templates, Generated
-  - Engine/Source/Gameplay/Game/Api/Game/AActor.h
+  - Engine/Modules/Game/Include/AActor.h
 tracks:                        # not published: the implementation the claims come from
-  - Engine/Source/Gameplay/Game/Impl/Game/AActor.cpp
+  - Engine/Modules/Game/Source/AActor.cpp
 verifiedAt: 63a35e050          # required: the engine commit the page was last checked against
 ---
 ```
@@ -101,7 +101,7 @@ built from `##`/`###`.
 - `<Tabs>` with `<Tab label="Windows">…</Tab>` children, for platform-specific instructions.
 - `<CodeTabs>` wrapping several fenced blocks, each with `tab="C++"` in the fence meta.
 - `<Source symbol="AActor::BeginPlay" />` cites a symbol of the published API; the site resolves the file and line from `Generated/api`. Use the qualified name as the API reference shows it (`Type`, `Type::Member`, or a free function name). A symbol outside the published API is an error on a published page.
-- `<Source path="Engine/Source/Gameplay/Game/Api/Game/AActor.h" />` cites a file with no symbol to name. On a published page it must be something the installed build ships (see `sources`); an `Internal/` page may cite any file, and `path=` beside `symbol=` for a private symbol. Do not add `line=`: line numbers go stale with every edit.
+- `<Source path="Engine/Modules/Game/Include/AActor.h" />` cites a file with no symbol to name. On a published page it must be something the installed build ships (see `sources`); an `Internal/` page may cite any file, and `path=` beside `symbol=` for a private symbol. Do not add `line=`: line numbers go stale with every edit.
 - `<Fact id="engine.version" />` prints a value from `Generated/facts.json` so numbers never go stale. Paths are dotted: `engine.version`, `engine.versionShort`, `counts.consoleVariables`, `counts.publicTypes`, `features.length`, `templates.length`, `modules.length` (the API modules), `rhiBackends` (a list prints comma-separated).
 - `<Kbd>F5</Kbd>`, `<Status />` (renders "In development").
 - `<Screenshot id="editor-viewport-toolbar" alt="…" caption="…" />`. Every screenshot is a placeholder the team captures later, so put one wherever a reader would benefit from seeing the UI. Make `alt` a precise capture instruction: what window, what state, what is selected. `id` must be unique across the docs (kebab-case, prefixed with the section). Keep an existing id when the page still shows the same UI: ids key the capture queue.
