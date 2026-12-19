@@ -292,10 +292,20 @@ Frame generation is written for D3D12, Vulkan and Metal, but the paths have not 
 | Variable | Default | Meaning |
 |---|---|---|
 | `r.FrameGeneration` | 0 | 1 inserts generated frames between rendered ones. The swapchain is rebuilt when it changes. |
-| `r.FrameGeneration.Backend` | 0 | 0 auto (prefer DLSS-G, then FSR3), 1 FSR3, 2 DLSS-G. The retired 3 (XeSS-FG) reads as auto. |
-| `r.FrameGeneration.Multiplier` | 2 | Presented frames per rendered frame, 2 to 6, clamped to what the backend reports |
+| `r.FrameGeneration.Backend` | 0 | 0 auto (prefer DLSS-G, then FSR3), 1 FSR3, 2 DLSS-G. A retired backend value reads as auto. |
+| `r.FrameGeneration.Multiplier` | 2 | Requested presented frames per rendered frame, 2 to 6. The requested value is saved across backend switches; the effective multiplier is clamped to the live backend's ceiling and the clamp is reported in the log and in the settings notice |
 | `r.FrameGeneration.Dynamic` | 0 | Let DLSS-G vary the multiplier to hold `r.FrameGeneration.TargetFps` |
 | `r.FrameGeneration.AutoHold` | 1 | Under VSync, hold generation off while the game already renders at the display refresh |
+
+**Multiplier capability matrix.** The requested multiplier is the user's preference and is never rewritten to the ceiling. Each backend publishes what it can generate on this GPU, and both Project Settings and the player's Graphics screen list every value 2×–6× with the unavailable ones marked with the reason:
+
+| Backend | Maximum | Supported multipliers | Dynamic |
+|---|---|---|---|
+| FSR3 | 2× | 2× (one generated frame per rendered frame) | no |
+| MetalFX | 2× | 2× (one generated frame per rendered frame) | no |
+| DLSS-G | runtime ceiling: 2× until the runtime answers, 4× on DLSS 4 GPUs, 6× on DLSS 4.5 GPUs | 2× up to the published ceiling | when the driver reports it |
+
+When a saved request exceeds the live backend's ceiling (for example 4× saved, then FSR3 selected), the effective multiplier is the ceiling (2×), one `[FrameGen] ... requested 4x is clamped to effective 2x` line is logged per change, and the UI shows `requested 4×, effective 2×` rather than 4× as if it worked. Switching back to a backend with a higher ceiling restores the saved request without touching it.
 
 Frame generation interpolates only the picture. When the frame has cinematic bars, a game states their aspect ratio with `ISceneRenderer::SetLetterboxAspect` (0, the default, means no bars). FSR3 frame generation and DLSS-G then generate inside the picture and leave the bars as they are, so motion is not warped across them. The MetalFX frame interpolator still uses the whole frame. The engine itself draws no bars, so nothing sets the aspect unless your game does.
 
@@ -314,11 +324,11 @@ Frame generation also falls back to the plain swapchain, with the reason in the 
 
 DLSS-G only generates frames for the window the operating system has in the foreground: while the game window is in the background Streamline logs "DLSS-G disabled: window not focused" and every frame is presented once, with no error. A test or capture run has to take the foreground first (the engine's frame-generation rows do, and read the generated frames from `FrameGeneration::GetPresentCount`: on an RTX 5070 30 rendered frames present 59 on Vulkan). Any other reason Streamline refuses to generate (resolution too low, Reflex off, an unsupported HDR format, rejected camera constants) is logged once as `[Streamline] DLSS-G is not generating frames, status ...` with the cause. Streamline's own warnings and errors reach the log; set `MOWO_STREAMLINE_VERBOSE=1` in the environment to also log its info messages.
 
-Frame generation is a project switch, off for a new project: turn on **Project Settings > Rendering > Features > Frame Generation** (`r.FrameGeneration.EnableForProject 1`) first, or `r.FrameGeneration` is ignored and the player's settings screen leaves the rows out. It engages only while the game owns the presented swapchain. The editor never enables it, because its viewport is a texture inside the editor UI. Set it per project on **Project Settings > Engine > Frame Generation**; players get **Frame Generation**, **Backend**, **Multiplier** and **Dynamic Frame Generation** rows that list only what their GPU reports.
+Frame generation is a project switch, off for a new project: turn on **Project Settings > Rendering > Features > Frame Generation** (`r.FrameGeneration.EnableForProject 1`) first, or `r.FrameGeneration` is ignored and the player's settings screen leaves the rows out. It engages only while the game owns the presented swapchain. The editor never enables it, because its viewport is a texture inside the editor UI. Set it per project on **Project Settings > Engine > Frame Generation**; players get **Frame Generation**, **Backend**, **Multiplier** and **Dynamic Frame Generation** rows that use the same per-backend capability query, keep the requested multiplier across backend switches, and show requested vs effective when the backend clamps it. The backend/multiplier change is logged once with the live backend, requested/effective multiplier and published ceiling; a custom host must record its game UI through the player host's `FFrameGenUiHost` contract (or call `FrameGeneration::SetUiImage` itself) or the HUD is absent on HUD-less generated frames.
 
 ## Low latency
 
-`r.LowLatency` reduces input latency with whichever vendor runtime the GPU runs: `0` off, `1` on, `2` on plus boost. `r.LowLatency.Backend` picks one: `0` auto, `1` NVIDIA Reflex, `2` AMD Anti-Lag 2. An unsupported pick, and the retired `3` (Intel XeLL), fall back to auto.
+`r.LowLatency` reduces input latency with whichever vendor runtime the GPU runs: `0` off, `1` on, `2` on plus boost. `r.LowLatency.Backend` picks one: `0` auto, `1` NVIDIA Reflex, `2` AMD Anti-Lag 2. An unsupported pick, and the retired `3` value, fall back to auto.
 
 | Runtime | Backends |
 |---|---|
