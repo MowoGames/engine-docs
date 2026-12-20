@@ -6,7 +6,7 @@ order: 18
 sources:
   - Engine/Modules/SceneRenderer/Include/RenderPassExtension.h
   - Engine/Modules/SceneRenderer/Include/ISceneRenderer.h
-verifiedAt: 37c95f4067
+verifiedAt: fc7c435935
 ---
 
 A game module or Feature can add GPU work at a fixed place in the frame without changing `SceneRenderer`. You register a pass at an insertion point, say which scene textures it reads and writes, and record it with the `Renderer::` API. The renderer adds it to its frame graph, so the barriers before and after your pass are handled for you.
@@ -89,7 +89,7 @@ void UnregisterLetterbox() {
 }
 ```
 
-Call the register function from your module's startup and the unregister function from its shutdown. The `MowoSandbox` game-module template does exactly this ().
+Call the register function from your module's startup and the unregister function from its shutdown. A game module does this too; `Templates/TP_Horror/Modules/TP_Horror` is one to read.
 
 ### What the pass body gets
 
@@ -112,6 +112,39 @@ Registration is thread-safe. Each registration bumps a generation number; the re
 ## Module lifetime
 
 Every entry remembers the module that registered it. When that module unloads, the engine drains the rendering thread and removes its passes, clearing each body while the module is still mapped, so no graph calls into freed code. This is a safety net: still call `Unregister` in your module's shutdown, and destroy your pipelines only after the GPU has finished with them, as the example does with `Renderer::WaitIdle()`. `Renderer::WaitIdleFor(milliseconds)` is the same wait with a deadline: it returns false when the GPU is still busy, and then nothing it may read can be freed yet.
+
+## Draw a point cloud
+
+<Source symbol="FScenePointSplat" /> is a second ready-made body. It projects a list of world-space points (<Source symbol="FScenePoint" />: a position and an RGBA8 colour, 16 bytes each) and writes each one as a small square into a scene texture. Before it writes, it tests the point against `SceneDepth`, so a point behind closer geometry stays hidden. It suits a scanner, a LiDAR view or survey markers. It writes premultiplied colour (RGB times alpha) over what is there and never reads the target back, so a low alpha draws a dim point, not a translucent one.
+
+Declare `SceneDepth` as `ShaderRead` and the target as `UnorderedAccess`. Register at `AfterTonemap` with `PostTonemapColor` as the target, so the points stay out of temporal anti-aliasing, bloom and the exposure histogram, which would smear or dim a sparse cloud:
+
+```cpp title="PointCloudExtension.cpp"
+static std::unique_ptr<Mowo::FScenePointSplat> s_Splat;
+static std::vector<Mowo::FScenePoint> s_Points; // filled by your game code, guarded by your own lock
+
+void RegisterPointCloud() {
+	Mowo::FRenderPassExtensionDesc desc;
+	desc.Name = "PointCloud";
+	desc.Point = Mowo::ERenderPassPoint::AfterTonemap;
+	desc.Reads = { { Mowo::ESceneTexture::SceneDepth, Mowo::ESceneTextureAccess::ShaderRead } };
+	desc.Writes = { { Mowo::ESceneTexture::PostTonemapColor, Mowo::ESceneTextureAccess::UnorderedAccess } };
+	desc.Execute = [](const Mowo::FRenderPassContext& ctx) {
+		if (!s_Splat) {
+			s_Splat = std::make_unique<Mowo::FScenePointSplat>();
+		}
+
+		Mowo::FScenePointSplatParams params;
+		params.SizePx = 3;
+		s_Splat->Splat(ctx, Mowo::ESceneTexture::PostTonemapColor, s_Points.data(), static_cast<uint32_t>(s_Points.size()), params);
+	};
+	s_PointCloudHandle = Mowo::FRenderPassExtensions::Register(std::move(desc));
+}
+```
+
+`SizePx` is the edge of each square in output pixels. `RelativeDepthSlack` is how far behind the depth buffer a point may sit and still draw; it keeps points from flickering on the surface they were taken from. `Intensity` scales every colour. Call `Splat` at most once per frame for each instance: it uploads the points into a ring of three buffers, so the GPU can still be reading the frames before.
+
+`Revision` saves the upload when the list has not changed. Leave it at `0` and every call copies the points to the GPU. Give it a number that you change whenever you rebuild the list, and a call whose revision and point count match an earlier upload draws from the buffer that already holds them. A cloud of hundreds of thousands of points that you rebuild 30 times a second but draw at 144 Hz or more then crosses the bus 30 times a second, not once per frame. Free the instance in your module's shutdown, the same way as the fill above.
 
 ## Drawing through the scene renderer
 
@@ -150,4 +183,4 @@ If your effect is a fullscreen look driven by the scene color and a few paramete
 
 ## API reference
 
-- [SceneRenderer module](/docs/api/scenerenderer/): `FRenderPassExtensions`, `FRenderPassExtensionDesc`, `FRenderPassContext`, `FSceneTextureFill`, `ISceneRenderer`
+- [SceneRenderer module](/docs/api/scenerenderer/): `FRenderPassExtensions`, `FRenderPassExtensionDesc`, `FRenderPassContext`, `FSceneTextureFill`, `FScenePointSplat`, `ISceneRenderer`
