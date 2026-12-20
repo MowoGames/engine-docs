@@ -6,7 +6,7 @@ order: 10
 icon: PackageCheck
 sources:
   - Engine/Modules/Core/Include/FPaths.h
-verifiedAt: 0c8a4b9471
+verifiedAt: 4587b98f0a
 ---
 
 A package is the folder a player downloads and runs. It holds the game, its cooked content and every runtime file it needs, and nothing else: no editor, no engine sources, no developer tools. One command, `mbt package`, produces it from your project.
@@ -25,7 +25,7 @@ This page explains what that command does and what ends up in the folder. The ot
 | Compile shaders | Compiles the engine's HLSL for the target platform's graphics APIs, plus the compiled material graphs in your `Assets/`. `--skip-shaders` reuses the build tree's `Shaders.mpf`. |
 | Cook content | Runs the asset-validation gate, then cooks `Assets/` and the enabled Features' content into archives, writes the asset registry from what was cooked (it fails the package when it cannot), and packs the baked reflection probes. See [Content pipeline](/docs/content-pipeline/). |
 | Stage runtime | Copies the host executable, the modules and vendor libraries its dependency closure needs, the enabled Features, the engine content and the committed PSO cache. Writes the project's content keys into the staged host. |
-| Finalize | Copies the project manifest and the cooked asset registry, stages the allowlisted config files, bundles the Visual C++ runtime and, for a monolithic build, checks the host's import table. |
+| Finalize | Copies the project manifest and the cooked asset registry, stages the allowlisted config files, bundles the Visual C++ runtime into `Runtime/Bin` and, for a monolithic build, checks the host's import table. |
 | Distributables | Writes `BuildInfo.yaml`, folds loose files into paks, builds the launcher, stamps version info and the icon, optionally wraps for Steam DRM, code-signs, signs modules, uploads symbols, writes the license notices and the file manifest, then builds the zip and the installer. |
 
 A hard error in any step fails the run: a missing host executable, a cook that fails, a missing content key for a `release` package, a staged vendor library that comes from an `Engine/ThirdParty` folder with no entry in the license notices. Optional tools do the opposite. When `signtool`, WiX, `steamcmd` or `sentry-cli` is missing, that part is skipped with a log line and the package still completes.
@@ -54,32 +54,31 @@ No product executable carries test code, so a release build cannot report on its
 
 The package lands in `Build/Packaged/<Product>/` under your game project, unless the project's `Config/Packaging.yaml` sets another `outputDir` or you pass `-o`. `<Product>` is the manifest's `build.outputName`, then the manifest's file name; `--name` overrides both.
 
-The output folder is deleted at the start of each run, but only when it already looks like a package (it has a `<Product>.Data` folder, or a folder of the older layout: `Binaries/`, `Content/Paks/`, `Data/` or a `Game.mproject`). A non-empty folder that does not look like one stops the run instead, so `-o` cannot delete an unrelated directory.
+The output folder is deleted at the start of each run, but only when it already looks like a package (it has a `Runtime` folder, or a folder of the older layout: `Binaries/`, `Content/Paks/`, `Data/` or a `Game.mproject`). A non-empty folder that does not look like one stops the run instead, so `-o` cannot delete an unrelated directory.
 
-A Windows game package, the default monolithic build, looks like this:
+A Windows game package looks like this, monolithic or modular:
 
 ```text
 Build/Packaged/
 ├── MyGame/                                the package: this is what ships
-│   ├── MyGame.exe                         the game host (icon + version info)
-│   ├── vcruntime140.dll, ...              app-local Visual C++ runtime
-│   ├── MyGame.Data/
-│   │   ├── Binaries/                      crash reporter, vendor libraries, D3D12/, Upscalers/
-│   │   ├── Packs/                         the game's archives, one opaque UUID-named .mpf each
-│   │   ├── Config.mpf                    the project's config layers, signed
-│   │   ├── PsoCache.mbd                  bundled pipeline cache
+│   ├── MyGame.exe                         thin launcher (icon + version info): starts the game and returns its exit code
+│   ├── Runtime/
+│   │   ├── Bin/                           MyGame.exe (the game, same icon), MyGameCrashReporter.exe, the app-local Visual C++ runtime (vcruntime140.dll, ...), vendor libraries, D3D12/, Upscalers/
+│   │   ├── Packs/                         the game's archives, one .mpf each, named for what it holds (Engine.mpf, Base.mpf)
+│   │   ├── Config.mpf                     the project's config layers, signed
+│   │   ├── PsoCache.mbd                   bundled pipeline cache
 │   │   └── Manifest.yaml                  every file in this folder with its sha256, signed
 │   └── Legal/ThirdPartyNotices.txt        license texts of the bundled libraries
 ├── installscript.vdf                      Steam install script for the VC++ redist (not shipped in the package)
 ├── _CommonRedist/vcredist/2022/           VC_redist.x64.exe fallback (store uploads only)
 ├── MyGame-1.0.0-release.zip               distributable zip
 ├── MyGame-chunks.yaml                     content report (not shipped)
-├── MyGame-paks.yaml                       opaque pak name to logical name (not shipped)
+├── MyGame-paks.yaml                       pak file name to logical name (not shipped)
 ├── MyGame-Manifest.txt                    sha256 + size of every shipped file (not shipped)
 └── MyGame-symbols/<buildId>/              archived symbols (not shipped)
 ```
 
-A modular package (`--modular`) keeps a thin launcher `MyGame.exe` at the root and puts the real host and the `MowoEngine.*.dll` modules in `MyGame.Data/Binaries/`. A macOS game package is one `MyGame.app`: the game in `Contents/MacOS`, its libraries in `Contents/Frameworks`, the crash reporter in `Contents/Helpers` and `MyGame.Data/` in `Contents/Resources` ([macOS signing and notarization](/docs/shipping/macos-signing-and-notarization/)). The Steam script and `_CommonRedist/` sit beside the package, because only the store needs them: the Steam and Mowo uploads add them to the depot.
+The root holds only the launcher, `Runtime/` and `Legal/` (the licenses stay where a player can see them), the layout of an Unreal Engine game: `Game.exe` at the root starts the real executable under the engine folder. A modular package (`--modular`) is the same with the `MowoEngine.*.dll` modules in `Runtime/Bin/` too. A macOS game package is one `MyGame.app`: the game in `Contents/MacOS`, its libraries in `Contents/Frameworks`, the crash reporter in `Contents/Helpers` and `Runtime/` in `Contents/Resources` ([macOS signing and notarization](/docs/shipping/macos-signing-and-notarization/)). The Steam script and `_CommonRedist/` sit beside the package, because only the store needs them: the Steam and Mowo uploads add them to the depot.
 
 `Config.mpf` holds the project's `Default*.yaml` layers and the target platform's folder, the engine's `Base*.yaml` layers, and the `Base*.yaml` and `Default*.yaml` layers of every shipped Feature. Editor INIs, `*Crypto.yaml` and `*Protection.yaml` never ship. A release or profile package also leaves out the config layers only development tools read: the engine's perf-trend rules, bench scenes and coverage exceptions, and any layer, yours or a Feature's, whose leading comments carry the line `; mowo-stage: dev-only` before its first section. Debug and dev packages keep them.
 
@@ -98,11 +97,9 @@ The packager defines every packaged path in one place, so the paths above hold f
 
 `Game.mproject`, `BuildInfo.yaml`, the asset registry and the list of shipped Features do not sit loose at the root. They travel inside the engine pak, which the player reads before any file system is mounted.
 
-### Why the paks have opaque names
+### How the paks are named
 
-Every archive in `Packs/` has a stable UUID file name, such as `3f2a9c1e-7d44-5a52-9b0e-4f0c1a2d3e01.mpf`, derived from the product name and what the archive holds. A player browsing the install folder never sees a name like `Base.Textures.mpf`. The name is cosmetic, not secrecy: the descriptor inside each archive still says what it is. What the runtime needs to know (kind, mount point, mount order) travels inside the archive as a reserved descriptor entry, and nothing mounts by file name. The same product always gets the same names, so a launcher diffing two versions sees the same files.
-
-The readable names, `Engine`, `Shaders.Vulkan` (one pak per graphics API), `Base.Textures` (or `Chunk.<Name>` for a named chunk), `DerivedData`, `Patch.<version>` and `Dlc.<Name>`, stay in the build tool. `mbt package` writes `<Product>-paks.yaml` beside the package, mapping each opaque file name to its readable one, and the chunk report lists both. Neither ships.
+Every archive in `Packs/` is named for what it holds: `Engine.mpf`, `Shaders.Vulkan.mpf` (one pak per graphics API), `Base.Textures.mpf` (or `Chunk.<Name>.mpf` for a named chunk), `DerivedData.mpf`, `Patch.<version>.mpf` and `Dlc.<Name>.mpf`. What the runtime needs to know (kind, mount point, mount order) travels inside the archive as a reserved descriptor entry, and nothing mounts by file name. The same names come out of every build, so a launcher diffing two versions sees the same files. If two chunks or DLC names would sanitize to the same file name, `mbt package` fails and names both. `mbt package` also writes `<Product>-paks.yaml` beside the package, mapping each file name to its logical name; it does not ship.
 
 Without a `Config/Chunks.yaml`, content splits by category: data, maps, textures, meshes and audio. Every pak mounts, so the split does not speed up loading. It keeps patches small: changing one texture rewrites only the textures pak. See [Patches, chunks and DLC](/docs/shipping/patches-and-dlc/).
 
@@ -122,7 +119,7 @@ A few things ship only when your project asks for them:
 |---|---|
 | `platform.steamEnabled` is `true` in the `.mproject` | Steam runtime libraries |
 | `platform.discordEnabled` is `true` | Discord runtime library |
-| `graphics.upscalers` is `true` or a non-empty list | DLSS and FSR runtimes, in `<Product>.Data/Binaries/Upscalers/` |
+| `graphics.upscalers` is `true` or a non-empty list | DLSS and FSR runtimes, in `Runtime/Bin/Upscalers/` |
 | The Feature is enabled in `Config/Features.yaml`, or on by default and not switched off | That Feature's module |
 
 From the project's `Config/` folder, `Engine.yaml`, `Input.yaml` and `Redirects.yaml` ship, plus the `Default*.yaml` layers and the target platform's folder; editor INIs and `DefaultCrypto.yaml` stay behind.
