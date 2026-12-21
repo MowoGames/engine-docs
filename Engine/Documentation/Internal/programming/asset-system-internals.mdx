@@ -1,0 +1,120 @@
+---
+title: Asset system internals
+description: How asset managers cache, evict and load assets, how the registry learns a project's contents, how upload budgets steady a frame, and how a cook builds it.
+order: 8
+sources:
+  - Engine/Modules/AssetSystem/Include/AssetManager.h
+  - Engine/Modules/AssetSystem/Include/RuntimeAssetManager.h
+  - Engine/Modules/AssetSystem/Include/EditorAssetManager.h
+  - Engine/Modules/AssetSystem/Include/AssetRegistry.h
+  - Engine/Modules/AssetSystem/Include/AssetPackageIndex.h
+  - Engine/Modules/AssetSystem/Include/CookedAssetRegistry.h
+  - Engine/Modules/AssetSystem/Include/AssetHandle.h
+  - Engine/Modules/AssetSystem/Include/AssetLoadHandle.h
+  - Engine/Modules/AssetSystem/Include/AssetSerializer.h
+  - Engine/Modules/AssetSystem/Include/AssetUploadBudget.h
+  - Engine/Modules/AssetSystem/Include/FrameWorkBudget.h
+verifiedAt: 0ff6884be0
+---
+
+AssetSystem is the module in the Gameplay tier that owns assets, the registry, importers and the project manager. This page explains how it works inside: the managers, the registry, the load pipeline and its budgets, and the cooked registry a package ships. Using assets from game code is in [Files and the VFS](/docs/programming/filesystem-and-vfs/) and [Data assets](/docs/programming/data-assets/); for writing a new asset type, [How to: add a custom asset type](/docs/programming/how-to-custom-asset-type/).
+
+## Three managers, one contract
+
+`AssetManager` is the base: a UUID-keyed cache with retrieval, an eviction tick and an upload budget. It has two subclasses.
+
+- **`EditorAssetManager`** scans directories, imports source files, writes `.meta` sidecars and maintains the registry. It reimports an asset in place when its source changes: every existing `Ref` or `AssetHandle` keeps pointing at the same object, which re-loads its CPU data and rebuilds its GPU resources.
+- **`RuntimeAssetManager`** is the shipping counterpart. Archives mount through the VFS with no bypass, and assets load through the **same `AssetSerializer` registry** the editor uses, so a type needs one serializer, not two.
+
+`AssetManager::Update` runs once a frame for the eviction tick; a subclass that does its own per-frame work (GPU uploads) calls the base. The singleton accessor is out of line on purpose: an inline accessor reached from another module across the DLL boundary produces a dllimport mismatch on the static storage.
+
+## The cache and eviction
+
+The default `EvictionStrategy::LRU_Budget` evicts the oldest **unreferenced** entry when over budget. A process that streams levels for hours must not keep every asset it ever touched, and the sweep takes only unpinned entries that nobody else holds, so nothing live is pulled out from under a user. An entry touched within `kEvictionGraceFrames` (120) or estimated at 0 bytes is skipped too: a load that has just landed holds only the cache's reference until its consumer takes it, and evicting it there only reloads it. Over budget with every entry in use, that loop evicted and reloaded the same assets every frame. `Manual` evicts only on an explicit `UnloadAsset`.
+
+The budget follows `asset.MemoryBudgetMB` whenever that cvar changes (0 keeps the current one, the manager's own 4 GB); `FQualityAutoTier::ResolveDeviceBudgets` claims it from the device's VRAM at startup. A direct `SetMemoryBudget` stands until the cvar next moves. An entry's size is captured when it is cached, which for a mesh is before its GPU buffers exist, so it would count 0 for the rest of its life; `EvictionTick` re-reads the estimates every few frames on its own, and a caller that needs the number now asks for a refresh.
+
+`AssetHandle<T>` wraps a `Ref<T>` with three states: empty, pending (it has a UUID and the asset is not resolved) and ready. A handle can be created from an id before anything loads.
+
+## The registry reads summaries, not payloads
+
+`AssetRegistry` holds an entry per asset: id, type, path, a change stamp (FNV-1a 64 of the source file's bytes plus its mtime at import; a cheap mtime mismatch triggers a hash recompute, and only a hash mismatch means a genuine reimport), the dependencies, and the class and tags the package declares.
+
+The cost model is the point. Opening a project must not parse every file:
+
+- The registry persists as an index file, saved debounced: `EditorAssetManager::Update` arms a save `asset.RegistrySaveDelaySeconds` out when the registry holds changes its index does not (`HasUnsavedChanges`) and none is armed or running.
+- The startup reconcile stats each sidecar first and, when it and the source are both unchanged, never opens it. Parsing every `.meta` of a ten-thousand-asset project on every launch is what the cached registry avoids.
+- An asset package's **summary** (class, id, imports, tags) is read without loading the payload or the bulk (`AssetPackageIndex`), so indexing a project of large meshes costs a header read per file. The summary is recognised by its first bytes: the binary `MPKG` magic, an `.mbd` document (`MBD1`), or a text document whose first node is `Package`; the probe reads at most 512 bytes. A binary package is indexed from its header and summary prefix only (the header names where the summary ends), never the bulk behind it, and `IndexFiles` parses each package once: its first pass registers every id from the summaries it kept, its second resolves the edges from those same summaries, and only a text package is read again for the references its payload carries. A file that does not lead with a summary (an older text asset, a config) is skipped. An actor file of a One-File-Per-Actor level is a package but belongs to its level's entry, not an asset of its own.
+- File facts the Size Map and the Asset Audit ask for (size, a cooked texture's resident cost from its header, modified time) are measured once and kept beside the entry (`FAssetFileSummary`, `AssetRegistry::FindFileSummary` / `StoreFileSummary`), stamped with the entry's recorded mtime and path. Re-registering an entry with a new mtime, a move or an unregister drops the stamp's match, so only the first query after a change touches the disk; an entry with no recorded mtime is never trusted and is measured each time. The cache is in memory and not part of the index file.
+- A package's imports become the dependency edges. An import with no id resolves through the registry by path; one the registry does not know yet is skipped rather than invented.
+
+**Soft versus hard edges.** `softDependencies` is a subset of `dependencies`: the referencing asset loads fine without it, because the reference is a path string a component resolves later (a `MOWO_ASSET_REF`) rather than a UUID the asset's own loader pulls in. It is a subset so every caller that walks `dependencies` still sees every edge; splitting the list would have quietly narrowed delete-safety, which is the one query that must stay conservative. A registry written before the field loads with it empty, every edge hard, the safe reading of unknown.
+
+An imported asset also records where it came from. `EditorAssetManager` reports its state against the artist's original file (not the copy under `Assets/`): no original named, present and changed since import, or named but unreachable from this machine, which says nothing about freshness and must not be badged as an error on every machine but the importer's.
+
+## Async loading
+
+`RuntimeAssetManager::LoadAssetAsync` runs the CPU phase on a `StreamingIOQueue` completion thread at the requested priority; the callback fires on the **main thread** in the next `Update`, after the GPU phase. An already cached asset also calls back from the next `Update`, so callers see one threading story.
+
+`RequestAsyncLoad` is the handle-based form (UE's `FStreamableManager::RequestAsyncLoad`):
+
+- Duplicate requests for one asset share a single load however many handles ask.
+- With `LoadDependencies`, the registry's **hard** dependencies are requested too and the handle completes when all have landed; soft references are left alone.
+- `OnComplete` callbacks run from `Update`, never inside the requesting call, even when everything is cached or the id list is empty, so a caller can register a callback after the request without racing it.
+- The reads of the whole closure reach the IO queue as one batch.
+- A load shared by several waiters runs at the **most urgent** priority anyone asked for; lowering one handle never slows a load somebody else needs sooner. `Cancel()` completes the handle (`WasCancelled()` is true) and releases it; loads in flight finish for other waiters. A combined handle completes when every part does, and a cancelled part fails the ids only it was waiting for.
+
+Handle state is main-thread only.
+
+The editor's loader adds a priority band: a scene the user is looking at waits on `High`, a thumbnail or background folder import on `Low`, and a reimport of something just saved goes ahead of all three. Camera-driven scoring orders progressive texture refinement.
+
+## How a model's textures are prepared
+
+`ModelResource.cpp` prepares every texture a model names before any GPU object exists (`PrefetchModelTextures`). A warm texture is answered from the DDC stamp. A cold one is a short decode job (file bytes in, RGBA out, source hash), then `StartCompressedMips` builds the whole mip chain with the exact 2:1 box filter (`MtexBuilder::BoxHalveRows`, byte to byte, no float image of the level) and releases the decoded image. Each level is then one small job that makes the encode input (the roughness-variance fold or the alpha-coverage scale, when the texture has one) and cuts the level into block-row slices of `asset.TextureEncodeSliceBlocks` blocks. A slice calls `FBlockCompression::Compress` on its rows, which is per-block, so any slice size and any order write the bytes of one serial pass; the last slice of the last level assembles the DDC blob and runs the caller's `done` callback on whichever worker finished it.
+
+In the editor, with a device and `tex.GpuEncode` on, a level of `tex.GpuEncodeMinBlocks` blocks or more is one job that calls `FGpuTextureEncoder::Encode` instead of CPU slices. The encoder (`Renderer/GpuTextureEncoder.h`, shader `Texture/GpuTextureEncode.comp.hlsl`) uploads the padded level, runs BC1/BC3/BC4/BC5 through the speed-tier encoders of `BlockCompress.hlsli` and BC7 as a mode 6 fit (principal axis, then least-squares endpoint refinement), in `tex.GpuEncodeDispatchBlocks`-block `DispatchImmediate` calls, and reads the blocks back once. Each dispatch is submitted and waited on by the job's worker, never the render thread, and one level encodes at a time (shared buffers, freed by `ReleaseBuffers` at the end of the prefetch). A failed or throwing GPU encode re-encodes that level on the CPU. The bytes are near the CPU fast encoder's, so a chain it wrote is cached under its own key (`gpu1` in the variant); a lookup tries both spellings, so toggling the cvar never re-encodes. `gpu-texture-encoder-test` holds the PSNR margin per format on D3D12 and Vulkan.
+
+The stamp lookup also covers a roughness texture that folds a normal map's variance into its mips: its stamp key mixes both files' stamps and records `kStampVariance`, so the next open finds the chain without reading or decoding either file (before this, every such texture decoded on every open, about two dozen jobs over 100 ms on Sponza).
+
+The editor's loader thread opens `ModelResource::FStreamTexturesScope` around `ImportAssetCPU`, and a model loaded under it does not wait for its cold textures (`asset.StreamModelTextures`). `PrefetchModelTextures` hands the compile to a per-model `FModelTextureWorker` and returns; every slot binds a placeholder (the decoded small mip when a level is cheap, else the stamp's average colour, else a neutral texel) and the model finishes its GPU build. The worker posts a placeholder event and then a final event per texture; `MeshAsset::RefineGPU` calls `ModelResource::PumpTextureStream` each frame, which uploads finished textures inside a short budget and rebinds `Material::Set*Tex` (bumping the material's texture version; the replaced texture goes through the deferred-delete queue, so a frame in flight never reads freed memory). A payload is freed as soon as its upload is recorded. Every caller that does not open the scope (synchronous loads, tests, the player, cook) waits for the compile inside `CreateGPUResources` and sees finished textures. The count of textures still compiling feeds the status bar's **Compiling textures (N)** chip and the `TextureStream` log lines.
+
+Textures decoded and encoding at once are capped process-wide at `asset.TexturePrepareInFlight` (default a quarter of the workers, 2 to 6), not per model: three models loading together each used to keep eight 4K chains alive. A compile whose finished chains wait for the main thread past `asset.TextureStreamQueuedMB` parks its next start until the game thread takes the backlog. `ModelResource::SetTextureStreamHold` lets a test hold the compile to look at the placeholder state.
+
+No job waits on another, so no job is longer than a slice (or the decode, which cannot be cut). The prefetch keeps `asset.TexturePrepareInFlight` textures going: each finished texture launches the next, which bounds the decoded images and chains in memory to the pool rather than to the texture count. The caller waits on one counter, and `WaitForCounter` runs jobs while it waits. `asset.TextureEncodeSliceBlocks` below 4096 keeps each slice under the encoder's own thread fan-out threshold, so a slice never takes helper threads from `FBuildThreadBudget`.
+
+Callers that must not fan out (the embedded-texture `ParallelFor`) pass `allowParallelEncode = false` and the same slices run inline, which is also how the equality test compares sliced and unsliced output.
+
+The import loader threads mark themselves background class and hold an `FBackgroundWorkSlot` per import, so their CPU counts against `job.BackgroundWorkerReserve` like a `Low` job. The project-open sidecar parse runs as `Low` jobs too.
+
+## Budgets that keep a frame steady
+
+A burst of finished background work must not land in one frame. These budgets spread it:
+
+| Budget | Variable | Default | What it caps |
+| --- | --- | --- | --- |
+| Upload count | `asset.UploadsPerFrame` | 8 | GPU asset uploads (`CreateGPU`) drained per frame; 0 or less is unbounded |
+| Upload bytes | `asset.UploadMBPerFrame` | 32 | Megabytes of whole-asset uploads per frame, on top of the count. The first upload of a frame is always admitted, so an asset larger than the whole budget still lands, alone on a frame of its own |
+| Finish time | `asset.FinishBudgetMs` | 4.0 | Milliseconds the game thread spends applying finished background work; every drain loop applies at least one item before it asks `Exhausted()`, so the queue always makes progress |
+| Pending data | `asset.MaxPendingUploadMB` | 1024 | Parsed-but-not-uploaded data the editor's async import may hold; past it a loader takes only what the viewport needs |
+| VRAM | `asset.VramAdmitPercent` | 90 | Percent of the driver's local VRAM budget past which only refines in view start |
+| GPU work units | `asset.GpuWorkPerFrame` | 24 | Submesh meshes and materials one asset's budgeted upload builds per frame; the editor reads `editor.AsyncImportGpuWorkPerFrame` for the same limit |
+
+The asset drains are one of several streamers that upload in a frame, so the default `FAssetUploadBudget` also asks the renderer's `FGpuUploadQueue`: what they all spend shares `r.GpuUpload.BudgetMBPerFrame`, and an asset waits a frame when textures and geometry pages took the frame's shared bytes. The byte budget exists because a 4K BC7 mip chain and a 12-vertex prop used to cost the same single slot of the count, so a burst of big assets landed in one frame regardless of size. The finish-time slice exists because opening a large project completes hundreds of builds in bursts, and applying them all in one frame stalled the editor for seconds. `asset.TextureTailFirstSize` (256) sets the coarse tail a large block-compressed texture uploads first, before the full levels refine in.
+
+Refines rank by the camera's score for the model or material that owns the texture. A refine whose owner the camera never scored (an empty key, an empty level) counts as visible, so it is not starved on its tail by `asset.VramAdmitPercent`; only a key the camera scored as behind it is held back. A model's texture pump stamps the refines it queues with the owning model's key, and a material that resolves a texture outside the import queue uploads the tail only and hands the rest to the same drain (`EditorAssetManager::TrackProgressiveRefine`). A budgeted model upload takes finished texture events under the finish-time slice and frees its CPU model on a background worker.
+
+The texture pool's VRAM governor (`FVramPressureGovernor`) is a hysteresis, not a ratchet: one sample takes at most half of the resident streaming bytes, a further cut waits until the pool has reached the previous cap, and the cap grows back only in steps worth at least 16 MB.
+
+`FAssetUploadPipeline` (owned by `AssetManager`) is the one path both managers drain their finished loads through, the counterpart of UE's render-asset streaming manager: the managers read and decode on background threads, and the pipeline decides on the game thread how much of it reaches the GPU this frame. `UploadStep` runs one asset's `CreateGPUBudgeted` under the byte budget inside the tail-first scope, `DrainRefines` starts the queued refines in the camera's order under the byte and time budgets, and `PollVramPressure` narrows both to one upload a frame and visible refines. `EditorAssetManager` and `RuntimeAssetManager::Update` both call it, so a player load no longer uploads whole texture chains or builds a large model in one frame; a runtime refine with no camera score ranks as visible. A mesh or model that does not finish stays at the head of the queue and continues next frame.
+
+A streamed texture swaps its resident image per mip level; the bindless slot table releases the superseded image 16 idle frames (`kBindlessReplacedIdleFrames`) after its texture moved on, rather than the 512 an image still in use is kept.
+
+## The cooked registry
+
+The shipped registry is built from the staged tree, not copied from the editor's cache. The copy needed an editor to have opened the project (a CI machine that never did shipped a package in which every UUID reference resolved to null), went stale between debounced saves, and listed names and paths of content the cook had left out.
+
+`CookedAssetRegistry` takes the staged `Assets` folder (its parent is the root every registered path is relative to, so Feature content staged beside it is found under the same keys), reads the sidecars and package summaries the stage carries, and keeps only entries whose source, or cooked twin, is in the stage. The editor's index contributes only what a sidecar does not carry (dependency edges, package tags); the staged sidecars and summaries decide every id and path. It applies `Config/Redirects.yaml` so stale paths in shipped scenes keep resolving. A selective cook (a list of files, not a stage) names its archive keys one per line, and an entry ships only when its path or its cooked twin's is a listed key; a file that merely exists in the project does not.
+
+## Serializers
+
+`AssetSerializer` is the import interface: the file extensions it handles, a CPU-side `Import` that makes the asset (whose `Load()` the manager then calls), and an optional `Convert` to the engine-native format (`.mtex`, `.mmodel`, `.maudio`) that returns the converted path or empty on failure. A serializer opts in to the editor's Create menu by describing its entry and writing a valid default asset at a path; the menu lists those entries instead of naming types, so a type a Feature registers a serializer for appears without the editor knowing it exists. Imported formats such as textures have no blank form and stay out of it.

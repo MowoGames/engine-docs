@@ -1,0 +1,48 @@
+---
+title: Scale benchmarks
+description: The replication soak at 16, 64 and 100 clients, the allocator churn benchmark and the editor-at-scale row - what each measures and how to run them.
+order: 6
+sources:
+  - Engine/Modules/Networking/Include/ReplicationManager.h
+  - Engine/Modules/Core/Include/FMemory.h
+verifiedAt: ddf1c1a43c
+---
+
+Three rows measure the engine at the size of a 100-player match and a million-entity world. They log numbers as `NetSoak..`, `AllocatorChurnBench` and `EditorScaleBench` lines in the row's `output.log`, and fail only on a budget, so a number that creeps up is caught by the budget and read from the log.
+
+## Replication soak
+
+`net-replication-soak-16`, `-64` and `-100` (NetTests, tags `[net][bench][soak]`) run a listen host's replication with that many simulated clients. Each client walks a shared world and fires twice a second; the world grows with the client count so each client's interest set is the same size at 16 and at 100. Props are dormant. The server runs its snapshot sequence per tick (poll, relevancy sweep with the spatial grid, priority order, per-peer byte budgets), and every 25th ack is lost.
+
+| Metric | Budget |
+|---|---|
+| Mean server tick (poll plus sweep) | 4 ms plus 0.2 ms per client (12 times that in a debug build) |
+| Drift | last quarter of the run at most 1.5 times the first quarter plus 0.5 ms |
+| Bandwidth | 48 KB per client per second |
+| Replicated objects | at the end no more than the early peak plus 10 percent plus one per client (projectiles are reaped) |
+| Relevancy | candidates visited per tick far below every object for every client |
+
+Time is simulated, one loop pass per 50 ms snapshot, so the row runs in seconds. It plays 40 simulated seconds by default. For minutes, set `MOWO_NET_SOAK_SECONDS`:
+
+```bash
+MOWO_NET_SOAK_SECONDS=300 ./mbt.cmd test --target NetTests --filter net-replication-soak-100
+```
+
+The relevancy system already is a spatial grid (`SetRelevancyCellSize`, per-class cull distance) with priority ordering, per-peer byte budgets, dormancy, change-mask delta serialization and recorded replays; the soak is what holds them to a budget at 100 clients.
+
+## Allocator churn
+
+`allocator-churn-bench` (CoreTests, `[core][bench]`) times four patterns of the engine's small-object churn with `FMemory` (mimalloc), the CRT heap, and a reference that stands for the best a binned heap can do (per-thread size-class free lists over bump slabs, in the test file only):
+
+- LIFO bursts of 64 (temporary containers)
+- random-lifetime churn over a live set of 65 536 blocks
+- allocation on one thread and free on another
+- four threads of random churn
+
+Sizes are 16 to 256 bytes for nine in ten draws, up to 4 KB for the rest. The row logs ns per operation for each and prints a `GAP` marker when `FMemory` is more than 1.5 times slower than the binned reference. The row fails only when `FMemory` is more than 1.25 times slower than the CRT heap in an optimised build. A binned heap is built only when the log shows a gap, which is why the reference is a measurement and not an allocator. The numbers have not been recorded yet: run it on the dev configuration and write the verdict line into the roadmap.
+
+## Editor at scale
+
+`editor-scale-bench` (MowoEditorTests, `[editor][bench]`) builds a scene of 1 000 000 entities (a thousand roots with a thousand children each) and registers 100 000 streaming cells, then times what an author's gestures cost: save (`Scene::SerializeToData`), load (`DeserializeFromData`), cell registration and a streaming tick, the Outliner's row pipeline (search match, hierarchy-preserving filter, sibling sort), Select All and membership probes, and the per-entity state the Details panel reads. The widgets are virtualised and build only visible rows, so the functions that grow with the world size are the ones measured. Each phase has a budget in seconds scaled to the entity count; a debug build gets ten times. `MOWO_EDITOR_SCALE_ENTITIES` and `MOWO_EDITOR_SCALE_CELLS` shrink it for a quick look.
+
+The row needs several gigabytes of memory and minutes of time at full size, so run it alone: `./mbt.cmd test --target MowoEditorTests --filter editor-scale-bench`.

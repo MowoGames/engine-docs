@@ -1,0 +1,185 @@
+---
+title: Platform services
+description: Desktop services in the Platform module - stored credentials, single instance, start at login, tray icons, URL schemes, shortcuts and file associations.
+order: 10
+sources:
+  - Engine/Modules/Platform/Include/PlatformCredentialStore.h
+  - Engine/Modules/Platform/Source/Windows/WindowsCredentialStore.cpp
+  - Engine/Modules/Platform/Source/Posix/PosixCredentialStore.cpp
+  - Engine/Modules/Platform/Include/PlatformSingleInstance.h
+  - Engine/Modules/Platform/Source/Windows/WindowsSingleInstance.cpp
+  - Engine/Modules/Platform/Include/PlatformAutoStart.h
+  - Engine/Modules/Platform/Source/Windows/WindowsAutoStart.cpp
+  - Engine/Modules/Platform/Source/Posix/PosixAutoStart.cpp
+  - Engine/Modules/Platform/Include/PlatformTrayIcon.h
+  - Engine/Modules/Platform/Source/Posix/PosixTrayIcon.cpp
+  - Engine/Modules/Platform/Include/PlatformShellIntegration.h
+  - Engine/Modules/Platform/Source/Windows/WindowsShellIntegration.cpp
+  - Engine/Modules/Platform/Source/Posix/PosixShellIntegration.cpp
+  - Engine/Modules/Platform/Include/PlatformFileAssociation.h
+  - Engine/Modules/Platform/Source/Windows/WindowsFileAssociation.cpp
+  - Engine/Modules/Platform/Source/Posix/PosixFileAssociation.cpp
+  - Engine/Modules/Platform/Include/PlatformDeviceInfo.h
+  - Engine/Modules/Platform/Include/PlatformPrerequisites.h
+  - Engine/Modules/Platform/Include/PlatformUserInterface.h
+  - Engine/Modules/Platform/Include/PlatformScreenReader.h
+  - Engine/Modules/Platform/Source/PlatformAccessibleText.h
+  - Engine/Modules/Platform/Include/PlatformWindowTracking.h
+  - Engine/Modules/Platform/Include/PlatformAtomicFile.h
+  - Engine/Modules/Platform/Include/IPlatformAppMenu.h
+  - Engine/Modules/Platform/Source/Mac/MacAppMenu.mm
+verifiedAt: 1c2438886
+---
+
+Beside the `FPlatform` interfaces (see [Platform abstraction](/docs/programming/platform-abstraction/)), the Platform module has a set of static services for desktop apps that live next to a game: installers and tools. Each is one header in `Platform/` with a Windows backend and a POSIX one, and each registers for the current user only, so nothing needs elevation.
+
+| Service | Windows | macOS |
+| --- | --- | --- |
+| Credential store | Credential Manager | Protected file |
+| Single instance | Yes | Yes |
+| Start at login | Yes | No |
+| Tray icon with your own menu | Yes | No |
+| URL schemes, shortcuts, uninstall entry | Yes | From the app bundle |
+| File associations | Yes | No |
+| Application menu (the global menu bar) | No | Yes |
+
+## Credential store
+
+`FPlatformCredentialStore` keeps small secrets, such as a refresh token, per user: <Source symbol="FPlatformCredentialStore" path="Engine/Modules/Platform/Include/PlatformCredentialStore.h" />
+
+```cpp wrap
+#include "PlatformCredentialStore.h"
+
+#include <string>
+
+const std::string token = "opaque-refresh-token";
+Mowo::FPlatformCredentialStore::Write("My Launcher", "refresh_token", token);
+
+std::string stored;
+if (Mowo::FPlatformCredentialStore::Read("My Launcher", "refresh_token", stored)) {
+	Mowo::FPlatformCredentialStore::Delete("My Launcher", "refresh_token");
+}
+```
+
+| Host | Storage | `IsProtectedByOS()` |
+| --- | --- | --- |
+| Windows | A generic credential in Credential Manager, protected per user by the OS | true |
+| macOS | A file under the user state folder's `Credentials/`, readable only by the user (`0600`), written atomically | false |
+
+Secrets are opaque bytes up to `MaxSecretBytes` (2048); a larger write is refused rather than truncated. Deleting a secret that does not exist succeeds. On macOS the secret is protected only by file permissions; Keychain is not used. <Source path="Engine/Modules/Platform/Source/Posix/PosixCredentialStore.cpp" />
+
+## Single instance
+
+`FPlatformSingleInstance` lets an app refuse to run twice: <Source symbol="FPlatformSingleInstance" path="Engine/Modules/Platform/Include/PlatformSingleInstance.h" />
+
+```cpp wrap
+#include "PlatformSingleInstance.h"
+
+Mowo::FPlatformSingleInstance instance;
+if (!instance.Acquire("MyLauncher")) {
+	return;
+}
+```
+
+Windows holds a named mutex in the session namespace; POSIX holds an exclusive `flock` on a lock file in the user state folder. The OS releases both when the process dies, so a crash never leaves the name taken. The object releases it on destruction or `Release()`.
+
+Telling the running instance to show itself is up to you: for example, the first instance writes a loopback port to a file and a second start connects to it.
+
+## Start at login
+
+```cpp wrap
+#include "PlatformAutoStart.h"
+
+#include <string>
+
+const std::string exe = "C:/Program Files/MyLauncher/MyLauncher.exe";
+if (Mowo::FPlatformAutoStart::IsSupported()) {
+	Mowo::FPlatformAutoStart::Enable("My Launcher", exe, { "--hidden" });
+}
+```
+
+Windows writes the user's `Run` key in the registry. `IsSupported()` is false on macOS. `IsEnabled` and `Disable` take the same name. <Source symbol="FPlatformAutoStart" path="Engine/Modules/Platform/Include/PlatformAutoStart.h" />
+
+## Tray icon
+
+`FPlatformTrayIcon` puts an icon in the notification area and reports clicks instead of opening a native menu, so your app can draw its own popup at the icon. <Source symbol="FPlatformTrayIcon" path="Engine/Modules/Platform/Include/PlatformTrayIcon.h" />
+
+```cpp nocompile
+Mowo::FPlatformTrayIcon icon;
+icon.Create("My Launcher", rgba, 64, 64);
+
+Mowo::FPlatformTrayIcon::FClick click;
+while (icon.PollClick(click)) {
+}
+```
+
+- `Create` takes a tooltip and a straight-alpha RGBA8 image.
+- `PollClick` returns queued clicks: `Kind` is `Select` (left click or keyboard), `Menu` (right click) or `DoubleClick`. `Icon` is the icon's rectangle on the taskbar (empty when the icon sits in the overflow flyout; then `X` and `Y` are the anchor), and `WorkArea` is its monitor minus the taskbar, which tells you where the taskbar is. Coordinates are physical pixels.
+- Call `Create` and `PollClick` from the same thread; clicks arrive through that thread's message pump.
+
+`IsSupported()` is true only on Windows. Elsewhere, keep SDL's tray with its native menu.
+
+## URL schemes, shortcuts and uninstall entries
+
+`FPlatformShellIntegration` registers what an installer needs: <Source symbol="FPlatformShellIntegration" path="Engine/Modules/Platform/Include/PlatformShellIntegration.h" />
+
+| Call | Does |
+| --- | --- |
+| `RegisterUrlScheme(scheme, displayName, executable, args)` | Opens `scheme://…` links with your app; `"{url}"` in `args` is replaced by the link |
+| `IsUrlSchemeRegistered`, `UnregisterUrlScheme` | Check or remove it |
+| `CreateShortcut(location, name, executable, args, icon, description)` | A desktop or Start menu shortcut |
+| `RemoveShortcut` | Removes it |
+| `RemoveShortcutFolder(location, folder)` | Removes the folder `"Folder/Name"` shortcuts were created in once it is empty; one still holding something the user put there stays |
+| `RegisterUninstallEntry(FPlatformUninstallEntry)`, `RemoveUninstallEntry` | The entry in Windows' installed-apps list (`HelpUrl` and `AboutUrl` become its support and publisher links); succeeds with nothing to write elsewhere |
+| `WriteUserSetting`, `WriteUserSettingNumber`, `ReadUserSetting`, `DeleteUserSettings` | Per-user installer bookkeeping under the user's own registry hive, so one installer of a product finds what another recorded; false on macOS, which keeps no such store |
+| `DeleteDirectoryAfterExit(directory)` | Lets an uninstaller remove the folder its own executable runs from |
+| `FindInstallerProduct`, `UninstallInstallerProduct` | Find and silently remove a Windows Installer package of an upgrade family |
+
+On macOS `InstallsAsAppBundle()` is true: the app's URL schemes come from its bundle's `Info.plist`, and there is no uninstall entry or shortcut to register, so an installer skips these calls. <Source path="Engine/Modules/Platform/Source/Posix/PosixShellIntegration.cpp" />
+
+## File associations
+
+`FPlatformFileAssociations` makes double-clicking a file open your app: <Source symbol="FPlatformFileAssociations" path="Engine/Modules/Platform/Include/PlatformFileAssociation.h" />
+
+```cpp wrap
+#include "PlatformFileAssociation.h"
+
+Mowo::FPlatformFileVerb open;
+open.Id = "open";
+open.Label = "Open";
+open.Executable = "C:/Program Files/MyTool/MyTool.exe";
+open.Args = { "%1" };
+
+Mowo::FPlatformFileAssociation association;
+association.Extension = ".mylevel";
+association.ProgId = "MyStudio.Level";
+association.Description = "My Tool Level";
+association.Verbs.push_back(open);
+
+if (Mowo::FPlatformFileAssociations::IsSupported()) {
+	Mowo::FPlatformFileAssociations::Register(association);
+}
+```
+
+The first verb is the double-click action, and the shell replaces `%1` with the clicked file. Windows writes the user's `Software\Classes`. `IsSupported()` is false on macOS. `QueryDefaultExecutable(extension)` returns what currently opens the extension for this user. <Source path="Engine/Modules/Platform/Source/Posix/PosixFileAssociation.cpp" />
+
+## Application menu
+
+`IPlatformAppMenu` turns the editor's menu model into the OS-global menu bar. Only macOS renders one; elsewhere `IsSupported()` is false and the host keeps its in-window menus. <Source path="Engine/Modules/Platform/Include/IPlatformAppMenu.h" />
+
+- `SetAppMenu` replaces the menus after the standard application menu. Callbacks run on the main thread while a menu is open and must stay valid until the next call.
+- A menu row takes a key equivalent only if the application menu does not already own that chord. File &gt; Exit has no ⌘Q on macOS, because the application menu's Quit owns it, and Quit runs the editor's usual close request.
+- A menu action runs from a copy of its callback, so an action that rebuilds the menu synchronously does not free the function still executing. <Source path="Engine/Modules/Platform/Source/Mac/MacAppMenu.mm" />
+
+## Other services
+
+| Header | Class | What it is for |
+| --- | --- | --- |
+| `PlatformDeviceInfo.h` | `FPlatformDeviceInfo` | Computer name, OS name and version, for logs, crash reports and user agents |
+| `PlatformPrerequisites.h` | `FPlatformPrerequisites` | Checks for and installs the Visual C++ 2015-2022 x64 runtime, the fallback when a package's app-local copy is missing |
+| `PlatformUserInterface.h` | `FPlatformUI` | Desktop preferences a UI toolkit should not hard-code: double-click speed, the shortcut key, high contrast, reduced motion |
+| `PlatformScreenReader.h` | `FPlatformScreenReader` | The bridge that exposes a UI's widgets to the OS screen reader: UI Automation on Windows, NSAccessibility on macOS (`IsSupported()` is false elsewhere). The toolkit publishes an immutable tree snapshot (`PublishTree`) because UI Automation calls providers on its own threads; elements hold an id and resolve it against the current snapshot, and the OS's actions come back through `PopActionRequest`: focus and activate, the edits a reader raises (`InsertText`, `DeleteText`, `CutText`, `CopyText`, `PasteText`, never coalesced), and the value requests (`SetCaret`, `SetSelection`, `SetNumericValue`, `SetText`) that UIA's TextPattern2/RangeValue/Value, NSAccessibility's selected-range and value setters raise. Node caret and selection offsets are UTF-8 bytes; the OS-free `Impl/Common/PlatformAccessibleText` converts them to UTF-16 units (UIA, AppKit), clamps a client's offsets onto character starts, diffs two snapshots into caret-moved and selection-changed events, answers character, range and point queries from the `CharBoxes` a text node publishes (one box per visible cluster in window pixels, in byte order with its bidi direction, plus zero-width boxes at the drawn caret for line breaks and the text end, captured with the tree because clients ask on their own threads; an empty range is a caret sliver on the cluster's leading edge, the right edge of a right-to-left one, as Miri's `CMiriTextLayout::CaretPosition` draws it), picks a range node's step (`RangeStep`, else a tenth of the range), and holds the bounded request queue every bridge uses (64 deep, a newer value request replacing a pending one for the same node; a `SetText` or `InsertText` request's bytes live in the PAL and are valid until the next pop, so the toolkit copies them), tested by the `platform/a11y-text/*` cases. No strings cross back: the `*ForTest` queries fill fixed buffers |
+| `PlatformWindowTracking.h` | `FPlatformWindowTracking` | Follows another process's window so an overlay can sit on top of it |
+| `PlatformAtomicFile.h` | `FPlatformAtomicFile` | Replaces a file atomically and durably, for code below Core |
+
+The [Platform API page](/docs/api/platform/) lists every member.

@@ -1,0 +1,70 @@
+---
+title: Hot reload design
+description: How a game module is mapped from a private copy, how a swap orders dependents and dependencies, how it rolls back, and where each piece lives.
+order: 10
+sources:
+  - Engine/Modules/Game/Include/HotReload.h
+  - Engine/Modules/Game/Source/HotReload.cpp
+  - Engine/Modules/Core/Include/FModuleManager.h
+  - Engine/Modules/Core/Source/FModuleManager.cpp
+  - Engine/Modules/Platform/Include/IPlatformLibrary.h
+  - Engine/Modules/Platform/Source/Windows/WindowsPlatform.cpp
+  - Engine/Modules/Platform/Source/Posix/PosixPlatformShared.cpp
+  - Engine/Modules/MowoEditor/Source/ModuleCompiler.h
+  - Engine/Modules/MowoEditor/Source/ModuleCompiler.cpp
+  - Tools/MowoBuildTool/src/MowoBuildTool.Core/Shaders/ShaderWatcher.cs
+  - Tools/MowoBuildTool/src/MowoBuildTool.Core/Shaders/ShaderHotReloadPlanner.cs
+verifiedAt: 10e8c7bb19
+---
+
+Hot reload is a core editor feature, not a Feature. The user-facing loop is in [Working with C++](/docs/editor/working-with-cpp/); this page is the design behind it.
+
+## Mapping a module from a copy
+
+A mapped DLL cannot be overwritten on Windows, and its PDB is held by the debugger and the symbol handler. The old scheme worked around that for one module only: `mbt build --hot-reload` gives the root module a versioned file name (`<stem>.v<N>.dll`), while every module it depends on kept its plain output, stayed locked, and could only change after an editor restart.
+
+`FModuleManager::LoadModule` now maps a private copy of every non-engine module when `ShadowCopyLoads()` is on (the default in a build with `WITH_EDITOR`; engine-owned `MowoEngine.*` modules always load in place):
+
+- `IPlatformLibrary::CopyForLoad(path, serial)` copies the file to `<dir>/HotReload/<pid>/<serial>/<same file name>`, and on Windows the PDB beside it. The first copy of a session sweeps the folders of processes that no longer run.
+- The copy keeps the original's **file name**. A dependent that imports `Foo.dll` binds to the already mapped image of that base name (the Windows loader matches by name; dyld and glibc match by install name or SONAME), so a dependency mapped from a copy still satisfies its importers.
+- The original is never held open, so the build overwrites it freely. `FModuleManager` remembers both paths and a size-and-time stamp of the original (`IsSourceChanged`), which is how a swap tells a rebuilt module from an untouched one.
+- The modules manifest and build ids are looked up by the original's file name and folder (`LoadModuleFromPath(name, copy, source)`), so the stale-module refusals work unchanged.
+- If copying fails, the module loads in place and only loses the lock-free rebuild.
+
+Old copies are deleted after a successful swap (`DiscardShadowCopy`). They are kept until then because they are what a rollback loads.
+
+The first half of a load can run ahead of the second. `FModuleManager::PreMapModule(name, path)` verifies and maps a binary, runs its static initialisation and checks its ABI and build, exactly as a load does, but does not run `InitializeModule`; the next `LoadModule` or `LoadModuleFromPath` of the same name and binary finishes it (`FinishPreMappedLoad`) on its own thread. The engine's boot uses it to map feature DLLs on a worker while the main thread creates the graphics device (`FFeatureManager::PlanModuleBinaries` lists them), and `DiscardPreMappedModules` unmaps, after sweeping their registrations, any module no load took. A module that loads from a private hot-reload copy is never pre-mapped. `FModuleCompiler` also stamps what each swapped game module was built from, so the next project open loads the built modules without building first.
+
+## The swap
+
+`FHotReload::ReloadModules(request, world)`:
+
+1. **Pick the set.** The requested modules, minus unchanged ones when `OnlyChanged`. `WithLoadedDependents` adds every loaded non-engine module that imports one of them, transitively, by reading each loaded image's import table. Imports are matched by file name: a Mach-O `LC_LOAD_DYLIB` carries its search token (`@rpath/libFoo.dylib`), so comparing whole names found no importer on macOS. An importer keeps its dependency mapped (a reference per import), which is what the earlier dependency-first reload tripped over: freeing the dependency first only dropped one reference, the image stayed mapped under its old registrations, and the next load found the stale image by name.
+2. **Pre-flight.** Every module in the set must have a binary on disk, or the swap stops before touching anything.
+3. **Snapshot** the actors whose class lives in any module in the set, **purge** the modules' rooted objects, collect garbage once.
+4. **Unload dependents first**, in reverse of `OrderByImports`: scene systems detach, classes unregister, `ShutdownModule` runs, the image goes.
+5. **Load dependencies first** (`LoadModule`: newest binary, new private copy). `ShouldCancel` is polled before each load.
+6. **Restore** the placeable class list and the actors, matched by class name and property name through reflection, so existing actors keep their properties across the class tables swap.
+
+Importing modules that are loaded but not part of the project (a Feature importing a game DLL) are not found by anything but their import table; a module such a Feature pins stays mapped and the load of its replacement is refused with "still mapped", which triggers the rollback below.
+
+## Rollback
+
+Any failure after step 4 (a refused or missing file, an ABI or build-id mismatch, a crash in static initialisation, a cancel) takes the modules that already came in back out, then loads each previous module from its recorded copy path with its recorded source path, in dependency order, and restores the snapshot against the old classes. `FHotReloadReport` says which module failed and why (`FailedModule`, `Error`), whether the previous binaries are back (`RolledBack`) and how many actors were preserved and restored.
+
+`IPlatformLibrary::LoadGuarded` is what makes a crash in static init a failure and not an exit: `__try`/`__except` around `LoadLibraryW` on Windows; a `sigsetjmp` frame with SIGSEGV, SIGBUS, SIGFPE, SIGILL and SIGABRT handlers and a `catch (...)` around `dlopen` on macOS. The loader hands back whatever stayed mapped so `FModuleManager` can sweep the registrations the half-run initialisation made (object purge, class unregistration, unload broadcast) before freeing it. What the process looks like after a crash inside the OS loader is not guaranteed; the contract is that the previous module can be reloaded, not that the process is clean.
+
+## Editor side
+
+`FModuleCompiler` owns the loop: it builds the leaf modules with `--hot-reload` (a static-library module is built with its users and has no DLL), then asks for a swap of every dynamic project module with `OnlyChanged`, so a rebuilt dependency and its importers go together. The swap has its own progress card (stage text, a Cancel that rolls back); the build keeps its card. `ParseBuildDiagnostics` turns clang-cl, clang and linker output into rows for the Message Log (page Load Errors, source `<Module> (C++ build)`, file and line as a source token). A failed or cancelled swap adds one row stating the module, the reason and whether the previous binaries run again.
+
+## Tests
+
+- `hot-reload-parity-test` (RuntimeTests) uses the TP_Horror game module (`Templates/TP_Horror/Modules/TP_Horror`) as the template module and skips when it is not built: private copy mapped, original openable for writing, unchanged binary not swapped, cancel before start changes nothing, a swap replaces and deletes the copy, a verifier-refused new binary rolls back to the previous copy and the module keeps running, a later swap still works.
+- `module-compiler-diagnostics-test` and `module-compiler-graph-test` (MowoEditorTests) pin the diagnostics reading and the dependency ordering.
+
+Not covered by a row: a module whose static initialisation really crashes, and a two-module dependency chain (the sandbox is one module).
+
+## Shaders reload in two passes
+
+Shader hot reload is a separate loop from module swapping: `mbt shaders --watch` recompiles an edited `.hlsl` and drops the blobs into the loose overlay a running editor polls. The watcher compiles each edit twice, an unoptimised `-Od` pass first so the shader renders again at once and an optimised one that replaces it; a newer edit cancels the older one's pending pass, and a failed compile keeps the last good blobs. The editor needs nothing for it: the second overlay change is just another settled change, so it reloads again and rebuilds the pipelines whose bytecode differs. `--no-fast-first` turns the first pass off. The orchestration lives in the watcher because the compile is its process; see [Shaders and cook](/docs/build-tool/shaders-and-cook/#two-passes-on-a-watched-edit).

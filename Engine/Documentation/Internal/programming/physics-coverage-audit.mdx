@@ -1,0 +1,256 @@
+---
+title: Physics coverage audit
+description: What Jolt 5.7.0 offers, what the Physics module wraps and exposes, how that compares with Chaos and PhysX, and the ranked list of gaps for 3D games.
+order: 8
+sources:
+  - Engine/Modules/Physics/Include/PhysicsWorld.h
+  - Engine/Modules/Physics/Include/PhysicsSystem.h
+  - Engine/Modules/Physics/Include/ColliderComponent.h
+  - Engine/Modules/Physics/Include/RigidBodyComponent.h
+  - Engine/Modules/Physics/Include/ConstraintComponent.h
+  - Engine/Modules/Physics/Include/VehicleComponent.h
+  - Engine/Modules/Physics/Include/ClothComponent.h
+  - Engine/Modules/Physics/Include/RagdollComponent.h
+  - Engine/Modules/Physics/Include/PhysicsQuery.h
+  - Engine/Modules/Physics/Include/PhysicsDebug.h
+  - Engine/Modules/Physics/Include/CharacterControllerComponent.h
+  - Engine/Modules/Physics/Source/PhysicsQuery.cpp
+  - Engine/Modules/Physics/Source/PhysicsSystem.cpp
+  - Engine/Modules/Physics/Source/PhysicsWorld.cpp
+  - Engine/Modules/Physics/Source/ContactListener.cpp
+  - Engine/Modules/Physics/Source/CharacterController.cpp
+  - Engine/Modules/Physics/Source/VehicleSystem.cpp
+  - Engine/Modules/Physics/Source/ClothSystem.cpp
+  - Engine/Modules/Game/Include/MPhysicsStatics.h
+  - Engine/Modules/Game/Include/MActorStatics.h
+  - Engine/Modules/Game/Include/MGameplayStatics.h
+  - Engine/Modules/Game/Include/BuoyancyComponent.h
+  - Engine/ThirdParty/JoltPhysics/JoltPhysics.Build.cs
+verifiedAt: 53c5970e69
+---
+
+This page records which Jolt capabilities the engine reaches, which it leaves on the table, and what a 3D game built the way Unreal (Chaos) or Unity (PhysX, Unity Physics) projects are built still lacks. Every claim names the symbol or file it was read from. Jolt is 5.7.0 (`JPH_VERSION_MAJOR/MINOR/PATCH` in `Core.h`), built with no extra `JPH_*` feature defines: single precision, no Jolt debug renderer, no Jolt profiler, no cross-platform determinism mode. The Hair WIP in `Jolt/Physics/Hair` is not used.
+
+## Reading the tables
+
+`Yes` means gameplay can reach it through a component or an engine API today. `Internal` means Physics uses the Jolt feature but nothing authorable selects it. `No` means grep finds no use of the Jolt symbol outside the vendored headers.
+
+## Jolt capability families against the engine
+
+### Bodies
+
+| Jolt capability | Status | Where |
+| --- | --- | --- |
+| Static, kinematic, dynamic motion types | Yes | `RigidBodyComponent::type`, `PhysicsWorld::SetMotionType` |
+| Motion quality: discrete, linear cast | Yes, as a bool | `useCCD` maps to `EMotionQuality::LinearCast` in `PhysicsSystem::InitializeNewBodies` |
+| Allowed DOFs | Yes | six freeze flags on `RigidBodyComponent` |
+| Gravity factor | Yes | `RigidBodyComponent::gravityScale`, `FPhysicsBodyTuning::SetGravityScale` |
+| Per-body max linear and angular velocity | Yes | `maxLinearVelocity`, `maxAngularVelocity`, `FPhysicsBodyTuning` |
+| Centre of mass offset, inertia multiplier, gyroscopic force | Yes | `centerOfMassOffset` (offset-centre-of-mass shape), `inertiaScale`, `applyGyroscopicForce` |
+| Sleeping control: allow sleeping, start asleep | Yes | `allowSleeping`, `startAsleep`; thresholds are Jolt global settings, not exposed |
+| Per-body solver step override | No | `mNumVelocityStepsOverride` / `mNumPositionStepsOverride` unused (lane 122 owns the global `p.VelocitySteps`) |
+| Kinematic move to target | Yes | `PhysicsWorld::MoveKinematicBody` |
+| Sensors, static-vs-sensor | Partial | `ColliderComponent::isTrigger` sets `mIsSensor`; `mSensorDetectsStatic` unused |
+| Activation listener | No | no `BodyActivationListener` |
+| Friction and restitution, combine modes | Yes | `PhysicsMaterial::CombineMode`, applied per contact in `MowoContactListener` |
+| Body stream save and restore | No | the world as a whole goes through `SaveState`, bodies are not streamed individually |
+
+### Shapes
+
+| Jolt shape | Status | Where |
+| --- | --- | --- |
+| Sphere, box, capsule | Yes | `Shape` enum, `CreateJoltShape` in `PhysicsSystem.cpp` |
+| Convex hull | Yes | `Shape::ConvexHull`, auto convex decomposition (`CookAutoConvexPieces`) |
+| Triangle mesh | Yes | `Shape::Mesh`, per-triangle surfaces |
+| Height field | Yes | `Shape::HeightField`, per-square surfaces |
+| Static compound | Yes | `compoundShapes` (reflected, serialized, editable), `additionalShapes` for runtime generators, authored simple collision (`BuildAuthoredSimpleShape`), hull compounds |
+| Rotated-translated, scaled | Yes | collider `offset`, entity scale baked in; sub-shapes have an offset and a rotation |
+| Cylinder, tapered cylinder, tapered capsule | Yes | `Shape::Cylinder`, `TaperedCylinder`, `TaperedCapsule`, `bottomRadius`; compound sub-shapes take a rotation |
+| Mutable compound | Yes | `ColliderComponent::compoundMode`; no runtime add or remove of parts yet |
+| Plane, triangle, empty, offset centre of mass | No | |
+
+### Collision filtering and events
+
+| Jolt capability | Status | Where |
+| --- | --- | --- |
+| Object layers, broad phase layers, object-vs-broadphase filter | Yes | `PhysicsLayers.cpp`, `PhysicsLayerFilters.h` |
+| Collision channels, presets, per-channel Ignore/Overlap/Block | Yes | `CollisionChannel.h`, `ECollisionPreset`, `OnContactValidate` rejects Ignore pairs |
+| Group filter (ragdoll self-collision) | Yes | `GroupFilterTable` in `RagdollBuilder.cpp` |
+| Body and shape filters in queries | Yes | `IgnoreSingleBodyFilter`, `FQueryFilter` ignore list |
+| Contact listener: validate, added, persisted, removed | Yes | `MowoContactListener` (`ContactListener.cpp`) |
+| Modify contact: friction, restitution | Yes | `SetBodyCombineModes` |
+| Modify contact: surface velocity, one-way, mass scaling | Yes | `ContactModifierComponent`, `SyncContactModifiers`, `MowoContactListener::ApplyContactModifiers`; `CharacterVirtual` reads one-way (`OnContactValidate`) and surface velocity (`OnAdjustBodyVelocity`) in `FCharacterPushListener`, but not mass scale, which Jolt has no per-contact hook for |
+| Impact impulse | Yes | `EstimateCollisionResponse`, `CollisionInfo::impulse` |
+| Sensor enter/stay/exit | Yes | `PhysicsSystem::SetOnTriggerEnter/Stay/Exit` |
+
+### Constraints
+
+| Jolt constraint | Status | Where |
+| --- | --- | --- |
+| Point (ball socket), fixed, distance, hinge, slider | Yes | `ConstraintType` enum, `CreateXxxConstraint` in `PhysicsSystem.cpp` |
+| Six-DOF with limits, motors, springs | Yes | `ConstraintType::SixDOF`, `ApplySixDofMotors` |
+| Swing-twist | Internal | ragdoll joints only (`RagdollBuilder.cpp`); not selectable as a component |
+| Cone | Yes | `ConstraintType::Cone`, `coneHalfAngle`, `CreateConeConstraint` |
+| Pulley | Yes | `ConstraintType::Pulley`, `CreatePulleyConstraint` |
+| Gear, rack and pinion | Yes | `ConstraintType::Gear` and `RackAndPinion`; the component builds the axle hinges (and rail slider) the Jolt couplings read, tracked in `auxConstraints` |
+| Path | Yes | `ConstraintType::Path`, `pathPoints` as a Hermite path, rotation lock, friction and a velocity motor |
+| Hinge and slider motors, springs, limits | Yes | `SetHingeMotorTarget/Velocity`, `hingeMotor`, `springFrequency` |
+| Break by load | Yes | `breakForce`, `breakTorque`, `OnConstraintBroken` |
+| Constraint viewer in the viewport | Yes | `p.DebugConstraints` draws anchor-to-anchor lines at runtime; a selected Constraint draws frames, axes, limits, the connected body and its load in the editor viewport (`FComponentVisualizers::DrawConstraint`) |
+| Connected body by actor, collision between the pair | Yes | `connectedEntityId` stored as a UUID and remapped on duplicate; `collideConnected` feeds `MowoContactListener` no-collide pairs |
+
+### Soft bodies
+
+| Jolt capability | Status | Where |
+| --- | --- | --- |
+| Soft body with vertices, edges, bend, shear | Yes | `ClothSystem.cpp`, `EClothSource::Grid` and `SoftBody` |
+| Skinned constraints (cloth on a skeleton) | Yes | `CreateSkinnedClothBody` |
+| Pressure | Yes | `ClothComponent::pressure`, `mPressure` |
+| Tethers (long-range attachments) | Engine layer | `ClothComponent::tetherMode` (`EClothTetherMode`, geodesic or Euclidean), `tetherStiffness`, `tetherScale`; schema version 2 (`kClothSchemaVersion`) |
+| Bone collision, teleport handling | Engine layer | `collideWithBones` (the spheres, capsules and boxes of `collisionAsset` or the entity's Physics Asset, swept in up to `collisionSubsteps` steps), `collideWorldStatic` and `collideWorldDynamic`, and `EClothTeleportMode` (Teleport keeps the shape and drops velocity, Reset puts every particle back on the skin) |
+| Rope and cable | No | the grid source always builds a surface; there is no one-dimensional chain |
+| Volume constraints, LRA constraints | No | |
+| Soft body contact listener, collision groups per vertex | No | |
+| Shared settings reuse across instances | No | one `SoftBodySharedSettings` per component |
+
+### Vehicles
+
+| Jolt capability | Status | Where |
+| --- | --- | --- |
+| Wheeled vehicle with engine, transmission, differentials | Yes | `VehicleSystem.cpp`, `ApplyEngineAndTransmission`, `mDifferentials` |
+| Tracked vehicle | Yes | `VehicleComponent::tracked`, `TrackedVehicleControllerSettings` |
+| Ray and cast-sphere wheel collision | Yes | `castSphereTester` |
+| Anti-roll bars | Yes | `VehicleComponent::antiRollStiffness`, one `VehicleAntiRollBar` per axle pair, applied live |
+| Motorcycle controller | Yes | `VehicleComponent::kind` (`EVehicleKind::Motorcycle`) builds a `JPH::MotorcycleControllerSettings` on two in-line wheels, with `maxLeanDegrees`, `leanSpringConstant`, `leanSpringDamping`, `leanSmoothing`, `casterDegrees` and a countersteer (`vehicle-world-test`) |
+| Driver assists | Engine layer, not Jolt | `VehicleComponent::controlMode` (`EVehicleControlMode`: Raw, Simulation, Assisted, Arcade) adds ABS, traction and stability control, speed-sensitive steering, downforce and mid-air levelling (`vehicle-rules-test`) |
+| Fuel | Engine layer, not Jolt | `fuelCapacity`, `fuelConsumption`, runtime `fuel` and `outOfFuel` (`vehicle-rules-test`, `vehicle-world-test`) |
+| Limited-slip differential ratios, gear tables, clutch tuning | Partial | engine torque and RPM exposed; gear ratios and differential limits are not |
+
+### Characters
+
+| Jolt capability | Status | Where |
+| --- | --- | --- |
+| CharacterVirtual with stairs, slope limit, stick to floor | Yes | `CharacterController.cpp`, `ExtendedUpdate` |
+| Inner rigid body, push bodies, pushable | Yes | `SetPushFlags`, `GetInnerBodyID` |
+| Moving platform velocity | Yes | `GetGroundVelocity`, `GetGroundBodyID` |
+| Ground surface | Yes | `GetGroundSurface` |
+| Contact callbacks | Yes | `CharacterContactListener` use |
+| Character-vs-character collision | Yes, opt in | `collideWithCharacters`, `CharacterVsCharacterCollisionSimple` in `FPhysicsWorldImpl`, `CharacterController::ApplyTuning` |
+| Stair and floor-stick settings | Yes | `stepForwardTest`, `stepMinForward`, `stepDownExtra`, `stickToFloorDistance` feed `ExtendedUpdateSettings`; slope, strength and step height apply live |
+| `Character` (rigid body based) | No | not needed next to `CharacterVirtual` |
+| Movement modes, ladders, mantle, swim, fly | Yes, engine layer | `CharacterMovementSystem.cpp`, `CharacterLadderSystem.cpp` |
+
+### Ragdoll
+
+| Jolt capability | Status | Where |
+| --- | --- | --- |
+| Ragdoll built from a skeleton | Yes | `RagdollBuilder.cpp`, `RagdollSystem.cpp`, `PhysicsAsset` |
+| Skeleton mapper and pose driving | Yes | `PhysicalAnimationSystem.cpp` (physical animation, blend weight, stand-up) |
+| Blend in and out, hybrid weight | Yes | `RagdollComponent::blendInTime`, `hybridWeight` |
+| Impulse at bone | Yes | `Ragdoll.ApplyImpulseAtBone` in the component notes |
+| Per-joint limits authored in the physics asset editor | Yes | swing, twist min and max, hinge min and max rows plus a cone and axis gizmo in `PhysicsAssetEditorPanel.cpp`; one swing value per joint (no asymmetric swing), no per-joint break threshold or motor |
+| Physics asset editor | Yes | `PhysicsAssetEditorPanel.cpp` |
+
+### Queries
+
+| Jolt capability | Status | Where |
+| --- | --- | --- |
+| Ray cast closest and all | Yes | `QueryRay`, `QueryRayMulti`, `Raycast`, `RaycastAll` |
+| Shape cast closest and all | Yes | `QuerySweep`, `QuerySweepMulti` for sphere, box, capsule |
+| Collide shape | Yes | `QueryOverlap` |
+| Collide point | Yes | `QueryPoint` |
+| Any-hit existence tests | Yes | `QueryRayAny`, `QuerySweepAny`, `QueryOverlapAny` |
+| Convex hull or arbitrary shape queries | No | queries take `EQueryShape` primitives only |
+| Back-face modes, ignore triggers | Yes | `FQueryFilter::backFaces`, `ignoreSensors` |
+| Complex versus simple selection | Yes | `FQueryFilter::complexity` classifies a body by its mesh, heightfield, compound or decorated shape |
+| Query by collision profile | Yes | `FQueryFilter::SetProfile` |
+| Batched ray set | Yes | `ExecuteRayBatch`, `FTraceBatch` |
+
+### Simulation services
+
+| Jolt capability | Status | Where |
+| --- | --- | --- |
+| Job system on the engine pool | Yes | `JoltJobSystemAdapter.h` |
+| Temp allocator, body and pair budgets | Yes | `PhysicsConfig` |
+| Determinism: single-thread order, sorted events | Yes | `p.Deterministic` |
+| SaveState and RestoreState with contact cache | Yes | `PhysicsWorld::SaveState`, used by `RollbackWorld.cpp` |
+| Per-body state snapshot for replication | Yes | `PhysicsWorld::GetBodyState` / `ApplyBodyState`, `FPhysicsBodyReplication` (quantised delta wire format, reconcile), `FPhysicsSnapshotRing`, `FPhysicsResimulator`; the character net layer does not use it |
+| Fixed step, substep cap, interpolation | Yes | `PhysicsSystem::Update`, `p.MaxSubsteps`, `FBodyInterp` |
+| Async step overlapping gameplay | Yes | `p.AsyncTick`, `p.OverlapDuringPhysics` |
+| Per-step callback (UE async physics tick) | Yes | `PhysicsWorld::RegisterStepCallback`, with `GetStepBodies()` for body access on the step worker |
+| Simulation LOD around several viewers | Yes | `PhysicsSystem::SetSimulationInterest` per camera or pawn, `PhysicsSystem::BeginSimulationInterestBatch` to expire the rest, `p.LOD` |
+| Simulation LOD | Yes | `UpdateSimulationLOD`, `p.LOD` |
+| Origin rebasing | Yes | `ShiftOrigin` |
+| Debug draw | Yes, engine-side | `PhysicsWorld::DrawDebug`, `p.Debug*` including `p.DebugIslands` (rebuilt from contact events and constraints, since Jolt keeps its islands private) and `p.DebugBroadPhase`; `stat physics` overlay |
+| Jolt profiler, Jolt debug renderer | No | build defines are off |
+
+## What gameplay can reach
+
+| Surface | What is there | What is missing |
+| --- | --- | --- |
+| Reflected components | `RigidBody`, `Collider`, `Constraint`, `Vehicle`, `Cloth`, `Ragdoll`, `PhysicalAnimation`, `CharacterController`, `CharacterMovement`, `LadderVolume`, `Buoyancy`, `WaterBody` appear in the details panel and in Visual Scripting property access through reflection | no rope |
+| `MPhysicsStatics` | physics material get and set, friction, restitution, surface type | nothing about forces, velocity, gravity, constraints, queries by shape |
+| `MActorStatics` | `GetActorVelocity`, `SetActorVelocity`, `AddActorImpulse` | no torque, force, angular velocity, radial impulse, explosion, sleep control |
+| `MGameplayStatics` | line, sphere, capsule trace by channel, single and multi, overlap sphere, box and capsule, last hit info | no box trace; any-hit, point, by-profile and trace options are covered by `LineTraceAny`, `PointOverlapActors`, `OverlapSphereByProfile` and `SetTrace*` |
+| `MPhysicsInteractableStatics` | doors, levers, breakables | |
+
+## Comparison with Chaos and Unity
+
+| Feature 3D games rely on | Chaos | Unity | Mowo today |
+| --- | --- | --- | --- |
+| Physics materials with combine modes | yes | yes | yes (`PhysicsMaterial`, `.physmat`) |
+| Collision channels, profiles, presets | yes | layers and matrix | yes |
+| Trace, overlap, sweep, multi-hit | yes | yes | yes, primitives only |
+| Complex versus simple collision | yes | convex flag on mesh collider | partial: `Mesh` and `ConvexHull` shapes, no per-query switch |
+| Constraint components with visual editing | all joint types, limit gizmos | Hinge, Spring, Fixed, Configurable, Character | five types plus six-DOF, no limit gizmos |
+| Physics asset editor | yes | no | yes |
+| Ragdoll blending, physical animation | yes | via packages | yes |
+| Vehicles | Chaos Vehicles (wheeled) | WheelCollider | wheeled, tracked and motorcycle, with a Vehicle Setup panel |
+| Destruction and fracture | Geometry Collection | none built in | yes (`Destruction` module) |
+| Cloth | Chaos Cloth | Cloth component | yes, skinned and free |
+| Rope and cable | Cable component | none | no |
+| Water and buoyancy | Water Feature | none | yes (`BuoyancySystem`, `WaterBodySystem`) |
+| Force fields, radial force, impulse | Radial Force, Field System | `AddExplosionForce`, Wind Zone | no component, no radial impulse API (radial damage exists in `DamageSystem`) |
+| Wind | wind directional source (render only) | Wind Zone (trees) | render wind only, no physical wind |
+| Substepping and async | yes | fixed timestep | yes |
+| Replication with rollback and resimulation | Network Physics, Mover | none | world `SaveState` rollback in `Rollback/`; per-body state, delta packets and client reconcile in `PhysicsSnapshot.h` |
+| Fixed timestep interpolation | yes | Rigidbody interpolate | yes |
+| Kinematic platforms, one-way platforms | custom | PlatformEffector2D only | moving-platform velocity yes, one-way yes (`ContactModifier`, rigid bodies; not characters) |
+| Conveyors (surface velocity) | custom | SurfaceEffector2D only | yes (`ContactModifier.surfaceVelocity`) |
+| Moving platform character base | yes | custom | yes |
+| Climbing | Mover | custom | ladders and mantle yes |
+| Hit reactions | physical animation | none | physical animation component yes |
+| Debug visualisation, stat overlays | yes | physics debugger | shapes, AABB, COM, velocity, constraints, contacts, islands, broad phase layers; `stat physics` overlay |
+| Per-body gravity scale, max velocities, COM, inertia, sleep | yes | yes | no (bool gravity only) |
+
+## Added since the tables were written
+
+- **Contact delegates.** After every step `PhysicsSystem` broadcasts `OnCollisionEnterEvents` (and `OnCollisionStayEvents` while one is bound) once per side of each contact, with the surface type of both colliders' physical materials in `CollisionInfo`. The single-slot contact callbacks are not claimed by any engine system; contact sounds, destruction states, breakables, vehicle damage, vehicle audio and an actor's `OnHit` subscribe to the multicast delegates (`FPhysicsContactListener` in Game is the shared helper) and defer what a contact causes to their own update.
+- **Static change listeners.** A static body entering, leaving or moving reports its old and new world bounds to listeners once per pre-step, so caches built from static collision (roofs, cover, navigation) re-read only what changed.
+- **Height field edits in place.** A rectangle of a height field collider's samples is pushed into the live shape instead of rebuilding the body, which keeps the contacts standing on the terrain; bodies in the affected box are woken.
+- **Column rays.** A batch query returns the nearest and farthest surface each ray enters (a roof and a ground), with back faces ignored, and a broad-phase walk returns the highest body top over a box.
+- **LOD radii.** `p.LODSleepRadius` and `p.LODWakeRadius` are clamped so the wake radius stays strictly inside the sleep radius.
+
+## Prioritised gaps
+
+Value is for 3D games in general and for the first game, a server-authoritative co-op horror with a scanner. Effort is in days of focused work including a row and a guide.
+
+| # | Gap | Value | First game | Effort | Order |
+| --- | --- | --- | --- | --- | --- |
+| 1 | Rigid body tuning: gravity scale, max velocities, centre of mass offset, inertia scale, allow sleeping, start asleep, plus live setters | High | High: props that settle, sleep and do not tunnel | 1 | 1, done |
+| 2 | Missing collider shapes: cylinder, tapered capsule, tapered cylinder, compound sub-shape rotation | High | Medium | 1 | 2, done |
+| 3 | Force fields: radial, directional, vortex and wind volumes, plus radial impulse and explosion API | High | High: pushed props, doors, scares | 2 | 3, done |
+| 4 | Contact modifiers: one-way platforms, conveyor surface velocity, mass scaling | Medium | Medium | 2 | 4, done (rigid bodies and characters, except mass scale on characters) |
+| 5 | More constraint types as components: cone, swing-twist, pulley, gear, rack and pinion, path | Medium | Low | 3 | 5, done except swing-twist (ragdoll only) |
+| 6 | Scripting surface: force, torque, angular velocity, gravity scale, radial impulse, sleep, box and shape traces | High | High: Visual Scripting games need it | 1 | 6, partly done: gravity, velocity cap, sleep, radial impulse, force, torque |
+| 7 | Body state snapshot for replication and rollback helpers (position, rotation, velocities, sleep, deterministic checks) | High | High: dynamic props on clients | 3 | 7, done (`physics-snapshot-test`) |
+| 8 | Constraint and island debug views, limit gizmos | Medium | Low | 3 | constraint view, islands, broad phase layers and stats done; draggable anchor and limit gizmos next |
+| 9 | Rope and cable soft body (chain with LRA and edge constraints) | Medium | Low | 3 | next |
+| 10 | Vehicle anti-roll bars, motorcycle, tuning editor | Medium | None | 4 | anti-roll bars and the wheel debug view done (`vehicle-antiroll-test`); the motorcycle (`vehicle-world-test`) and the Vehicle Setup panel are in too |
+| 11 | Character-vs-character collision | Medium | Medium: co-op bodies pushing each other | 2 | 11, done (`character-contact-test`) |
+| 12 | Collide point, arbitrary shape queries, back-face and complex-versus-simple switches | Medium | Low | 2 | 12, done except arbitrary shape queries (`physics-query-extras-test`) |
+| 13 | Sensor detects static, activation listener | Low | Low | 1 | next |
+| 14 | Mutable compound, plane, offset centre of mass shapes | Low | None | 1 | mutable compound done; plane and offset centre of mass shapes next |
+| 15 | Block-world needs: shapes cooked off the game thread, batched static adds | High | None | 4 | done: `FPhysicsShapeCooker`, `CreateBodiesFromShapes` (the voxel-grid collider was removed with the voxel chunk stack); a `ColliderComponent` still builds its shape on the game thread, and batching `InitializeNewBodies` measured no gain at 4000 static bodies so it was left out |
+
+Items 1 to 3 and part of 6 landed in this lane; 4, 5 and 7 are the next candidates. Items 8 to 14 are listed as next because each needs editor work (gizmos, tuning panels) or a new simulation model that does not fit alongside the first seven without leaving something half finished.

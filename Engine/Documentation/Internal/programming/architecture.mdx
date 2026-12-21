@@ -1,0 +1,159 @@
+---
+title: Architecture
+description: How the engine source is organised into module groups, the dependency order between modules, and the per-module DLL and export-macro model.
+order: 1
+sources:
+  - Engine/Modules/Core/Include/Platform.h
+  - Tools/MowoBuildTool/src/MowoBuildTool.Core/Modules/ModuleResolver.cs
+  - Engine/Modules/EngineLoop/EngineLoop.Build.cs
+  - Engine/Modules/EngineLoop/Source/Engine.cpp
+  - Engine/Modules/Game/Include/EngineModularRegistry.h
+  - Engine/Modules/Core/Include/FModuleManager.h
+  - Engine/Modules/Platform/Include/PlatformAbstraction.h
+  - Engine/Modules/Core/Include/FMObjectArray.h
+  - Engine/Modules/Core/Include/CrashIpc.h
+  - Engine/Modules/Core/Include/FCrashHandler.h
+  - Engine/Modules/Core/Include/IConsoleManager.h
+  - Engine/Modules/Core/Include/DeferredReleaseFence.h
+  - Engine/Modules/Core/Source/FMObjectArray.cpp
+  - Engine/Modules/Core/Source/MObject.cpp
+  - Engine/Modules/Threading/Source/DeferredDeleteQueue.cpp
+  - Engine/Modules/MowoCrashReporter/Source/CrashWatchdog.cpp
+verifiedAt: 0ff6884be0
+---
+
+The engine is a set of shared libraries, one per module, layered in a strict dependency order. A lower module never includes a higher module's headers. On top sit the hosts: the editor and the game player, each a subclass of the same `Engine` class.
+
+## Source layout
+
+Every module is a directory under its tier folder. A module's own test files sit in its `Tests/` folder; the one test host that lists the module in `TestedModuleNames` compiles them, and the module never does.
+
+| Folder | What it holds | Ships in a game |
+| --- | --- | --- |
+| `Engine/Source/<Tier>/` (Security, Core, Platform, RHI, Render, Simulation, Assets, Audio, UI, Network, World, Gameplay, FeatureModules) | Everything a game may contain, in dependency order: a module depends on its own tier and lower ones, `TierRules` fails the build otherwise | Yes |
+| `Engine/Source/Editor/` | The editor, the project launcher, `EditorFramework` and licensing | No |
+| `Engine/Source/Hosts/` | The executables' modules and targets: the player, the editor and project-launcher targets (they ship or not with their tier), and the programs a user runs: the crash reporter, the engine setup, the version selector | Per host |
+| `Tools/` | Build-time programs: the build tool, the header tool, MpfBuilder, DataTool and others | No |
+| `Tests/` | The test hosts (CoreTests, RuntimeTests, RendererTests, NetTests, ProgramsTests, MowoEditorTests), the test kit, the sandbox game module | No |
+| `Engine/ThirdParty/` | Vendored libraries with their own rules files | Per library |
+| `Engine/Features/` | Engine Features (platform SDKs, importers, utilities), opt-in per project | When enabled |
+
+The engine has <Fact id="modules.length" /> modules. [Engine modules](/docs/reference/engine-modules/) lists them with their group and API page.
+
+## Dependency order
+
+From the bottom up:
+
+1. **Data**, **Math** and **Platform.** Data is the document model with its YAML and `.mbd` codecs, and Math the header-only vector library. Platform is the platform abstraction layer, the only module with OS-specific code. See [Platform abstraction](/docs/programming/platform-abstraction/).
+2. **Foundation:** Core, Logging, Memory, Threading, Events, Serialization, Reflection, ECS, Components, Filesystem, Input, Project, Http.
+3. **Graphics and simulation:** RHI and its backends (D3D12, Vulkan, D3D11, Metal), Renderer, DebugDraw, Camera, Animation, Physics, Audio, Particles, MSL (the Mowo Simulation Lattice contract: tiers, profiles and the domain interface that Game and AINavigation share), Networking, Volumes.
+4. **UI and content:** Miri (the UI framework the editor and games share), MiriGraphics (the game-UI layer over Miri), Visual Scripting, AssetFormats.
+5. **The game framework,** bottom to top: AssetSystem (assets, the registry, importers), SceneTypes (render components and the CPU side of terrain and water), Game (scenes, actors, `MWorld`, gameplay), SceneRenderer (the scene renderer). A headless host does not link SceneRenderer.
+6. **EngineLoop** (binary `MowoEngine`): the `Engine` class, the window and the frame loop. **GameHost**: the game player as a library.
+7. **Hosts:** MowoGame (the player), MowoEditor, and the programs.
+
+<Flow steps={["Platform · Math · Data", "Core and foundation", "RHI · Renderer · Physics · Audio", "Miri · Visual Scripting", "AssetSystem → SceneTypes → Game → SceneRenderer", "EngineLoop", "Hosts"]} highlight={4} caption="Each tier may include the tiers below it, never the ones above." />
+
+### Calls up go through hooks
+
+When a lower module has to act on a higher one, the higher module installs a function pointer at load. Game, for example, renders a scene through a hook that SceneRenderer installs, which is how a headless host runs the same Game module without the renderer. Keep to this pattern: add a hook in the lower module rather than an upward include.
+
+### Feature modules
+
+AINavigation, VoiceChat, Narrative, Destruction, GeometryTools, Sequencer and PCG sit above the engine umbrella, so the engine cannot link them. `Engine::LoadFeatureModules` loads each by name before Features load, and each registers its scene systems, serializers and reflected types itself. A feature module whose binary is missing is skipped with a log line. <Source path="Engine/Modules/EngineLoop/Source/Engine.cpp" />
+
+A feature module never depends on a Feature. What a game opts into (platform SDKs, optional systems) is a Feature instead; see [Writing a Feature](/docs/programming/features/).
+
+## One DLL per module
+
+Every runtime module builds as a shared library in a modular build (the editor, `debug` and `dev` builds). A `release`, `profile` or monolithic build links the same modules into one executable.
+
+### Export macros
+
+Each module has its own export macro, `<MODULE>_API` (the module name upper-cased): `CORE_API`, `ECS_API`, `GAME_API`, `HTTP_API` and so on. The build tool defines it on the command line: `dllexport` while that module compiles, `dllimport` in every module that can see its headers, and empty in a monolithic or non-Windows build. No header defines one, and a new module, Feature gets its macro without writing anything. <Source path="Tools/MowoBuildTool/src/MowoBuildTool.Core/Modules/ModuleResolver.cs" />
+
+You do not define anything in your rules file for this. The build tool also gives every C++ module a private `MOWO_BUILD_<MODULE>` define and a public `MW_DYNAMIC_LINK`, which a monolithic build drops; code that has to know whether it is in its own module or behind a DLL boundary reads those.
+
+EngineLoop is the exception: its symbols use `MOWO_API`, which is `dllexport` in any module compiled with `MW_BUILD_DLL`. New code uses its own module's macro, never `MOWO_API`.
+
+### Rules for exported code
+
+- **Header-only classes get no macro.** There is nothing to export.
+- **A class with static state uses its owner's macro.** Function-local statics in inline members (singletons, counters) resolve through the import table when the class is `dllimport`, so all modules share one copy. A class marked `MOWO_API` or with no macro at all gets one copy per DLL, silently.
+- **The owning module must compile the header.** Exported inline members are emitted only by translation units that see the `dllexport` declaration. If no `.cpp` in the owning module includes the header, consumers fail to link.
+- **Delete copy operations on exported classes with `unique_ptr` members.**
+- **Export explicit template instantiations** instead of relying on implicit instantiation across the boundary.
+- **Pass function pointers, not `std::function`, across a Feature boundary** for anything a registry keeps. Each image owns its allocator.
+
+<Callout type="warning">
+Changing the layout of a public struct or enum in a shared library is an ABI break. Rebuild every target after such a change; a stale executable crashes on the mismatch. Features and game modules are protected by the module ABI check described in [Writing a Feature](/docs/programming/features/#the-module-abi-check).
+</Callout>
+
+### Include paths
+
+A public header is included through its module's folder: `Engine/Modules/Physics/Include/…` is included as `"Physics/…"`. Headers that only engine modules may use go in `Shared/` instead of `Api/`; the build puts `Shared/` on the include path of engine modules only, never of Features or projects. The RHI backends are the main example: game code reaches a backend only through `RHI/`.
+
+EngineLoop's headers are in `Api/` like every module's, so `#include "Engine.h"` resolves for every module that depends on EngineLoop; rules that name the folder use `EngineLoopIncludeDirectory` (`EngineLoopPrivateDirectory` is an older alias for the same folder). <Source path="Engine/Modules/EngineLoop/EngineLoop.Build.cs" />
+
+## Actor and entity identity
+
+An actor is its backing entity: `AActor::GetBackingEntity` holds the entity id and `MWorld::FindActorByEntity` maps it back through one index kept in step by `RegisterActor` and the eject paths, with no second id space. An entity may exist with no actor. `MWorld::EjectActorKeepEntity` and `AdoptActorOnEntity` move an actor off and onto an existing entity without touching the entity (the ordinary `EjectActor` and `AdoptActor` destroy and create it), and `MActorFacadeSubsystem` drives them from viewer distance through `FActorPool`. The actor setters write the root pose into the entity's `TransformComponent` directly when the root has no attach parent; attached roots, physics write-back and the per-frame `SyncActorTransforms` pass remain, because component world transforms are still composed on the actor side. `FComponentRequirements` (ECS) holds the required-component table that `World::AddComponent` and `AddComponentByID` consult.
+
+## Garbage collector internals
+
+`FMObjectArray` (Core) owns the object registry and the collector. The incremental cycle is a state machine, so no frame pays for a pass over every object:
+
+- **Begin** only bumps the mark epoch (an object is marked when its stamp equals it; no slot is cleared).
+- **Mark stages**, each resumable from a cursor under the per-step budget: seed the roots, seed the `FGCObject` referencers, trace the worklist (checks the clock every 32 objects), then re-ask the referencers until a full pass finds nothing new. A root removed behind the cursor shades the root the swap moved; a referencer removed behind it restarts the pass.
+- **Dead scan** (entered as `Sweeping`) walks the slot table from a cursor, flags unmarked objects pending-kill and queues them; deletion then runs at most `mowo.GC.SweepBudget` per step. Objects registered after the cycle began are stamped marked on `Register`, so they are never found dead.
+- A bounded step (`budgetMs > 0`) scans at most `FMObjectArray::kStepScanCap` slots, roots and referencers in total, whatever the clock says; `GetLastStepScanCount()` reports it and `gc-step-bounded` pins it. `budgetMs <= 0` (`FinishIncrementalCollect`) is unbounded.
+
+The write barrier (`NotifyReferenceWrite`) is lock-free on the common paths: a seq_cst phase load (deliberately not acquire; see `engine-architecture.md`), then an atomic mark-stamp compare, then an append to the calling thread's own grey buffer under that buffer's private lock. The collector drains the buffers into the worklist at the start of every mark loop. When the mark is complete it flips the phase to `Sweeping` first and drains once more; a barrier call re-reads the phase under its buffer's lock, so each write is either drained or sees the phase has moved on. A thread that exits leaves a retired buffer the next drain drops. A buffer past `kGreyBufferCap` falls back to the shared worklist under `m_mu`.
+
+Core is below Logging, so a finished collection leaves an `FGCCollectSummary` (`TakeCollectSummary`: live before and after, freed, objects still waiting to finish destroying, references eliminated, time in the collector, steps and wall time) and the engine loop prints it at Debug when `mowo.GC.Log` is on and feeds `GC.CollectorMs`, `GC.Freed` and `GC.Steps` to the trace and the profiler plots. `mowo.GC.Refs` (`FindReferenceChain`) and `mowo.GC.Verify` / `mowo.GC.VerifyNow` (`VerifyReferences`) are registered by the engine loop for the same reason. The verify pass never dereferences a referent: it builds the set of registered objects and checks every root, outer, reflected reference and destroy-wait entry against it, and asks the referencers last because a referencer that reports a freed object is dereferenced by the collector itself.
+
+### Two-phase destroy
+
+The sweep calls `ConditionalBeginDestroy` on every dead object of the batch first, then `FinishOrKeep`: an object whose `IsReadyForFinishDestroy` answers false goes on `m_pendingFinishDestroy`, and so does every object on its outer chain, so no inner outlives its outer. `ProcessPendingFinishDestroy` (once a frame from the engine loop, and at the start of every collection) finishes and deletes what became ready; the waiters are seeded as mark roots so nothing they reference is freed under them. A module unload that purged objects still waiting forces `FlushPendingFinishDestroy`, which runs the drain hook and then finishes everything, ready or not, after its timeout.
+
+`FDeferredReleaseFence` (Core) is the usual answer to "ready": `BeginFence(release)` hands a release to the issue hook Threading installs, which queues it on the render thread behind the frame's commands and then into `DeferredDeleteQueue`, so it runs after the frames that could still read the resource. With no hook (a tool, a test without the threading module) the fence retires at once. The engine loop installs the drain hook while the renderer is up. It queues a marker on the render thread and then the RHI thread and waits for each until a deadline (`FlushPendingFinishDestroy`'s timeout), logging the thread that missed it; only when both answered does it wait for the GPU, through `Renderer::WaitIdleFor` with what is left of the same deadline, and flush the deferred-delete queue, so nothing is freed under a reader. On the main thread that wait sits in an `FCrashGpuWaitScope`, so the crash watchdog still names a GPU past its threshold. `RendererContext::WaitIdleFor` is the timed device wait on every backend: D3D12 signals a fence per queue and waits with `SetEventOnCompletion` and a bounded `WaitForSingleObject`; Vulkan submits an empty batch with a fence per queue and calls `vkWaitForFences` with a timeout; Metal commits an empty command buffer per queue whose completion handler signals a dispatch semaphore, waited with a timeout (and Metal 4's shared event with `waitUntilSignaledValue`); D3D11 polls an event query until the deadline; A D3D12 or Vulkan fence left pending by a timeout is never reused, since a late signal would confuse a newer waiter, and is destroyed at shutdown. On those two backends the fences are submitted on the RHI thread, so the wait first hands the submission over with `FRHIThread::ExecuteSyncFor` under the same deadline; an RHI thread that does not answer is logged with its current phase, reported once per process through the watchdog (`FCrashHandler::WriteEnsureReport`, all thread stacks, not fatal), and the wait returns false without touching the queues; the command owns its captures, so when the RHI thread frees up later it still runs, and on Vulkan it parks its own fences. Vulkan with frame generation first waits for the frame-interpolation proxy's queued presents with `FrameGenWaitForPresentsFor`, which runs the runtime's unbounded wait on a helper thread; a proxy that misses the deadline is logged, left alive (destroying it under a wedged present would fault) and replaced at the next swapchain creation. Called from the render thread it skips its own queue, and from the RHI thread it releases nothing, since that thread may hold the render thread's next submission. `MStaticMeshComponent` releases its default material through a fence.
+
+### Object names and defaults
+
+`FObjectFactory::NewObject` names an object uniquely within its outer through an index keyed by (outer, name) in `MObject.cpp`; `SetName`, `SetOuter` and the destructor keep it in step, and a lookup re-resolves the indexed object by slot and serial, so a stale entry is pruned rather than trusted. Objects with no outer or the `None` name are not indexed. A zero-argument `NewObject` then copies the class default object's reflected values when the default object already exists (never creating it), through each property row's `copyAssign`, which MHT's value ops fill only for types that copy safely (arithmetic, enums, strings, `TObjectPtr`, standard containers of those). A row with no `copyAssign` whose type names a registered `MSTRUCT` (`FMStructRegistry`, size checked) is copied through that struct's operator=, whole, references inside included; a vector, map or set without one recurses through the value ops' `elementOps` / `keyOps` and the type's template arguments, to any depth, after checking every part can be copied (a map or set is cleared and refilled through `containerAdd`). A container with a part that has no copy, or that holds object pointers, is left as it was. Object references are copied only from an explicit archetype (`NewObjectFromTemplate`), never into the archetype or its inners, and the copied referents are shaded by hand because container copies construct rather than assign. `GetDefaultObject` is serialised by a lock, so two threads asking for the first time build one default object.
+
+## Render-thread console variables
+
+A cvar registered with `EConsoleVariableFlags::RenderThreadSafe` is kept on a list in `IConsoleManager`, and its render copy starts at the registered value. Every write (`Set`, `SetFromString`, `ResetToDefault`) captures the live value into a one-entry `FConsoleVariableRenderSnapshot` and hands its publish to the render command hook, which Threading sets to `FRenderingThread::Enqueue`: the copy changes between the render commands queued before the write and those after it, as UE's render-thread-safe cvars do. A write on the render thread queues behind the command it runs in, so the rest of that frame keeps its value. With no hook, or the render thread off, the publish runs at once. The render thread marks itself (`SetRenderCopyReaderThread`), and `Get()` there answers the copy; `GetValueAsString` and the capture always read the live value. Publish holds the registry's shared lock and skips a cvar unregistered since the write. The scene renderer's cvars (all but the bridge, device-profile and quality-tier files) and the RHI's render-path cvars (render graph, upscalers, frame generation, BLAS compaction, HDR output, PSO cache, D3D12 and Vulkan command buffers) are registered this way; `r.Upscaler`, `r.UpscalerQuality` and `r.FrameGeneration` are not, because render code writes them back and reads them in the same frame.
+
+## Console variable editor metadata
+
+A cvar is registered with `EConsoleVariableFlags` and, optionally, an `FCVarEditorMeta` (category, range, units; or `InternalReason` for a value no editor surface should show). `EConsoleVariableFlags::DebugOnly` marks a debug view, log or stats switch, verify or A/B kill switch: it lives in the Console Variables browser and the viewport Show menu, never on a settings page, so the editor coverage gate does not ask for a row, and it stays off the published reference. `RegisterCommand` takes the same flag for a diagnostic command (`GetCommandFlags` reads it back). `IConsoleManager::SetEditorMeta(name, meta)` attaches metadata by name to a cvar registered where it cannot be passed (a macro, a table of names), also when it registers later. A write with `SetByName` is remembered and replayed when the cvar's module registers it again; a session-only write (an editor panel trying a scalability value) is held at its `setBy` priority but not remembered, so it does not outlive the session. `FConfigAccessRecorder` records the cvar and config reads a cook step made, so the cook stamps its output with those name and value pairs and recooks when one moved.
+
+## Hang detection and thread heartbeats
+
+The crash watchdog (MowoCrashReporter in `--watchdog` mode) shares a fixed block with the host process (`FCrashIpcShared`, `FCrashIpcSharedPosix`; bump `FCrashIpc::kVersion` on any layout change). The main thread bumps `heartbeat` once a frame through `FCrashHandler::Heartbeat`; `mowo.HangDetection.ThresholdSec` (60 seconds) without a bump after the first one is a hang, and the watchdog writes a `crash_*_hang` dump and sidecar and leaves the process running.
+
+The block also carries a small table of per-thread slots (`FCrashIpcThreadBeat`: a counter, an idle/busy state and a name). `FCrashHandler::RegisterHeartbeatThread` claims a slot and `ThreadHeartbeat(slot, busy)` beats it. The render thread and the RHI thread publish theirs from `FThreadPhase::Set`: every phase change is a beat, and the phase `idle` marks the thread as waiting for work. The watchdog reports a registered thread only when it is busy and its counter has not moved for the threshold, so a thread that sits idle between frames is healthy and one parked inside a command or a driver call is named. The sidecar's `reason` line and its `stalled_threads` tag list the stalled threads, with `main thread` first when the main loop stopped as well; a main thread that merely waits on a stuck render thread therefore no longer hides it. `MOWO_WATCHDOG_HANG_MS` shortens the threshold for tests, and `SuppressHangDetection` turns the whole watch off. <Source path="Engine/Modules/Core/Include/FCrashHandler.h" /> <Source path="Engine/Modules/Threading/Include/FThreadPhase.h" />
+
+The block's `FCrashIpcHangWatch` (version 5) carries what the heartbeat cannot: the three thresholds the engine loop republishes every frame from its `mowo.HangDetection.*` cvars (`SetHangThresholds`; the environment variable still wins for the main one), a GPU-wait depth and a presented-frame count. The engine loop wraps every main-thread wait that only the render thread, the RHI thread, the GPU or the present can end in `FCrashGpuWaitScope` (the loop-top drains, `Renderer::BeginFrame`, `EndFrame` and `Present`, and the same in the modal-loop frame) and publishes `Renderer::GetPresentedFrameCount` with each heartbeat. Once a frame has been presented, a wait the watchdog has seen last for the GPU threshold with no new frame is reported early as `reason = gpu_hang` with subject `GPU or present`, and stands for the main-thread report of that stall. A main-thread stall between the hitch threshold and the hang threshold, after the first frame, gets a `hitch_<time>_<n>` capture with `FCrashIpc::kHitchMinidumpTypeFlags` (thread stacks only) and a sidecar that is not a crash report; at most `kMaxHitchCapturesPerSession` per watchdog and the newest `kMaxHitchCapturesKept` per crash folder. The `crash-hang-e2e` row covers the main thread, a stuck render thread, a GPU wait and a hitch through the `--crash-test-hang*` and `--crash-test-hitch` children.
+
+## Pawn state the engine saves and travels
+
+The engine owns no gameplay components, so SaveGame, level travel and the Kill Z handling never look a pawn's health (or ammo, or inventory) up by type. A game module implements `IPawnStateProvider` (`Game/PawnStateProvider.h`) for each piece of state and registers it with `FPawnStateProviderRegistry::Get().Register(provider)`, which returns a handle for `Unregister`. A provider whose module unloads is dropped by the registry itself.
+
+- `GetStateKey()` names the record on disk and in travel payloads; it must stay stable. `CaptureState` writes an opaque data node, `RestoreState` reads it back; the engine never interprets it.
+- SaveGame writes one `State` node per provider under `Player/PawnState`.
+- `FTravelPlayerState::PawnState` carries the same entries across a travel.
+- `HandleOutOfWorld` lets the provider that owns the pawn's death kill a pawn that fell below Kill Z (`Killed`, `AlreadyDead` or `NotHandled`).
+- A provider for state of any actor, not only the player's pawn, registers an `FPersistentStateProvider` with `FPersistentStateProviderRegistry` instead (an NPC's health comes back dead without its death firing twice).
+
+The health provider sits beside `MHealthComponent` (`RegisterHealthPawnStateProvider`), so it moves with the component into whatever game module owns it.
+
+## Data formats
+
+- **Data documents** (`.mat`, `.prefab`, `.scene` and the other asset files) are the format for game data, with a YAML text encoding and the `.mbd` binary one. See [Content pipeline](/docs/content-pipeline/).
+- **YAML** in Unreal's layered config model is the format for configuration. See [Project files](/docs/reference/project-files/).
+- **JSON** is used only for formats someone else defines (MCP, the Visual Scripting debugger's DAP, glTF, web services); nlohmann is a private dependency of those modules (`NlohmannPrivacyTests`). The `.mproject`, `.mfeature` and `.mmod` manifests are YAML through `FDataPlainFile`.
+
+Every file type has exactly one extension, listed in one table; see [File types](/docs/reference/file-types/).

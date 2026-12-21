@@ -1,0 +1,36 @@
+---
+title: Responsive mode (CMiriThrottleManager)
+description: How a menu or a held UI drag tells the host to skip optional work, who enters it, and what the editor skips.
+order: 4
+sources:
+  - Engine/Modules/Miri/Include/CMiriThrottleManager.h
+  - Engine/Modules/Miri/Source/CMiriThrottleManager.cpp
+  - Engine/Modules/Miri/Include/MMenu.h
+  - Engine/Modules/Miri/Source/MMenu.cpp
+  - Engine/Modules/Miri/Source/CMiriInputProcessor.cpp
+  - Engine/Modules/MowoEditor/Source/MEditorEngine.cpp
+  - Engine/Modules/MowoEditor/Source/ViewportPanel.cpp
+verifiedAt: f488e61843
+---
+
+`Miri::CMiriThrottleManager` is the engine's version of UE's `FSlateThrottleManager`: a counter of interactions that want the frame to themselves. While at least one holds a handle, `IsAllowingExpensiveTasks()` answers false and a host skips work nobody is waiting on. `miri.AllowThrottling 0` makes it answer true always.
+
+## Who enters
+
+- **`CMiriMenuStack`** enters when the first menu is pushed and leaves when the stack is empty again, however it empties (`PopMenu`, `DismissAbove`, `DismissAll`); one handle covers the whole stack.
+- **`CMiriInputProcessor`** enters on a *handled* mouse-down and leaves on the next mouse-up. A press whose widget path contains an `MViewport` opts out: holding a viewport still while the user drags inside it would freeze what is being dragged. A press taken by mouse capture does not enter.
+
+Anything else that starts a long interaction takes a handle with `FMiriThrottleScope` or `Enter` / `Leave`. A handle left twice is ignored; the manager takes a mutex, so any thread may enter.
+
+## What the editor skips
+
+`MEditorEngine::UpdateIdleSceneRender` reads the manager once a frame:
+
+- the level viewports' `ProducePane` (editing only, never during Play in Editor), via `SetSceneRenderThrottled`; a Details live edit (`EditorDetailsPanel::IsLiveEditActive`) lifts it so a dragged slider still shows;
+- `m_thumbnails->Tick` and `FAssetPreviewScene::PrewarmRenderer`.
+
+The viewport hold (`editor.IdleSkipSceneRender`, see the viewport guide) is separate: it decides *whether the picture changed*, the throttle decides *whether this is a moment to draw it*.
+
+## Tests
+
+`editor-responsive-mode-menu` opens a menu right after a setting change woke the viewport and asserts no scene render while it is open and a render after it closes.

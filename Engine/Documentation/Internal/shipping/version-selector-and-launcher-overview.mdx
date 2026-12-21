@@ -1,0 +1,75 @@
+---
+title: Version selector and Project Launcher
+sidebarTitle: Version selector and Project Launcher
+description: "How MowoVersionSelector, the engine registry and the Project Launcher fit together, and what each one owns."
+order: 11
+sources:
+  - Engine/Modules/MowoVersionSelector/Source/MowoVersionSelector.cpp
+  - Engine/Modules/MowoVersionSelector/MowoVersionSelector.Target.cs
+  - Engine/Modules/MowoVersionSelector/MowoVersionSelector.Build.cs
+  - Engine/Modules/Project/Include/EngineRegistry.h
+  - Engine/Modules/Project/Source/EngineRegistry.cpp
+  - Engine/Modules/MowoProjectLauncher/Source/MLauncherEngine.cpp
+  - Engine/Modules/MowoProjectLauncher/Source/LauncherEngineInstalls.cpp
+verifiedAt: d6595b8426
+---
+
+Two programs choose and open engines, and they are easy to confuse. This page says what each one is for, so a change goes to the right place.
+
+| Program | Audience | Job | Lives in |
+|---|---|---|---|
+| `MowoVersionSelector` | the OS shell, the installer | Keep the per-user list of engines, own the `.mproject` association, route a project to its engine | `Engine/Source/Hosts/VersionSelector` |
+| Mowo Project Launcher (`MowoProjectLauncher`) | developers | Pick or create a project, list, remove and uninstall installed engines | `Engine/Source/Editor/ProjectLauncher` |
+
+Both work on engines through the engine registry.
+
+## The version selector
+
+`MowoVersionSelector` is a console program with no engine behind it: its module depends on Core, Logging, Platform, Project and Serialization only. It runs on every double-click of a project file, before any engine is chosen, so it must stay small and quick to start. Its target is a `Program`, so it always links monolithic and is deployed beside the shared tree's executables ([Programs](/docs/build-tool/programs/#how-a-full-tree-build-builds-its-programs)). The commands are listed in that page; the rest of this section is what they act on.
+
+### The registry
+
+`FEngineRegistry` (`Project/EngineRegistry.h`) is the only code that reads or writes the list. The file is `InstalledEngines.yaml` in the shared (Common) config folder, one `Installations` section of `Identifier: Root` keys. A file is used rather than the Windows registry so every OS shares one format.
+
+- An installed build registers under its short version (`0.3.0`: the marker's `EngineVersion` with any suffix cut). A second installed build of the same version, and every source tree, gets a GUID in braces. Registering a root that is already present returns the identifier it already has, so a project that points at it stays valid.
+- `List()` skips entries whose root is not a directory but leaves them in the file, because an unplugged drive is not an uninstall.
+- A root is an engine root when it carries `InstalledBuild.txt` (an installed build) or `Engine/EngineManifest.yaml` (a source tree). The version of a source tree is `engine.version` major.minor.patch from that manifest.
+
+### How a project finds its engine
+
+A project names its engine in the `.mproject` as `project.engineAssociation`, falling back to `project.engineVersion` with any suffix cut. `ResolveProjectEngineRoot` looks the name up by identifier, then by matching version. When nothing fits, the `editor`, `game` and `projectfiles` verbs print that the project asks for an engine that is not registered and use the selector's own engine, and when that is the shared copy under Common (which belongs to no engine) they fall back to the newest installed one (`NewestInstalledRoot`).
+
+`switch` rewrites the association and keeps `project.engineVersion` in step with it, so the editor's own version check does not disagree with the switch.
+
+Once the root is known, `FindEditor` and `FindGame` search `Output/<Platform>/<folder>` over `BuildFolderPreference`: the configuration an installed build's marker names, else `dev` then `debug`, and never a sanitizer, analyze or installed-build variant, so Open always starts the same editor. `projectfiles` needs the build tool (`mbt.cmd` or `mbt.sh` at the root of a source tree) and says so when run against an installed build.
+
+### The file association
+
+`associate` registers four verbs under the ProgId `Mowo.Project` through `FPlatformFileAssociations`: Open (`editor`), Launch game (`game`), Generate project files (`projectfiles`) and Switch engine version (`switch`). Rules worth knowing:
+
+- A source build yields to an installed engine. When the selector is not in an installed build and an installed engine is registered, `associate` prints that an installed engine owns the extension and does nothing, unless `--force` is passed.
+- On a platform whose document types come from the app bundle (macOS), `associate` has nothing to register and fails with that message.
+- The extension is `FFileTypes::Extension(EFileType::Project)`; the selector never spells it.
+
+### Install and uninstall
+
+The editor's MSI runs `MowoVersionSelector register` after `InstallFiles`, so the Project Launcher lists a version before it was ever started, and the uninstaller runs `unregister <root>` (it knows its folder, not the identifier, so `unregister` accepts either). `remove-user-data` is the uninstaller's "remove caches and settings" step: the shared Common folder serves every engine line, so it goes only with the last engine registered; this line's versioned folder is the MSI's to remove ([Installed editor build](/docs/shipping/installed-editor-build/)).
+
+## The Project Launcher
+
+The Project Launcher reads the registry through `FEngineRegistry` for its engine list and its Open action, and lists, removes and uninstalls installed engines (`FEngineInstallUsage`, [Engine install](/docs/shipping/engine-install/)); it downloads nothing. It is an editor-tier module, a program of the developer's machine. It is not what the OS runs for a double-click: that is the selector.
+
+## Where to make a change
+
+| Change | Where |
+|---|---|
+| A new verb on a `.mproject` right-click menu | `CommandAssociate` in the selector, then `args` parsing in `main` |
+| How an identifier is minted or an engine is recognised | `FEngineRegistry`, never a second copy in a program |
+| Which editor build Open starts | `BuildFolderPreference` |
+| What an uninstall removes | `RemoveUserData` and `remove-user-data` |
+
+## Related
+
+- [Programs](/docs/build-tool/programs/)
+- [Installed editor build](/docs/shipping/installed-editor-build/)
+- [Engine install](/docs/shipping/engine-install/)

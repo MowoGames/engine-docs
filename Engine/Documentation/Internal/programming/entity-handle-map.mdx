@@ -1,0 +1,45 @@
+---
+title: Per-entity state keyed by world slot
+description: How a system keeps data per entity without hashing the 64-bit id, when a stable-address mode is needed, and which systems use it.
+order: 45
+sources:
+  - Engine/Modules/ECS/Include/EntityHandleMap.h
+  - Engine/Modules/AINavigation/Include/AIPerceptionSystem.h
+  - Engine/Modules/AINavigation/Include/ScheduleSystem.h
+  - Engine/Modules/AINavigation/Include/SituationSystem.h
+  - Engine/Modules/AINavigation/Include/AINoiseMap.h
+  - Engine/Modules/AINavigation/Include/NavGeometryCache.h
+  - Engine/Modules/Destruction/Include/DestructionSystem.h
+  - Engine/Modules/Networking/Include/AuthorityLease.h
+  - Engine/Modules/Game/Include/PushLeasePolicy.h
+verifiedAt: d6595b8426
+---
+
+A system that keeps state per entity used to key a hash map on the entity's 64-bit id. `TEntityHandleMap<V>` keeps the cell in the entity's own world slot instead: a lookup is the slot index (one probe in the world's table, or none when the caller already holds the hint) plus one array read, and a walk is a linear pass over a dense array <Source symbol="TEntityHandleMap" />.
+
+## A recycled slot starts fresh
+
+A cell remembers the id it was written for. When the world destroys an entity and a new one takes its slot, `Find` compares ids and answers nothing for the new entity until `FindOrAdd` resets the cell to a default value, so the new entity never inherits the old one's perceiver state, claim or knowledge. `Prune(world)` drops the cells of entities that no longer exist; `Erase` finds a dead id's cell by a scan, because a destroyed entity has no slot to look up.
+
+## Stable addresses
+
+The default storage is a vector, which moves every cell when it grows. A system whose public API hands out a pointer into per-entity state (`AIPerceptionSystem::GetKnownActors`, `FSituationSystem::GetKnowledge`, which `UpdatePropagation` holds for two agents at once while a third can be added) needs the cells to stay where they are. `TEntityHandleMap<V, true>` stores them in a deque, whose growth never moves a stored cell, so the pointer stays valid until that entity's cell is erased. The other families return values, not pointers, and keep the cheaper vector.
+
+## Who uses it
+
+| Family | Map | Mode |
+|---|---|---|
+| Perception | per-perceiver state; last scent point | stable; vector |
+| Schedule | agent to claimed point; point to claim count | vector |
+| Situation | per-agent knowledge records | stable, pruned each update |
+| Noise map | energy each instigator has put into the map; `Deposit` and `GetInstigatorEnergy` take the world | vector, pruned each `Advance` |
+| Navigation geometry cache | one immutable piece per mesh entity; `Pump` and `Remove` take the world | vector, pruned each `Pump` |
+| Destruction | standing remnant piece to its cluster and slot | vector, pruned each update |
+| Authority lease | host leases, client leases, pending requests, return blends, observed holders | vector, observed holders pruned each client update |
+| Push lease policy | pushed props and their re-ask cooldowns | vector |
+
+Rows: `entity-handle-map-stable-test` (the container), `entity-handle-map-ai-test` (perception, schedule, situation), `ai-noise-map-test` (a destroyed instigator is forgotten at once), `nav-geometry-cache-test` (a piece of an entity destroyed without a `Remove` is dropped, a recycled slot gets its own piece), `destruction-connectivity-test` (a remnant destroyed from outside stops being one) and `net-lease-handle-map-test` (a prop destroyed under a lease is gone from the tables in the same frame). Each family has one row that recycles a slot and one that holds a pointer across growth where its API returns one.
+
+## Dead entities
+
+`Find` of a destroyed entity answers nothing at once, where a hash map kept answering until someone erased the entry. A table that must still act on the death (the lease system reports a lost lease to its listeners) walks its cells with `ForEach`, which does not ask the world, and erases by scan. Anything that must outlive its entity belongs in a hash map.

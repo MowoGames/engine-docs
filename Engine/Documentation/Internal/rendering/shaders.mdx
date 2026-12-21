@@ -1,0 +1,301 @@
+---
+title: Shaders
+description: How Mowo compiles one HLSL source to SPIR-V, DXIL, DXBC and MSL, virtual include paths, binding macros, the manifest and costs, hot reload and rules.
+order: 15
+sources:
+  - Engine/Shaders/Public/MowoBindings.hlsli
+  - Engine/Shaders/Public/MowoWave.hlsli
+  - Engine/Shaders/Public/MowoView.hlsli
+  - Engine/Shaders/Public/MowoTemporal.hlsli
+  - Engine/Shaders/Public/MowoBlueNoise.hlsli
+  - Engine/Modules/Renderer/Include/SceneRendererResources.h
+  - Engine/Modules/SceneRenderer/Include/ViewTemporal.h
+  - Engine/Modules/SceneRenderer/Source/ViewTemporal.cpp
+  - Engine/Modules/SceneRenderer/Source/SceneRenderer.cpp
+  - Engine/Shaders/Private/PostProcess/MotionBlurVelocity.hlsl
+  - Engine/Shaders/Private/PostProcess/GTAO.hlsl
+  - Engine/Shaders/Private/GBuffer/FoliageCullHiZ.comp.hlsl
+  - Engine/Modules/RHI/Include/ShaderPlatform.h
+  - Tools/MowoBuildTool/src/MowoBuildTool.Core/Shaders/ShaderBackendCompilers.cs
+  - Tools/MowoBuildTool/src/MowoBuildTool.Core/Shaders/ShaderCompiler.cs
+  - Tools/MowoBuildTool/src/MowoBuildTool.Core/Shaders/ShaderManifestWriter.cs
+  - Tools/MowoBuildTool/src/MowoBuildTool.Core/Shaders/ShaderInstructionCost.cs
+  - Tools/MowoBuildTool/src/MowoBuildTool.Core/Shaders/ShaderMatrixReport.cs
+  - Tools/MowoBuildTool/src/MowoBuildTool.Tests/Shaders/ShaderDiscoveryTests.cs
+  - Engine/Shaders/Private/Forward/ForwardLit.hlsl
+  - Engine/Shaders/Public/LitVertex.hlsli
+  - Engine/Shaders/Shared/MowoSharedTypes.hlsli
+  - Engine/Shaders/Private/PostProcess/FXAA.hlsl
+  - Engine/Modules/RHI/Include/Shader.h
+  - Engine/Modules/RHI/Include/ShaderPath.h
+  - Engine/Modules/RHI/Include/ShaderBlobLoader.h
+  - Engine/Modules/RHI/Include/ShaderPermutation.h
+  - Engine/Modules/EngineLoop/Source/Engine.cpp
+  - Engine/Modules/MowoEditor/Source/MEditorEngine.cpp
+  - Tools/MowoBuildTool/src/MowoBuildTool/Commands/ShadersCommand.cs
+  - Engine/Modules/Renderer/Include/MaterialShaderCompileService.h
+  - Engine/Modules/Renderer/Source/MaterialShaderCompileService.cpp
+  - Engine/Modules/EditorAssetFramework/Source/MaterialShaderCompiler.cpp
+  - Engine/Modules/RHI/Source/ShaderBlobLoader.cpp
+  - Tools/MowoBuildTool/src/MowoBuildTool.Core/Shaders/ShaderReflection.cs
+verifiedAt: ddf1c1a43c
+---
+
+Every engine shader is written once in HLSL under `Engine/Shaders/` and compiled for every backend. `mbt shaders` produces a blob per target for every shader variant and stage and packs them into `Shaders.mpf`, which each backend reads at runtime.
+
+## One source, a blob per target
+
+<Flow steps={["HLSL in Engine/Shaders", "DXC to SPIR-V (Vulkan)", "DXC to DXIL (D3D12)", "FXC to DXBC (D3D11)", "spirv-cross to MSL (Metal)", "Shaders.mpf"]} caption="mbt shaders compiles every variant and stage per target and packs the blobs into one archive." />
+
+| Target | Backend | Compiler |
+|---|---|---|
+| SPIR-V | Vulkan | DXC |
+| DXIL | Direct3D 12 | DXC |
+| DXBC (Shader Model 5.0) | Direct3D 11 | FXC |
+| MSL | Metal | spirv-cross; `--metallib` on a Mac also builds `.metallib` |
+
+Without `--targets`, `mbt shaders` builds the set for the platform: Windows gets SPIR-V, DXIL and DXBC; macOS gets SPIR-V and MSL. The compilers are vendored, so no separate SDK is needed.
+
+Some shaders cannot run on every backend, such as mesh shaders and ray-query variants on D3D11. Those are excluded from that target, and the backend gates the feature off through its capabilities before it asks for them. `mbt shaders --report-matrix --check` fails when a variant that should compile stops compiling.
+
+## Build shaders
+
+```powershell
+./mbt.cmd shaders
+./mbt.cmd shaders --targets spirv,dxil,dxbc,msl
+./mbt.cmd shaders --project MyGame/MyGame.mproject
+./mbt.cmd shaders --workers auto
+./mbt.cmd shaders --report-matrix --check
+```
+
+`--project` also compiles your project's material permutations. `--workers` spreads compilation over several worker processes, and `--ddc` reuses blobs from a shared cache. See the [mbt reference](/docs/reference/mbt-cli/) for every option.
+
+At runtime, shaders load from the `Shaders` mount. A loose `Shaders/` folder next to the binary sits above `Shaders.mpf`, so its files override the archive.
+
+## Folders and virtual paths
+
+| Folder | Contents |
+|---|---|
+| `Engine/Shaders/Public/` | Headers any shader may include: `MowoBindings.hlsli`, `LitVertex.hlsli` and `LitVertexFetch.hlsli` (the packed vertex layout and its raw-fetch decode, see [the GPU vertex format](gpu-vertex-format)), `Skinning.hlsli`, the ray-tracing record helpers |
+| `Engine/Shaders/Private/<Pass>/` | The compiled shaders, one folder per area: `GBuffer`, `Lighting`, `GI`, `Shadow`, `RayTracing`, `PostProcess`, `Forward`, `Sky`, `Volumetrics`, `Water`, `Particles` and others |
+| `Engine/Shaders/Shared/` | Structs both C++ and HLSL read, scalars only (`MowoSharedTypes.hlsli`) |
+
+Include across folders by **virtual path**, never by a relative walk such as `../Common/…`:
+
+```hlsl
+#include "/Engine/Public/MowoBindings.hlsli"
+#include "/Engine/Private/PostProcess/HdrEncode.hlsli"
+#include "GiClipmap.hlsli"
+```
+
+A file in the same folder is included by name. Other roots are `/Feature/<Name>/…`, `/Project/…` and `/Test/…`. A module declares the roots it owns in its `Build.cs` with `AddShaderSourceDirectoryMapping`, so a Feature can ship its own shaders.
+
+The archive keys shaders by **blob key**. `Shader::Create` takes either form (<Source symbol="FShaderPath" path="Engine/Modules/RHI/Include/ShaderPath.h" />):
+
+| Virtual source | Blob key |
+|---|---|
+| `/Engine/Private/GBuffer/GBufferFill.hlsl` | `GBuffer/GBufferFill` |
+| `/Feature/Foo/Private/Bar.comp.hlsl` | `Feature/Foo/Bar` |
+| `/Project/Private/Water.hlsl` | `Project/Water` |
+
+Engine keys stay bare; other roots are prefixed, so a Feature's `Lighting/X` cannot shadow the engine's.
+
+## Binding macros
+
+Shaders never write `[[vk::...]]` attributes directly. Every source includes `MowoBindings.hlsli` and uses its macros, so the same text compiles for SPIR-V and for the D3D and Metal formats:
+
+| Macro | Under SPIR-V | On other targets |
+|---|---|---|
+| `MOWO_BINDING(binding, set)` | `[[vk::binding(binding, set)]]` | Removed; the `register()` annotation carries the D3D binding |
+| `MOWO_PUSH_CONSTANTS(Type, name)` | `[[vk::push_constant]] Type name` | A `cbuffer` at `register(b13)` |
+| `MOWO_LOCATION(n)` | `[[vk::location(n)]]` | Removed |
+| `MOWO_IMAGE_FORMAT("rgba16f")` | `[[vk::image_format(...)]]` | Removed |
+
+Register `b13` is reserved engine-wide for push constants.
+
+`MOWO_BINDLESS_SAMPLER(slot)` names the sampler of a bindless texture slot. Under the DXIL compile (`MOWO_DXIL`) and the Metal Shader Converter's DXIL leg (`MOWO_MSC`) it is `slot & 255u`, an entry of the one 256-entry global sampler table; elsewhere it is `slot`, because Vulkan pairs a sampler with every slot and the spirv-cross Metal path uses the split sampler set. `MOWO_MSC` is defined by that converter leg only, never by the D3D12, Vulkan or spirv-cross compiles.
+
+### Example: a fullscreen pass
+
+This follows the structure of the engine's `PostProcess/FXAA.hlsl`: a fullscreen triangle with no vertex buffer, one texture, one sampler and a push-constant block.
+
+```hlsl title="Private/Desaturate.hlsl"
+#include "/Engine/Public/MowoBindings.hlsli"
+
+MOWO_BINDING(0, 0) Texture2D InputTexture : register(t0);
+MOWO_BINDING(1, 0) SamplerState InputSampler : register(s0);
+
+struct PushConstants {
+    float Amount;
+    float UVScaleX;
+    float UVScaleY;
+    float Pad;
+};
+MOWO_PUSH_CONSTANTS(PushConstants, pc);
+
+struct VSOutput {
+    float4 Position : SV_POSITION;
+    float2 TexCoord : TEXCOORD0;
+};
+
+VSOutput VSMain(uint vertexID : SV_VertexID) {
+    VSOutput output;
+    output.TexCoord = float2((vertexID << 1) & 2, vertexID & 2);
+    output.Position = float4(output.TexCoord * 2.0 - 1.0, 0.0, 1.0);
+    output.Position.y = -output.Position.y;
+    return output;
+}
+
+float4 PSMain(VSOutput input) : SV_TARGET {
+    float2 uv = MowoRenderUV(input.TexCoord, float2(pc.UVScaleX, pc.UVScaleY));
+    float3 color = InputTexture.SampleLevel(InputSampler, uv, 0).rgb;
+    float luma = dot(color, float3(0.2126, 0.7152, 0.0722));
+
+    return float4(lerp(color, luma.xxx, saturate(pc.Amount)), 1.0);
+}
+```
+
+The UV scale is there because passes render into the top-left part of full-size targets when the render scale is below 1. Remap with `MowoRenderUV` or `MowoRenderUVClamped` from `MowoBindings.hlsli`.
+
+## The view block
+
+Every pass that reads the camera binds the same frame uniform buffer (`FrameUBO` in `SceneRendererResources.h`, 896 bytes, one per view; the selection-mask copy has the jitter removed). Its HLSL side exists once, in `/Engine/Public/MowoView.hlsli`. A pass declares it with the macro, at whatever register and set it already used:
+
+```hlsl
+#include "/Engine/Public/MowoView.hlsli"
+
+MOWO_BINDING(0, 1)
+cbuffer FrameData : register(b0, space1) {
+    MOWO_VIEW_FIELDS
+};
+```
+
+or, when it wants the fields under a prefix, as a struct member: `cbuffer FrameData : register(b0) { MowoViewData frame; }` (`ConstantBuffer<MowoViewData>` outside `MOWO_SM5`). `mbt shaders` rejects any other FrameData declaration (the view-contract lint in the build-tool shaders guide). The binding line stays literal in each shader because the bind-map lexer does not expand macros.
+
+| Field | Meaning |
+|---|---|
+| `View`, `Projection`, `ViewProjection`, `InvViewProjection` | This frame, **jittered** (the matrices the scene rasterised through) |
+| `PrevViewProjection` | Last frame, jittered |
+| `JitterOffset` | Jitter in UV: `.xy` this frame, `.zw` last frame |
+| `ExposureParams` | `.x` pre-exposure, `.y` this frame's over last frame's (multiply a history by it), `.z` 1 / pre-exposure, `.w` last frame's pre-exposure |
+| `ViewportParams` | `.xy` active / allocated UV scale, `.zw` last frame's |
+| `ViewProjectionNoJitter`, `InvViewProjectionNoJitter`, `PrevViewProjectionNoJitter` | The same without jitter |
+| `ClipToPrevClip` | This frame's unjittered clip space to last frame's, formed in double precision on the CPU; the identity on a still camera at any distance from the origin |
+| `ClipToPrevClipWithAA` | The same between the jittered projections |
+| `JitterNdc` | Jitter as a clip-space offset with y up: `.xy` this frame, `.zw` last frame |
+| `RenderSizeParams`, `OutputSizeParams`, `PrevRenderSizeParams` | Width, height and their reciprocals of the render grid, the output and last frame's render grid |
+| `FrameIndexParams` | `uint4`: `.x` frame counter, `.y` stochastic frame index, `.z` its period, `.w` flags (1 history reset, 2 temporal anti-aliasing on, 4 orthographic) |
+
+On a history-reset frame (a camera cut, the first frame of a view, a teleport or a stall; the same test that already skipped motion blur) every "previous" contract field holds this frame's value, so `ClipToPrevClip` is the identity and the flag tells a temporal pass to drop its history. `PrevViewProjection` and `JitterOffset.zw` keep their older meaning.
+
+### Temporal helpers
+
+`/Engine/Public/MowoTemporal.hlsli` holds what temporal passes share: `MowoReprojectCamera` (UV and depth through `ClipToPrevClip`; returns last frame's UV and clip w), `MowoReproject` (the velocity target first, the camera otherwise), `MowoUVOnScreen`, `MowoHistoryValidity`, `MowoRescaleHistoryExposure`, YCoCg conversion, `MowoVarianceBox` and `MowoClipToBox`. TAA, TAAU and the motion-blur velocity pass use them. The camera fallback goes through the **unjittered** `ClipToPrevClip`, so it lands on the unjittered pixel centre the resolved history is anchored to; the jittered pair reported the frame-to-frame jitter as motion, which motion blur turned into a blur in a new direction every frame on a still camera. The Global Illumination and screen-space reflection temporal passes keep their own reprojection: their histories are shaded on the jittered raster, where the jittered pair is the right one.
+
+### Blue noise
+
+`/Engine/Public/MowoBlueNoise.hlsli` reads one engine-wide 64 x 64 R8 tile (void-and-cluster ranks, generated at startup by `FBlueNoise`, `BlueNoiseTile` in captures). `MowoBlueNoise(tile, pixel, channel, FrameIndexParams)` animates it over the stochastic frame index with the golden-ratio step and decorrelates channels by an R2 offset. The index repeats with the anti-aliasing history length (32 frames under a temporal resolve, 8 without), so a still pixel's history averages every phase once per period rather than a noise whose cycle outlasts the history. `r.StochasticFrameIndex.Period` overrides the period and `r.StochasticFrameIndex.Freeze` holds the index for A/B captures. The includer declares the tile at its own binding; GTAO reads it at set 0 binding 2 and falls back to interleaved gradient noise if the tile could not be created.
+
+## Entry points and stages
+
+DXC emits one blob per stage. Entry points are fixed by stage:
+
+| Entry point | Stage |
+|---|---|
+| `VSMain` | Vertex |
+| `PSMain` | Pixel |
+| `CSMain` | Compute (`.comp.hlsl` sources) |
+| `MSMain` | Mesh (`.mesh.hlsl` sources, compiled with a pixel stage) |
+| `ASMain` | Task / amplification (optional in a `.mesh.hlsl` source) |
+
+Variants come from permutations: `Shader::Create(name, path, permutation)` loads one, and falls back to the base shader when that variant was not compiled (<Source symbol="ShaderPermutation" path="Engine/Modules/RHI/Include/ShaderPermutation.h" />).
+
+## Shader model and wave operations
+
+Compute sources compile at `cs_6_5` by default. A marker line in the source raises that, for the DXIL target and for DXC's SPIR-V front end alike:
+
+| Marker | Profile | Gate at run time |
+|---|---|---|
+| `//!sm6_6` | `cs_6_6` (64-bit buffer atomics) | `SupportsInt64Atomics`; Metal has no lowering, so no MSL blob |
+| `//!sm6_7` | `cs_6_7` | `FShaderPlatform::ShaderModel67Available()`: a D3D12 device must report shader model 6.7 (`RendererCapabilities::ShaderModel >= 67`); no target is excluded |
+| `//!permute_target dxil SM610` (alone: discovery refuses a toggle a plain `//!permute` also declares) | `cs_6_10` for that variant only (`ShaderCompiler.StageForVariant`); the base variant keeps the profile every target compiles. `ScreenProbeIntegrate.comp.hlsl` is the user: it counts traced and moving rays with `WaveActiveSum` and `GetGroupWaveIndex` / `GetGroupWaveCount` instead of three shared atomics per ray | `FShaderPlatform::ShaderModel610Permutation()`: `{SM610}` on a D3D12 device whose `RendererCapabilities::SupportsShaderModel610` is set (the packed `ShaderModel` stays 69, since 6.10 would pack as 70) |
+
+Wave (subgroup) operations go through `Engine/Shaders/Public/MowoWave.hlsli`. HLSL's `Wave*` intrinsics are the portable spelling: DXC emits SM 6.0 wave ops for DXIL and `GroupNonUniform*` for SPIR-V, and spirv-cross turns those into SIMD-group ops for Metal. D3D11 (FXC, SM 5) has none, so a `MOWO_SM5` build ignores the permutation and keeps lane atomics. A shader declares `//!permute WAVE_OPS`, writes its per-lane predicate and calls the `MOWO_WAVE_ALLOC` / `MOWO_WAVE_ADD` / `MOWO_WAVE_ADD_VALUE` / `MOWO_WAVE_MAX` macros, which become one atomic per wave under `WAVE_OPS` and one per lane without it. Every lane must reach the macro, so a shader computes its predicate instead of returning early (`FoliageCullHiZ.comp.hlsl` is the engine's user).
+
+The C++ half is <Source symbol="FShaderPlatform" path="Engine/Modules/RHI/Include/ShaderPlatform.h" />: `WaveOpsPermutation()` is `{WAVE_OPS}` when the device raised the `WaveOps` capability, the API can express it and `r.Shader.WaveOps` is not 0, and the empty permutation otherwise, so a caller asks for it unconditionally. The `wave-reduce-parity` GPU row runs both variants of `WaveReduce.comp.hlsl` (compiled `cs_6_7`) on D3D12, Vulkan and D3D11 and holds each to a CPU sum, maximum and compaction.
+
+A shader prunes combinations of its toggles that no caller asks for with `//!permute_exclude A B` (drop every variant with both `A` and `B` on) and `//!permute_exclude A !B` (`A` on and `B` off). There is no `A|B` term: write one rule per toggle. The base variant is never pruned, a rule naming a toggle the shader does not declare fails discovery, and so does a rule made only of negations, which would remove the base. `ShadowDepth.hlsl` drops from 32 variants to 9 and `ForwardLit.hlsl` from 64 to 9 this way. Before adding a rule, read the C++ that requests the shader's permutations: a pruned combination that is still requested has no blob, and its pipeline fails to load.
+
+A toggle only one backend needs is declared with `//!permute_target <targets> A B`, where `<targets>` is a comma-separated list of `spirv`, `dxil`, `dxbc` and `msl` (`metal` also parses). Its variants are compiled, listed in `ShaderManifest.mbd` only for those targets; for every other target they do not exist, rather than being excluded with a reason the runtime would cross-check against its capabilities. Every variant without the toggle keeps its suffix, so no other target's blob keys move, and the compile matrix report leaves these variants out. `//!permute_exclude` rules can name the toggle. An unknown target name, or a toggle also declared by `//!permute`, fails discovery.
+
+Half precision follows the same pattern with `//!permute FP16`. A shader writes its arithmetic in `half`; the `FP16` variant is compiled with `-enable-16bit-types` (`IShaderBackendCompiler.Fp16Arg`: DXC for SPIR-V, DXIL and the MSL route, shader model 6.2 or newer stages only), so `half` is a real 16-bit type, and the base variant types `half` as 32-bit, which makes it the reference of the same source. `FShaderPlatform::Float16Permutation()` asks for `FP16` when the device raised `Float16` and `r.Shader.Float16` is not 0; FXC has no such flag and D3D11 always runs the base. The `fp16-quality` GPU row holds the FP32 variant to the CPU and the FP16 variant to a half-precision error budget of it (D3D12 and Vulkan on the RTX 3050: 6.25e-4, every value differing from FP32, which proves the 16-bit math ran).
+
+## The shader manifest and instruction costs
+
+Every shader build writes `ShaderManifest.mbd` beside the blobs, a SPIR-V-only cook included, and packs it with them. Its root `targets` list names the targets the cook built. Each variant has its `stages` and a `cost` object, keyed by stage and then by target. Each counted entry gives `instructions`, the number of instructions inside function bodies, split into `alu`, `texture`, `memory` and `control`.
+
+The manifest, every `<base>.bindmap.mbd` and the Metal sidecars (`.mslmap.mbd`, `.mscmap.mbd`) are `.mbd` plain documents (magic `MBD1`, the Data module's binary encoding), not JSON: `ShaderBindMapFile` writes them, `ShaderBlobLoader::ParseBindMap` (D3D11 and D3D12) and the manifest policy read them through `FMbdReader`, and a JSON sidecar an older mbt left is refused rather than misread, because the sidecar format is part of the shader compiler's fingerprint and the stale blobs rebuild. `shader-bindmap-mbd-golden` and `ShaderBindMapFileTests` hold one hand-laid golden to both sides.
+
+| Target | How it is counted |
+|---|---|
+| `spirv` | From the blob (`SpirvInstructionCounter`). ALU is conversions, arithmetic, comparisons, bit operations, derivatives and GLSL.std.450 calls; texture is sample, fetch, gather, read and write; memory is load, store, copy and atomics; control is branches, calls, returns and discard. Declarations, labels, merge hints, line info and NonSemantic debug-info calls are not counted. |
+| `dxil` | From DXC's disassembly of the blob (`DxilInstructionCounter`): the lines inside each `define` body, classified by LLVM opcode and by `dx.op` intrinsic (sample, texture load and LOD calls are texture; buffer, constant-buffer, atomic, input and output calls are memory). The disassembly runs once per blob and is cached as `<key>.cost.yaml`, so a rerun does not run DXC again. |
+| `dxbc`, `msl` | Not counted. The entry is `null` and the root `costUnavailable` object names the reason per target (DXBC is FXC bytecode that DXC cannot disassemble; MSL is compiled by the Metal driver, so no instruction count exists before the device). |
+
+A manifest written by an older `mbt` has one cost per stage, which is read as SPIR-V. `ShaderBlobLoader::InstructionCosts` reads the costs back, one row per stage and target, with the uncounted rows last and their reason. The editor Profiler's **Shaders** view lists them with the most expensive first and a **Target** column. The counts come from the compiler's output before any driver optimisation, so they are for comparing permutations with each other within one target, not cycle counts. The manifest is written only when its content changed, so a rerun of `mbt shaders` stays a no-op.
+
+The runtime's capability cross-check (`ShaderBlobLoader::IsShaderAvailable`, `ReportMissing`) reads `stages` alone and trusts a manifest only for the targets in its `targets` list. A manifest that does not cover the active backend's target is treated as no manifest, so a SPIR-V-only cook does not make D3D12's blobs look excluded. A manifest with no `targets` list, from an older `mbt`, is trusted for every target.
+
+## Hot reload
+
+The editor reloads shaders while it runs:
+
+1. Run `./mbt.cmd shaders --watch`. It recompiles a changed `.hlsl`, including every shader that includes a changed header, and copies the new SPIR-V into the loose `Shaders/` overlay beside the binary.
+2. The editor watches that overlay and, once the folder settles, reloads at the start of the next frame: it waits for the GPU, reloads every live shader and rebuilds only the pipelines whose bytecode changed.
+3. A compile that fails never reaches the overlay, so a broken edit keeps the previous shader.
+
+The watcher compiles each edit twice: an unoptimised (`-Od`) pass lands in the overlay first so the shader works again at once, then the optimised pass replaces it and the editor reloads a second time. While the second pass runs, GPU cost of the shader is not representative; wait for the `[ShaderHotReload] optimized` line in the watcher before profiling. A newer edit cancels the older one's pending pass. `mbt shaders --watch --no-fast-first` compiles once, optimised. Details: [Shaders and cook](/docs/build-tool/shaders-and-cook/).
+
+The watcher writes SPIR-V, so this loop applies to the Vulkan backend: launch the editor with `-vulkan` while you iterate on hand-written shaders. Material graphs compile on demand on every backend, see [Material shaders](#material-shaders).
+
+## Keeping the FXC (D3D11) compile bounded
+
+FXC inlines every call and unrolls what it can, so a function called from many places is compiled many times. `Lighting/DeferredLighting.hlsl` showed it: the shadowed per-light fetch (shadow tile or cube lookup, residency fade, contact march, capsule visibility, IES, cookie) was written once but inlined at eight lobe loops, and the SM5 (DXBC) compile ran past 17 minutes without finishing while DXC produced SPIR-V in about two. The eight per-model loops are now one loop that fetches each light once and evaluates every active model's lobe from it. Even so, the shadowed lobe path took 6 minutes 5 seconds for the whole DXBC set on a loaded machine against 107 seconds without it, so under `MOWO_SM5` (the FXC define) `FetchLobeLocalLight` skips the per-light visibility: on Direct3D 11 the extended lobes (clear coat, anisotropy, substrate, hair, subsurface wrap, cloth sheen, foliage transmission, eye) from point, spot and rect lights are unshadowed, as they were before the fix. The base lobe is shadowed on every backend. Measure a change to that file with `mbt shaders -s <scratch copy> -o <out> -p win64 --targets dxbc -v -f --ddc 0` before it lands in the build; do not time it through `mbt build`, which holds the build lock for everyone while FXC runs.
+
+## The opaque G-buffer permutation
+
+`GBuffer/GBufferFill.hlsl` (and the meshlet fills that include its pixel shader) declare `GBUFFER_OPAQUE`: every `clip` and `discard` of the opaque path compiles away (the LOD crossfade dither, the alpha cutout, the graph opacity test), so the pixel shader keeps hardware early depth. `GetOpaqueGBufferPipeline` swaps a draw onto the twin of its pipeline when its material is not alpha-masked and it is not drawing a dithered LOD crossfade half. Terrain splat and CDLOD (painted holes) and the foliage-instanced impostor handoff are excluded by `//!permute_exclude` and keep the plain shader, and compiled material graphs keep their own permutations. An archive without the twin blobs just draws through the plain shader.
+
+## Rules every shader follows
+
+- **Matrices are row-major.** Declare `row_major float4x4` in cbuffers, push constants and in any struct a constant buffer is declared as: there is no global row-major compile flag, so a struct member without it reads transposed. In structured buffers, DXIL ignores majority annotations, so store `MowoMat4Rows` and convert with `MowoMat4FromRows` and `MowoMat4ToRows`.
+- **Do not put `float3` in a `StructuredBuffer`.** DXC gives it a 16-byte stride and packed 12-byte data reads sheared. Use a struct of three floats.
+- **Give every added cbuffer an explicit `register(bN)`** when an include already declares one without a register. The D3D backends can recover only one register-less cbuffer per stage.
+- **A `register()` argument may be a `#define` of a register token** (`register(REFLPROBE_REG_T0)` with `#define REFLPROBE_REG_T0 t40`): the bindmap lexer resolves it, first definition wins. A register the lexer cannot resolve leaves the row without one, the D3D backends bind a null view in that slot, and the shader samples zero on D3D12 while Vulkan, which binds by set and binding, is fine. A register-less cbuffer is resolved against the bind points the compiled variant leaves unclaimed, and the lexer is preprocessor-blind, so a cbuffer a variant drops still claims its register: the reflection-probe block therefore carries an explicit `register(REFLPROBE_UBO_REG)`. `mbt shaders` now fails the build on a register-less row or an unresolved register macro, and `--report-matrix --check` on a resource a compiled variant uses that no row covers (the bind-map lint section of the build-tool shaders guide); a stale archive that still carries such a row logs an error and counts as an RHI validation error on D3D12, so test rows that load it fail. The Metal root-signature generator reads the same lexed rows and skips a row without a register, so the same lint protects it. The written bind map is no longer the lexer's alone: after the compile, MBT checks each row against what the compiler produced (see Reflected bind maps in the build-tool shaders guide), and the compiler wins.
+- **Stay within 16 samplers per stage for DXBC.** Shader Model 5.0 has `s0` to `s15`.
+- **Rebuild normal-map Z.** Normal maps are BC5, which has two channels. Unpack with `MowoUnpackTangentNormal`.
+- **Build the bitangent with `MowoBitangent(N, T)`** so mirrored UV shells light correctly, and transform normals with `MowoTransformNormal`.
+- **Share structs through `Shaders/Shared/`.** A struct both C++ and HLSL read lives there once, with scalar fields only.
+
+## Material shaders
+
+A material graph emits its own HLSL, compiled against every pass that draws materials and named by the hash of that text. Three paths compile it:
+
+| Who | Inputs | Output |
+|---|---|---|
+| The editor, on demand | The graph's emitted source, registered by the material asset when it derives the hash (`FMaterialShaderCompileService`) | `<Project>/Build/Cache/ShaderCache/<stamp>/` (the blobs under its `Materials/`), mounted under `Shaders` at priority 150, between `Shaders.mpf` (100) and the loose overlay (200) |
+| `mbt cook` / `mbt package` | The committed `*.material.hlsl` sidecars under `Assets/` | The cooked shader archive |
+| `mbt shaders --project` | The same sidecars | `Shaders.mpf` of the dev tree |
+
+The on-demand path: a `GetOrCreate*GraphPipeline` miss calls `FMaterialShaderCompileService::Request`, which the editor answers by queueing the graph (`FMaterialShaderCompiler`) and returning at once; the draw keeps the uber fallback. The editor's tick writes the queued sources under `Build/Objects/ShaderCompile/Sources/` and runs `mbt shaders --material-sources <dir> --material-cache <dir> --targets <backend>` at below-normal priority. MBT compiles only those graphs, a graph's permutations in parallel, into `Build/Objects/ShaderCompile/Build/`, copies each finished graph into the cache (bindmaps first) and then writes `Compiled/<hash>.<target>`. The editor flips a graph to ready when its marker appears and bumps `FMaterialShaderCompileService::Generation`; each `SceneRenderer` sees the new generation at the start of its next frame, drops its cached misses and retries, and the pipeline compiles asynchronously like every graph pipeline. No `Renderer::ReloadShaders` and no GPU wait.
+
+A cooked material is reused only when its `Inputs.stamp` (in `<output>.matgen/<hash>/`) matches the hash of every pass template and its include closure by content, the compiler fingerprint and the target set, and every expected blob and bind map exists. The template's modification time plays no part, so a template edit restored with an older timestamp, a checkout or a branch switch still recompiles the material. The stamp is deleted before a compile and written only after it succeeds.
+
+The `<stamp>` hashes the active backend's name and the engine's own blobs of the pass templates (`FMaterialShaderCache`), so an engine shader change or a backend switch compiles into a new folder instead of binding blobs built against other registers. The editor never repacks `Shaders.mpf` for a material: every running host maps it.
+
+Without a handler (a game host, a packaged game) a request answers `Unavailable`; the renderer logs the missing blob once, as an error in a packaged run.
+
+## API reference
+
+- [RHI module](/docs/api/rhi/): `Shader`, `FShaderPath`, `ShaderBlobLoader`, `ShaderPermutation`
+- [mbt CLI](/docs/reference/mbt-cli/): `mbt shaders`

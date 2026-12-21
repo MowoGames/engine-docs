@@ -1,0 +1,201 @@
+---
+title: Data documents (YAML and .mbd)
+description: The Data module's document model, how a node document and a plain document map onto YAML, the profile the reader enforces, and the .mbd binary codec.
+order: 21
+sources:
+  - Engine/Modules/Data/Data.Build.cs
+  - Engine/Modules/Data/Include/DataValue.h
+  - Engine/Modules/Data/Include/DataDocument.h
+  - Engine/Modules/Data/Include/DataYaml.h
+  - Engine/Modules/Data/Include/DataBinary.h
+  - Engine/Modules/Data/Include/DataMerge.h
+  - Engine/Modules/Data/Include/DataPackage.h
+  - Engine/Modules/Data/Include/DataPackageText.h
+  - Engine/Modules/Data/Source/DataYamlReader.cpp
+  - Engine/Modules/Data/Source/DataYamlWriter.cpp
+  - Engine/Modules/Data/Source/DataYamlScalar.cpp
+  - Engine/Modules/Data/Source/DataDocument.cpp
+  - Tools/MowoBuildTool/src/MowoBuildTool.Tests/RapidYamlPrivacyTests.cs
+  - Tools/MowoBuildTool/src/MowoBuildTool.Core/Data/DataYamlReader.cs
+  - Tools/MowoBuildTool/src/MowoBuildTool.Core/Data/DataYamlWriter.cs
+  - Tools/MowoBuildTool/src/MowoBuildTool.Core/Data/MbdCodec.cs
+  - Tools/MowoBuildTool/src/MowoBuildTool.Tests/Data/DataYamlParityTests.cs
+verifiedAt: 831ad470c8
+---
+
+`Data` (`Engine/Source/Core/Data`, namespace `Mowo`, export macro `DATA_API`) is
+the engine's document model and its two encodings: **YAML** for everything a
+person authors, reviews or merges, and **`.mbd`** (magic `MBD1`) for what is
+cooked, cached or saved. It sits in the Core tier, below Core, with Platform as
+its only engine dependency (atomic file writes go through
+`Platform/PlatformAtomicFile.h`).
+
+The DOM is `FDataValue`, `FDataNode` and `FDataDocument`, with
+`FDataStructuralDiff` / `FDataMerge`, `FDataPackage` / `FDataPackageText` and
+`FMbdWriter` / `FMbdReader` beside them; the YAML codec reads and writes the
+text form.
+
+## The value
+
+`EDataValueType` is the set of typed values plus **Map**: Null, Bool, Int, Float, String,
+Vec2, Vec3, Vec4, Quat, UUID, AssetRef, Enum, Array, Bytes, Map.
+
+- A Map is an ordered list of unique keys (`FDataValue::MapType`).
+  `MakeMap()`, `Find(key)`, `Contains`, `Get(key)` (Null when absent),
+  `Set(key, value)` (replaces in place or appends) and `Remove`. The YAML
+  reader and the `.mbd` reader refuse a duplicate key.
+- An Array may carry a **config op** (`EDataArrayOp`: Add, AddDuplicate,
+  Remove, Clear), what a config layer's `!add`, `!add_dup`, `!remove` and
+  `!clear` say. `MakeArrayOp(op, elements)`, `GetArrayOp()` / `SetArrayOp()`.
+  An op value is always an Array, except `!clear ~`, which is a Null with the
+  Clear op.
+- Enum has no YAML spelling of its own: it is written as a plain scalar and
+  reads back as a String. `AsEnum()` accepts either, and diff and merge treat
+  an Enum and the String of the same text as equal. `.mbd` keeps Enum.
+
+## Node documents and plain documents
+
+`FDataDocument` holds one of two shapes:
+
+- A **node document** (`IsNodeDocument()`): a list of `FDataNode` roots, each
+  with a type, a name, ordered properties and children. Assets, levels,
+  prefabs and packages.
+- A **plain document**: one root value, usually a Map. Config files,
+  manifests, sidecars. `MakePlain(value)`, `RootValue()`,
+  `SetRootValue(value)`.
+
+`Roots()`, `CreateRoot()` and the mutable `Root()` turn a document into a node
+document; the mutable `RootValue()` turns it into a plain one.
+
+## How a node document is spelled
+
+The top level is a block sequence. Each item is a mapping whose first key is
+the node's type and whose value is its name (`~` when it has none); the
+properties follow, and `$children`, when there are children, comes last:
+
+```yaml
+# The level
+- Scene: Main
+  version: 3
+  gravity: -9.8  # Earth
+  tags: [a, 2, true]
+  $children:
+    - Actor: Player
+      position: !vec3 [0, 1.5, -2]
+      mesh: !asset Assets/Meshes/Hero.mesh
+      settings:
+        speed: 4.0
+      $children:
+        - Transform: ~
+```
+
+An empty node document is `[]`. A plain document is the value itself, a block
+mapping at the top for a config file. `FDataYamlReadOptions::Shape` picks the
+shape (`Auto` reads a list of `Type: name` mappings as nodes and anything
+else as plain; `Nodes` refuses a plain one; `Plain` never reads nodes).
+
+## Value spellings
+
+| Value | YAML |
+|---|---|
+| Null | `~` |
+| Bool | `true` / `false` |
+| Int | decimal |
+| Float | always looks like a float (`4.0`, `-9.8`, `1e+20`, `.inf`, `.nan`); the shortest text that reads back to the same value, at float width when the value is exactly a float |
+| String | plain when it reads back as a string, else double-quoted (`"true"`, `"123"`, `"yes"`, `""`, `": x"`) |
+| Enum | plain, like a String |
+| Vec2/3/4, Quat | `!vec2 [x, y]`, `!vec3 [x, y, z]`, `!vec4 [...]`, `!quat [x, y, z, w]` |
+| UUID | `!uuid <text>` |
+| AssetRef | `!asset <path>` (no `@`) |
+| Bytes | `!bytes <Base64>` |
+| Array | flow (`a, 2`) when every element is a scalar or vector, else a block sequence |
+| Map | block mapping |
+
+The writer is deterministic: LF, two-space indents, block style but for the
+flow lists above, comments as `#` lines, one document. The same document
+always gives the same bytes, so files diff and merge line by line. Comments
+are a writer feature; the reader drops them.
+
+## The profile
+
+rapidyaml parses (structure, quoting, escapes, block scalars); the reader then
+checks the tree against the profile, because rapidyaml accepts all of YAML.
+Every refusal names `line:col` (and the file when the caller gave
+`SourceName`). Refused:
+
+- a byte order mark (UTF-8 or UTF-16), a tab in indentation, `%YAML`/`%TAG`
+  directives, the `...` document end and a second document (`---`);
+- anchors (`&`), aliases (`*`), the merge key (`<<`), duplicate keys, tags on
+  keys;
+- any tag outside `!vec2 !vec3 !vec4 !quat !uuid !asset !bytes`; the config
+  tags `!add !add_dup !remove !clear` only with
+  `FDataYamlReadOptions::bConfigMode`, and only on a mapping value;
+- `$`-keys other than `$children` in a node.
+
+CRLF is accepted and read as LF. Plain scalars resolve by the YAML 1.2 core
+schema (`null`/`~`/empty, `true`/`false`, decimal, `0o`, `0x`, floats,
+`.inf`, `.nan`); the YAML 1.1 words `yes`, `no`, `on`, `off` are strings, and a
+quoted scalar is always a string.
+
+rapidyaml is private to Data: no public header names a ryml or c4 type, only
+`Data/Impl` includes it, `Impl/RapidYamlDefinitions.cpp` is the one translation
+unit that compiles its out-of-line code (kept out of unity chunks), and the
+error callbacks throw instead of aborting. `RapidYamlPrivacyTests` (xUnit)
+fails when any of that leaks.
+
+## Entry points
+
+```cpp
+FDataDocument::ParseFromString(source, doc, &error); // sniffs MBD1, else YAML
+FDataDocument::ParseFromFile(path, doc, &error);     // an empty file is an error
+doc.WriteToString();          // YAML
+doc.WriteToFile(path);        // YAML, atomic
+doc.WriteBinary();            // .mbd bytes
+doc.WriteBinaryToFile(path);  // .mbd, atomic
+FDataYaml::Read(text, doc, options, &error);         // shape, config mode, source name
+```
+
+## .mbd
+
+The binary codec's magic is `MBD_MAGIC` = `MBD1`, version 1 (`MBD_VERSION`): a 56-byte `FMbdHeader`, a string
+table (every type, name, key and string once) and the node or value stream.
+The string table's CRC32 is mandatory (a flipped byte
+in it would otherwise rename a type or a path silently), Map and the array op
+are value types, and `MBD_FLAG_PLAIN_DOCUMENT` marks a plain document, whose
+stream is one value. A damaged table or stream is refused, never read.
+
+## Packages, diff and merge
+
+`FDataPackage` is the asset package (`DATA_PACKAGE_VERSION` 2): the summary and
+payload sections of a binary package are `.mbd`. A version 1 package holds
+the pre-YAML binary sections and is refused as older than this build reads. A
+text package is a YAML node document whose first root is the `Package`
+summary.
+
+`FDataStructuralDiff` and `FDataMerge` work on node documents
+(nodes keyed by type and name, property-level three-way merge, comments
+carried). Plain documents diff and merge key by key: a key whose value is a
+Map on every side is descended into and named `a > b`, so two people who
+changed different keys of one config section merge cleanly.
+
+## Tests
+
+The cases are in `Engine/Modules/Data/Tests/`, compiled by CoreTests:
+`data-yaml-roundtrip`, `data-yaml-golden` (fixed bytes for a fixed document),
+`data-yaml-profile-rejects` (one subcase per refused construct, each with its
+position), `data-binary-roundtrip`, `data-merge-structural-diff`,
+`data-merge-clean` and `data-merge-conflict`.
+
+## The C# twin in mbt
+
+The cook, `mbt data`, the dependency scanner, the localization extractor and
+the pak descriptors read and write documents without a native tool, through a
+port in `Tools/MowoBuildTool/src/MowoBuildTool.Core/Data/` (namespace
+`MowoBuildTool.Core.Data`): `DataDocument` / `DataNode` / `DataValue`, the YAML
+reader on YamlDotNet's event parser with the same profile and error positions,
+the writer, and `MbdCodec`. A cook writes what the player reads, so the two
+must agree to the byte: `DataYamlParityTests` holds the goldens of
+`data-yaml-golden` and `data-yaml-profile-rejects` and reads a `.mbd` laid out
+by hand from `DataBinary.h`. Change either codec, change both and the goldens
+in both test files. The C# reader drops comments (nothing it reads keeps
+them), which is why `mbt data fmt` runs `DataTool`.

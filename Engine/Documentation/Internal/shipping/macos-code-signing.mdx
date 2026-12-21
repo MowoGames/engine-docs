@@ -1,0 +1,94 @@
+---
+title: macOS code signing
+description: How MBT codesigns, verifies and notarizes macOS game, editor and launcher packages, the owner's one-time setup, and how the path was verified.
+order: 12
+sources:
+  - Tools/MowoBuildTool/src/MowoBuildTool.Core/Build/ClangDriver.cs
+  - Tools/MowoBuildTool/src/MowoBuildTool.Core/Packaging/MacCodeSigner.cs
+  - Tools/MowoBuildTool/src/MowoBuildTool.Core/Packaging/MacDmgBuilder.cs
+  - Tools/MowoBuildTool/src/MowoBuildTool.Core/Packaging/EditorMacApp.cs
+  - Tools/MowoBuildTool/src/MowoBuildTool.Core/Packaging/MowoProtectionRunner.cs
+  - Tools/MowoBuildTool/src/MowoBuildTool/Commands/PackageCommand.cs
+  - Tools/MowoBuildTool/src/MowoBuildTool/Commands/PackageEditorCommand.cs
+  - Tools/MowoBuildTool/src/MowoBuildTool.Tests/Packaging/MacCodeSignerTests.cs
+  - Tools/MowoBuildTool/src/MowoBuildTool.Core/Packaging/ModuleSigner.cs
+  - Tools/MowoBuildTool/src/MowoBuildTool.Core/Modules/ModuleManifestSignature.cs
+  - Tools/MowoBuildTool/src/MowoBuildTool.Core/Packaging/PackageLayout.cs
+  - Tools/MowoBuildTool/src/MowoBuildTool.Core/Packaging/PackageDataManifest.cs
+  - Engine/Modules/Platform/Include/AppBundleLayout.h
+  - Engine/Modules/Core/Source/FModuleManager.cpp
+  - Engine/Modules/Core/Source/FPaths.cpp
+  - Engine/Modules/EngineLoop/Source/BuildInfoManifest.cpp
+verifiedAt: cb37b57223
+---
+
+The user-facing half (configuration keys, entitlements, troubleshooting) is the published guide [macOS signing and notarization](/docs/shipping/macos-signing-and-notarization/). This page is what MBT does underneath, and what Mowo Games' own releases of the editor need.
+
+## One signer, three packagers
+
+`MacCodeSigner` is the only code that runs `codesign`, `notarytool`, `stapler` and `spctl` for a package <Source path="Tools/MowoBuildTool/src/MowoBuildTool.Core/Packaging/MacCodeSigner.cs" />:
+
+| Packager | What it signs | When |
+|---|---|---|
+| `mbt package` (game) | The `<Product>.app`'s nested code (`NestedCodeOrder`: every Mach-O in `Contents/Frameworks` and `Contents/Helpers`), then, after `Manifest.yaml`, the bundle itself | Finalize step `CodeSign` for the nested code, `DataManifest`, then `BundleSeal` (seal, verify, notarize, staple), all before `Manifest.txt` |
+| `mbt package` (server) | Every Mach-O under the package folder, then `<Product>Server.Data/Binaries/<Host>.app` | Finalize step `CodeSign`, before `DataManifest`, the engine module signature and `Manifest.txt` |
+| `MacDmgBuilder` (`--installer`) | Nothing in the app: it `ditto`s the sealed `<Product>.app` into the staging folder, checks the copy with `codesign --verify --deep --strict`, then signs the `.dmg` | After the zip |
+| `mbt package-editor` | Every Mach-O under the install root (editor folder, prebuilt game libraries, vendored tools, mbt), then both bundles | Before `ModuleManifestSignature.Seal`, on every Mac run |
+
+**Order.** `SigningOrder` walks the tree without following symlinks (the editor root links to its bundles), detects Mach-O by header (thin either byte order, universal by first slice; a Java class's version word is far above any slice count), and returns every loose Mach-O, then the bundles deepest first. A bundle's `CFBundleExecutable` is left to the bundle. `--deep` is never used to sign: it signs nested code with the outer bundle's entitlements and in the wrong order. It is used only to verify.
+
+**Command lines.** Every item with a Developer ID: `codesign --force --options runtime --timestamp [--entitlements <plist>] --sign <identity> <path>`. Ad hoc: `codesign --force --sign - <path>`, a bare signature with no runtime, timestamp or entitlements (Apple's timestamp server does not stamp ad hoc, and see Entitlements for why it cannot have the runtime). A `.dmg`: `codesign --force --timestamp --sign <identity>`. Then `codesign --verify --strict --verbose=2` per item (`--deep` for bundles). xUnit `MacCodeSignerTests` pins the order and every command line, without running any of them, so the rows mean the same on Windows.
+
+**Notarization.** For a folder package, `NotarizeCodeAsync` copies the signed items with `ditto` into a scratch tree (outside the package, `<dist>/macos-signing-<package>`), zips it with `ditto -c -k --keepParent`, submits with `xcrun notarytool submit --keychain-profile <p> --wait`, staples the outermost bundles and runs `spctl --assess --type execute -vv` on them. Content paks never leave the machine: the ticket is keyed by cdhash, so it covers the originals. A rejection fetches `notarytool log <id>` into the error. A `.dmg` is submitted as is and assessed with `--type open --context context:primary-signature`.
+
+**The game package is the bundle.** `PackageLayout.AppBundle` (every non-server macOS package) lays the package out as `<Product>/<Product>.app/Contents/`: the host in `MacOS/`, every library in `Frameworks/` (`BinariesDir`; the host's `@loader_path/../Frameworks` rpath and `@rpath/<file>` install names: after every Apple link on a macOS host, `ClangDriver` rewrites a bare `@loader_path/<name>` dependency (a vendor's install name, such as Steamworks' `libsteam_api.dylib`) to `@rpath/<name>` with `install_name_tool` and signs the image ad hoc again, because a packaged host crashed with "Library not loaded" when it kept that path), the crash reporter and any other helper executable in `Helpers/` (`HelpersDir`), and `Resources/` holding `<Product>.Data/` (no `Binaries/`), `Legal/`, the icon and the supplemental `MaterialShaders.mpf`. `MacOSBundleStager.StagePackageApp` writes `Info.plist` and copies the icon. There is no launcher. The runtime's package root is `Contents/Resources` (`ResolvePackageDirs` finds the Data folder through `IPlatformPaths::BundleResourcesDir`); `FPaths::PackageBinariesDir` falls back to `IPlatformPaths::BundleFrameworksDir` (`FAppBundleLayout::FrameworksDirOf` of the running executable) when the Data folder has no `Binaries/`, `FModuleManager::FindModuleBinary` searches it after the executable's folder, and `BuildInfo.yaml` names the reporter `../Helpers/<Product>CrashReporter`, relative to the package root. `AppBundleLayoutParityTests` holds `PackageLayout`'s folder names to `Platform/AppBundleLayout.h`.
+
+**Module signing composes with it.** `codesign` takes every file in `Contents/MacOS` and `Contents/Frameworks` for code and refuses to seal a text file there, so a bundle carries no `MowoEngine.modules` and no `MowoEngine.modules.sig` (`StageModulesManifest` is skipped, so `SignEngineLibraries` finds nothing to sign) and the material archive goes to `Resources/`. The signed `Manifest.yaml` covers the libraries instead: `PackageDataManifest.CodeDirsOf` adds `Frameworks/` and `Helpers/`, listed relative to the Data folder (`../../Frameworks/<file>`), the path `FModuleSignature::ManifestPathOf` computes for a mapped library. The order is: `CodeSign` signs the nested code (`SignTreeAsync(bundles: false)`), `DataManifest` hashes those signed bytes, and `BundleSeal` (`SealBundlesAsync`) signs the host with the bundle and writes `_CodeSignature/CodeResources` over every file, `Manifest.yaml` and the notices included; the notices are therefore written before `CodeSign`. Notarization runs after the seal and submits the whole app. The `.dmg` wraps a `ditto` copy of that sealed app, re-verified with `--deep --strict`; nothing in it is signed again. An installed build's Mowo-signed libraries are kept as signed (`keep`).
+
+A server package keeps the old shape: loose binaries in `<Product>Server.Data/Binaries/` beside the dev skeleton `.app`, signed inside out at `CodeSign`; `Manifest.yaml`, `MowoEngine.modules.sig` and the hashes in `MowoEngine.modules` are only added beside the libraries, never inside the skeleton's seal, and `VerifyBundlesAsync` re-checks every bundle after the engine signature.
+
+**After mowoprotect.** The build re-signs ad hoc right after mowoprotect stamps an image (`MowoProtectionRunner.ResignAdHocAsync`), so build-tree binaries launch. The package then signs again after `EmbeddedCryptoBlock.Patch` writes the content keys into the staged host. Before this signer the staged host was never re-signed after that patch.
+
+## Entitlements
+
+`MacEntitlements` holds the sets with the reason for each key:
+
+| Executable | Entitlements |
+|---|---|
+| Game host, its `.app` and every executable in the app's `Contents/Helpers` (`MacEntitlements.ForPackageItem`) | `com.apple.security.device.audio-input` (voice chat) |
+| Game host when it carries an installed build's Mowo-signed engine libraries and is signed with an identity | plus `com.apple.security.cs.disable-library-validation` |
+| Game host of a Developer ID package with `platform.steamEnabled` (`MacEntitlements.SteamOverlay`) | plus `com.apple.security.cs.allow-dyld-environment-variables` and `disable-library-validation`, so the hardened runtime admits the overlay's insert and Valve's signed library |
+| Mowo Editor (loose and `.app`) | `audio-input`, `disable-library-validation` (user-built game modules and hot reload are ad hoc) |
+| `mbt` (self-contained single-file .NET) | `com.apple.security.cs.allow-jit`, `disable-library-validation` (extracts and loads its native libraries) |
+| Everything else (a server package's crash reporter, Project Launcher, version selector) | none |
+| Any executable signed **ad hoc** | none, and no hardened runtime (`MacEntitlements.ForIdentity`) |
+
+No engine binary emits code at run time (no `MAP_JIT`, `PROT_EXEC` or `pthread_jit_write_protect_np` in Engine/Source, Hosts included), so no engine executable gets `allow-jit` or `allow-unsigned-executable-memory`. Game and editor `Info.plist` files carry `NSMicrophoneUsageDescription`.
+
+## Owner setup for Mowo's own releases
+
+Agents never handle Apple credentials. The account holder does this once on the release Mac:
+
+1. Create a **Developer ID Application** certificate for the Mowo Games team (Xcode > Settings > Accounts > Manage Certificates) and check `security find-identity -v -p codesigning` lists it.
+2. `xcrun notarytool store-credentials mowo-notary --apple-id <apple id> --team-id <team id>` with an app-specific password, or `--key <AuthKey.p8> --key-id <id> --issuer <uuid>` with an App Store Connect API key.
+3. For a modular `release` or `profile` package (the prebuilt game libraries of `mbt package-editor`, or a game package with `--modular`), the engine's module-signing private key has to be on the release Mac: set `MOWO_MODULE_SIGNING_PRIVATE_KEY` (a `mowo-sk1` key line) or run `mbt crypto module-key import --file <key>` once. Without it the package stops with that message; agents never generate or fake this key. Monolithic release packages, the default, do not need it.
+4. Export `MOWO_SIGN_IDENTITY="Developer ID Application: Mowo Games (<team id>)"` and `MOWO_NOTARY_PROFILE=mowo-notary`, or pass `--sign` and `--notarize`, for `mbt package-editor`. A game project puts the same two names in its `Config/Packaging.yaml` (`macSignIdentity`, `macNotaryProfile`).
+
+## Verification
+
+On the team's Mac (macOS 27, Apple clang 21), 2026-11-10, at 642dd0cc7, no Developer ID in the keychain:
+
+- **Ad hoc cannot take the hardened runtime.** A two-dylib probe and the real package agree: an ad hoc hardened executable cannot map any ad hoc dylib — dyld aborts with "mapping process and mapped file (non-platform) have different Team IDs" (exit 134, before the first log line). 642dd0cc7 answered with `disable-library-validation` on every ad hoc executable; since the merge with the voice-chat branch an ad hoc signature carries neither the runtime nor any entitlement, and the same probe signed that way runs (exit 0, 2026-11-11).
+- **SampleProject release, monolithic, `--installer --unprotected`:** 3 binaries + 1 bundle signed and verified; every Mach-O `flags=adhoc,runtime` (at 642dd0cc7; ad hoc is now `flags=adhoc`) and `codesign --verify --strict` clean, the bundle `--deep --strict` clean. The in-place player and the `.dmg`'s app (mounted read-only) both logged `Mowo Engine initialized successfully` and `[Runtime] Game started successfully`, were alive 5 s later and exited 0 on SIGTERM with `MGameEngine stopped game`. The `.dmg` app carries `audio-input` and `NSMicrophoneUsageDescription`; `spctl` rejects it, as it must for ad hoc.
+- **SampleProject dev, modular:** 44 binaries + 1 bundle signed, all 45 Mach-O strict-clean; the player loaded every engine dylib and the name-loaded feature modules and ran the same start/stop judgement. Re-signing its host without the opt-out reproduced the dyld abort.
+- **xUnit:** `MacCodeSignerTests` (order, Mach-O detection, every command line, config precedence, entitlement sets) and the editor/launcher rows.
+
+The verification above predates the game package as one `.app`. That layout is written and covered by xUnit (`PackageLayoutTests`, `MacCodeSignerTests`, `PackageDataManifestTests`, `PackageFinalizeOrderTests`, `AppBundleLayoutParityTests`) and doctest (`platform-app-bundle-layout`, `package-app-bundle-test`) but has not run on a Mac. Unverified until a Mac proves it: `codesign --verify --deep --strict` on the sealed app and on the `.dmg`'s copy, `spctl --assess`, notarization of the whole app and stapling, a launch from `/Applications` with dyld resolving `Contents/Frameworks`, the crash reporter starting from `Contents/Helpers`, and a modular bundle loading its modules from `Frameworks/`.
+
+Not verified: a Developer ID signature, `notarytool`, `stapler` and `spctl` acceptance (no identity here, and agents never submit to Apple); the editor `.dmg`; a protected package (content keys) and release-modular — TestProject's release package does not build on a fresh Mac tree (ScanHierarchy reaches PointCloud's generated header through an include-path dependency that never runs its header tool), release MpfBuilder aborts in `keygen`, and release-modular needs the engine's module-signing key. The owner's first run is:
+
+```bash
+security find-identity -v -p codesigning
+xcrun notarytool store-credentials mowo-notary --apple-id <apple id> --team-id <team id>
+./mbt.sh package --project <game>.mproject -c release --installer --sign "Developer ID Application: Mowo Games (<team id>)" --notarize mowo-notary
+```

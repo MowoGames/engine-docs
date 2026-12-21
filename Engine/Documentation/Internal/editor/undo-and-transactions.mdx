@@ -1,0 +1,88 @@
+---
+title: Undo and transactions
+description: How the editor records edits for undo, on one stack implementation behind the level, asset and file-operation histories.
+order: 23
+sources:
+  - Engine/Modules/EditorFramework/Include/TransactionStack.h
+  - Engine/Modules/MowoEditor/Source/EditorTransaction.h
+  - Engine/Modules/MowoEditor/Source/EditorTransaction.cpp
+  - Engine/Modules/EditorAssetFramework/Include/AssetDocument.h
+  - Engine/Modules/EditorAssetFramework/Include/AssetPropertyEdit.h
+  - Engine/Modules/EditorAssetFramework/Include/AssetSnapshotEdit.h
+  - Engine/Modules/MowoEditor/Source/FileOpHistory.h
+  - Engine/Modules/MowoEditor/Source/UndoHistoryPanel.cpp
+  - Engine/Modules/MowoEditor/Source/MEditorEngineLevelEditing.cpp
+  - Engine/Modules/MowoEditor/Source/DetailsPanel.cpp
+verifiedAt: d3baa70bba
+---
+
+Every undoable edit in the editor lands in a <Source symbol="TTransactionStack" path="Engine/Modules/EditorFramework/Include/TransactionStack.h" />. Three histories use it: the level's <Source symbol="FEditorTransactionBus" path="Engine/Modules/MowoEditor/Source/EditorTransaction.h" /> (one per scene tab), each asset document's <Source symbol="FAssetUndoHistory" path="Engine/Modules/EditorAssetFramework/Include/AssetDocument.h" />, and the Asset Browser's process-wide <Source symbol="FFileOpHistory" path="Engine/Modules/MowoEditor/Source/FileOpHistory.h" />.
+
+## One stack, one clock, many documents
+
+Each document keeps its own stack, so <Kbd>Ctrl+Z</Kbd> in an asset editor never rewinds the level. Every entry is stamped from one counter (`FTransactionClock`), which is what lets the Undo History panel show the level and the focused asset document as the single sequence the user made, and step only the document an entry belongs to.
+
+The stack owns what used to be written three times:
+
+- **The cursor and logical indices.** Indices keep counting across eviction, so a mark taken before old entries were dropped (the PIE Play mark, a saved mark) still names the same entry.
+- **The budget.** An entry cap (256 by default) and a byte budget (`TransBuffer.MaxMemory` in UE terms): the oldest entries go first, never the newest and never one Redo could reach.
+- **Scopes.** `Begin`/`End` fold everything recorded in between into one entry. Scopes nest: an inner `End` folds into its parent; `Cancel` reverts what the innermost scope applied, newest first, and records nothing. Undo and Redo refuse while a scope is open.
+- **The saved mark.** The cursor the document was last written at. Undoing back onto it makes the document clean. A new edit made below the mark cuts the branch the save lived on, so the mark is dropped for good; so is a mark that falls off the evicted end. `Clear` keeps the clean or dirty answer.
+
+A command type supplies `label`, `bytes`, `sequence` and three statics: `ApplyTo` (redo), `RevertOn` (undo) and `Fold` (combine a scope's parts). `ApplyTo`/`RevertOn` returning false leaves the cursor where it was; the file-operation history uses that for a rename the disk refused.
+
+## Asset documents: identity and per-property entries
+
+An asset document is keyed by the asset's registry id, not its path. `FAssetLifecycle` (`EditorAssetFramework/AssetLifecycle.h`) is the one place the code that moves, deletes or reloads an asset (Asset Browser, bulk rename, MCP tools, the source watcher) reports to; every `FAssetEditorRegistry` subscribes itself and retargets, closes or reloads its documents. A delete rescues a dirty document through `SetRecoveryPathProvider` (the shell points it at the autosave folder) and then closes it. An on-disk change compares the file's write time with the stamp taken at open and at save, so a document's own save coming back through the watcher is not mistaken for an external edit.
+
+Three recorders, from the finest grain up:
+
+- `FAssetPropertyEdit::Push` records one reflected property edit as one history entry that holds only that property's before and after text and resolves the field again on every undo and redo. `PushReflected` does the same for a kind with no text form (a list, a nested struct, a map, a set, an object reference): the entry holds the property's serialized nodes (the reflection serializer's own output, sliced to that property) and the undo deserializes them back over the live object, after resetting the property to its class default because a CDO-delta node omits a value that equals the default. Both return `EResult`: `Recorded`, `Unchanged` (nothing differed, no entry) or `Unsupported` (an owner with serialize hooks, a custom or run-time-only property), and the editor falls back to its snapshot on `Unsupported`. `FAssetPropertyEdit::FDrag` coalesces a drag into one entry from the value at `Begin` to the value at `End`; `Cancel` restores the begin value and records nothing. The Data Asset editor's struct fields and the Data Table's cells and Row editor (one field of one row, found by row name so a sort or insert between undo steps does not move it) use these.
+- MCLASS data assets use the Details section's standalone mode: `ActorPropertySection::SetStandalone` takes a record callback, and every edit or reset arrives as the one property's nodes before and after, applied through `FActorSerializer::ReadObjectProperties` on the object the document resolves at step time.
+- `FAssetSnapshotEdit::Push` is for the editors whose payload is one text (graphs, curves, materials, sequences): it diffs the text before and after into the changed span and keeps only that span (`FTextDelta`), so a history entry costs the size of the edit, not of the asset. The span is patched into the live serialization on every step, which assumes serialize(load(x)) keeps the unchanged head and tail of the text stable; a text shorter than the recorded head and tail is left alone with a warning. Every asset panel records through it.
+
+The whole-asset snapshots that remain are the operations that rebuild the asset: import and reimport, reset, type change, a Data Table's rename-row, sort, CSV import and column change, and the Actor Editor's and Visual Script editor's snapshots, which carry state beside the text (view layouts, the class definition).
+
+## The level bus
+
+`FEditorTransactionBus` adds what only the level needs on top of the stack:
+
+| Concern | How |
+| --- | --- |
+| Property edits | `SetProperty` and both `ApplyComponentState` overloads reduce the two component snapshots to the properties that differ and record those. A property at its CDO default is absent from a CDO-delta snapshot, so its value is read from a default instance (`TypeDescriptor::constructDefault`). Undo then writes back only the edited properties, so a change another path made to a different property of the same component survives. Types with a custom serializer or without CDO support keep whole snapshots. |
+| Selection | `SetSelectionHooks` gives the bus a way to read and restore the level selection. Each entry records the selection when it is recorded (`selectionBefore`) and when the history next moves past it (`selectionAfter`: the next entry, an Undo of it, or a Redo above it). Undo restores `selectionBefore`, Redo `selectionAfter`. A selection change is not an entry of its own. |
+| Transforms | `Scene::SetParent` keeps the world transform through `worldMatrix` (refreshed only by the transform system's tick) and a decomposition that wraps angles. Reparent records the exact local transform on both sides; Undo of a delete and Redo of a create, spawn or paste put the entity back under its parent with the local transform it had. |
+| What changed | Each command says whether it is `structural` (creates, deletes, renames, reparents, component add/remove, anything a tool's own closure does) and which entities it `touched`. A structural command names what it can before it runs: the entity whose component it adds or removes, the entity it renames, deletes or reparents, and the parent a created, spawned, pasted, deleted or reparented entity is under. `LastChange()` reports the last step. A create, spawn or paste names the new entity through `afterApply`, which runs once after the first apply. A region edit that changes no entity (a heightfield brush, a foliage stroke) sets `hasBounds` with the world box it changed (`IncludeBounds`), and a fold keeps the union. A tool that records a region edit as an entity's component edit (a foliage stroke rewriting its container) calls `NoteEditBounds` first. The next recorded entry takes that box, and the outermost `EndCompound`, `CancelCompound` or `Clear()` drops a box no entry took. The landscape tool and panel, foliage strokes and palette edits (`FFoliageToolMode::GrowRegenerationBox`), texture paint (`FMeshPaintTool::TexturePaintFootprint` over `FMeshInstanceColors::UvFootprintBounds`, a separating-axis UV triangle test, for the users `FTextureUserIndex::UsersOf` looks up: the World Builder's material-to-mesh index, kept by world observers and these events, joined to the registry's referencers of the texture), PCG runs and parameters, and the geometry tools all report boxes. `FLandscapeToolMode::ReportLocalBox` maps a terrain-local box through the terrain's matrix. An entry that names neither entities nor a box is read as "may have changed anything", and a fold with such a part is read the same way. `FSceneEditEvents` broadcasts the scene, `structural`, `affectsScene`, `touched` and the bounds of every entry as it is recorded (each part of a compound) and of every Undo and Redo. The World Builder's dirty-cell tracking listens to it. |
+| Play | `ETransactionScope` and `ReplayPersistentSince` replay Persistent live edits onto the restored level after Stop; the replayed edits leave the history with the truncation, so the editor forgets the saved mark. |
+
+Editor features that record through the bus take `FEditorTransactionBus::Public()`, an `IEditorSceneTransactions` adapter that forwards each call at the persistent scope. It is an adapter rather than a base class, because the bus's own overloads carry a defaulted scope argument that an override would make ambiguous.
+
+`FScopedEditorTransaction` opens a compound for its lifetime and ends it on destruction; `Cancel()` rolls it back instead.
+
+## MCP calls
+
+`FMcpProtocol::RunHandler` wraps every Edit or Full MCP tool call in `FMcpUndo` / `IMcpUndoStep` (`McpServer.h`). The editor opener `FEditorMcpService` installs calls `MEditorEngine::AutoBeginToolStep` and `AutoEndToolStep`, which open and end a compound on the level's `FEditorTransactionBus` named after the tool, so one call is one entry and one <Kbd>Ctrl+Z</Kbd>. A compound that recorded nothing leaves no entry. A failed or cancelled call cancels the compound and reverts what it applied. When an agent transaction (`transaction_begin`) is open the call's edits fold into it instead. A call that waits for frames gets a compound per frame and never holds one open across frames. The history tools, level open and new, Play start and stop, the console, scripts and tests, module compile, quit and the tools that stand in for a person's input (`viewport_pie_input`, `ui_click`, `ui_type`, `ui_key`) are not wrapped. Each `tool_batch` step is its own step.
+
+## After a step
+
+`MEditorEngine::OnHistoryStepped` runs after <Kbd>Ctrl+Z</Kbd>, <Kbd>Ctrl+Y</Kbd> and a jump in the Undo History panel. A structural step runs the full `OnSceneEdited` (hydrate, Outliner refresh, Details refresh). A value-only step hydrates (a value can be a mesh path) and refreshes the Details rows only when a touched actor is selected; the Outliner's tree cannot have changed and its cells are bound attributes. `editor.Undo.IncrementalRefresh 0` forces the full path; `editor.Undo.LogRefresh 1` logs each step's cost as `undo-refresh`.
+
+A value committed in the Details panel (a typed or scrubbed number, a checkbox, an enum) takes the same shortcut on the panel's side. `EditorDetailsPanel::RequestValueRefresh` queues the edited component, and the next tick's `RefreshValuesInPlace` re-reads only that component's rows: value text, numbers, enum index and the default, prefab-override and multi-selection markers. It does not rebuild the row model. The full `Refresh` still runs when the shape can change: an array, map or set edit, a component with an edit condition, a customization or a mesh renderer, the modified-only filter, a section label that moved, or a second component edited in the same frame.
+
+## Autosave
+
+Autosave reads the dirty flag, which for a level now follows the saved mark: a recovered autosave and a Play replay forget the mark so no undo can make them read clean.
+
+## Tests
+
+`EditorTransactionTests.cpp` holds the rows:
+
+| Row | Proves |
+| --- | --- |
+| `editor-undo-selection` | Undo and Redo restore the selection on either side of an entry, compounds restore the selection they opened with, a removed actor never stays selected |
+| `editor-undo-nested` | nested compounds fold into one entry, an inner cancel reverts only its own edits, a cancelled gesture leaves no entry |
+| `editor-undo-saved-mark` | undo onto the save reads clean, a branch cut below the mark never does, for asset documents and levels |
+| `editor-undo-property-delta` | a property edit records less than two whole snapshots and its undo leaves other properties alone, including a property reset to its default |
+| `editor-undo-roundtrip` | 1000 seeded random edits (properties, drags, creates, deletes, reparents, renames, nested and cancelled compounds, selection changes) undo to the start and redo to the top, matching the recorded scene state and selection at every cursor |
+| `editor-undo-combined-history` | the Undo History panel interleaves the level and the asset document by sequence and a jump steps only its own document |
+| `undo-incremental-refresh` | on a level of 3000 actors a value-only Undo/Redo takes the incremental path and costs less than the full refresh |

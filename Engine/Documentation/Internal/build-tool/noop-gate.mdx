@@ -1,0 +1,69 @@
+---
+title: The no-op build gate
+description: How mbt build --expect-noop keeps a second build doing nothing, what counts as work or a restore, its exit code, and the build-noop test row.
+order: 6
+sources:
+  - Tools/MowoBuildTool/src/MowoBuildTool.Core/Build/BuildWorkLedger.cs
+  - Tools/MowoBuildTool/src/MowoBuildTool.Core/Build/SavedBuildPlan.cs
+  - Tools/MowoBuildTool/src/MowoBuildTool.Tests/Build/SavedBuildPlanTests.cs
+  - Tools/MowoBuildTool/src/MowoBuildTool.Core/Build/BuildInputPolicy.cs
+  - Tools/MowoBuildTool/src/MowoBuildTool.Core/Build/StagedFileCopy.cs
+  - Tools/MowoBuildTool/src/MowoBuildTool/Commands/BuildCommand.cs
+  - Tools/MowoBuildTool/src/MowoBuildTool/Commands/TestCommand.cs
+  - Tools/MowoBuildTool/src/MowoBuildTool.Tests/Build/NoopGateTests.cs
+  - Tools/MowoBuildTool/src/MowoBuildTool.Core/Rules/RulesFileSystem.cs
+  - Tools/MowoBuildTool/src/MowoBuildTool.Core/Utils/GitWorkingTree.cs
+verifiedAt: 10e8c7bb19
+---
+
+An unchanged tree must build in a few seconds with nothing compiled, linked, packed or copied. `mbt build --expect-noop` turns that into a check: the build runs as usual, then every action that did work is printed with the reason `--explain` would give, and the command exits **90** if there was any. A failed build keeps exit 1. The option honours `-t`, `-c` and `--tests`, and is left out of the published command reference.
+
+```bash
+./mbt.cmd build -t MowoEditor -c dev
+./mbt.cmd build -t MowoEditor -c dev --expect-noop   # exit 0 in a few seconds, else 90 and the list
+```
+
+## What counts as work
+
+`BuildWorkLedger` (one per `BuildSession`, so the programs and the stale-dependant rebuilds of one command share it) records, with module, name and reason:
+
+- a compile unit that was compiled or restored, and a precompiled header that was built or pulled
+- a link of any image or archive, with the `RebuildExplainer.ExplainLink` reason
+- a header tool (MHT) pass that ran or restored its output
+- a shader compile, a shader-archive pack or restore, a content-archive pack
+- a mowoprotect run
+- a staged runtime DLL, runtime directory file or sanitizer runtime file that was copied, or restamped: when the bytes match but the timestamp differs from the source, staging sets the destination's timestamp to the source's without rewriting content, so the fast path hits from then on. The restamp is reported as work, which is the rule: the first build after a timestamp drift is not a no-op, the next one is
+- a stale-dependant rebuild (`Rebuilding <target>: it was built against libraries this build replaced`)
+- any file of a watched binaries folder whose timestamp moved while nothing above reported work (the safety net that found the target receipts and the modules manifest being rewritten with identical bytes)
+
+## A build must stamp what it built
+
+A build has to leave a state the next build accepts. The precompiled header is stamped (`BuildInputPolicy.RecordPch`) with the fingerprint of the dependency list the compile has just recorded, not the list the build started from: the next build recomputes the fingerprint from the recorded list, and after an include moved the two lists differ (a header that no longer exists drops out of the old one, its replacement joins the new one). Stamping the starting list made every module's PCH and every translation unit built against it rebuild once more after a restructure, restored from the compile cache over files already on disk, which this gate reports. `BuildInputPolicyTests` covers the moved-include case.
+
+## The saved build plan
+
+Most of a no-op build used to go on deciding what to build: compiling or loading the rules, running every rules constructor and scanning every module folder for sources. `SavedBuildPlan` keeps the answer, the way Unreal Build Tool keeps its makefile. Each request (platform, configuration, `-t`, `--tests`, sanitizer, `-o` options, the `MOWO_*` environment and the UTC date the version header carries) has its own plan in `Output/Cache/plan/build-<key>.yaml`, holding every resolved module with its sources, flags and dependencies, the option changes the target made, the program and test target names the command needs afterwards, the runtime ship conditions and the embedded-content packs.
+
+The next build of the same request reuses the plan when nothing it was resolved from moved. Before anything resolves, one walk of the folders the rules loader scans records:
+
+- every `.Build.cs`, `.Target.cs` and Feature manifest, by path, size and timestamp, so an edited or new rules file anywhere is a miss
+- the timestamp of every folder inside a module's `Include/`, `Scope/`, `Source/` and `Tests/` folders and its extra source folders, and of every folder of a third-party module, which moves when a file is added, removed or renamed in it (each folder's own record is read again, because the timestamp NTFS keeps in the parent's index does not move when a file is added inside it, and a new source file in an existing folder once kept the saved plan)
+- `Engine/Config`, the engine manifest, the game project's `Config/` and `.mproject`, and git's `HEAD`, branch ref, packed refs and tags folder
+
+A reused plan logs `Plan: reused, <n> module(s) (<folders> folders and <files> input files checked in <ms> ms)`; a miss logs `Plan: resolving` and the reason. A reused plan still prepares each embedded-content pack again (its content folder's files are not plan inputs), and a pack that gained or lost content is a miss. The plan is not used by a frozen-engine, hot-reload, installed-engine, dry-run or project-generation build, by a target with code protection on, or by a release or profile game build, which reads the project's protection settings into its target. `--no-plan-cache` (or `MOWO_PLAN_CACHE=0`) turns it off and `--verify-plan-cache` never reuses one.
+
+Two more inputs are recorded in the plan and checked when it loads. The first is every file or folder a rules file read through `File` or `Directory`: `RulesCompiler` binds those names in rules files to `RulesFileSystem`, which notes each path and whether it existed, so an SDK folder that appears or a file that changes outside the walked folders is a miss. Writes are outputs and are not recorded. The second is `git status`'s dirty bit (`GitWorkingTree`), which the version header bakes in as `MOWO_GIT_DIRTY`, so a tree that turns clean or dirty is a miss instead of keeping the old flag. `SavedBuildPlanTests` covers reuse, a rules edit, a new source file, a folder no module reads, a path a rules file read, the dirty bit, the module graph round trip and a worktree's git files.
+
+## Restores from the shared caches
+
+A restore (compile cache, shader DDC, shader pack store, codegen store) is listed separately and does **not** fail the gate only when it wrote nothing that was already on disk: every file it produced was absent beforehand (or, for the codegen store, was already byte-identical). The bytes come from a content-addressed store, so they equal what a build would have produced, and no existing file's timestamp moved. A restore that replaced an existing file, or deleted a stale generated one, counts as work and is reported as "restored from a cache over a file that was already on disk". Because a restored object is always followed by a link, a restore only passes the gate when nothing downstream of it reran.
+
+## `mbt test`
+
+The `build-noop` row (judged from outside, full runs, or `--filter build-noop`) runs `mbt build -t MowoEditor -c dev` and then the same with `--expect-noop`, and fails with the listed actions. Only exit 90 of the second build reads as "did work"; any other non-zero exit (a build failure, a lock timeout) is reported with its exit code as an incomplete build. Both builds launch through `SelfInvoke`, so the row also works when mbt runs under `dotnet`. It is not tagged `gpu`, so `--cpu-only` includes it; it adds a few seconds on a warm tree. It SKIPs with a reason when `Output/<Platform>/dev/MowoEditor` does not exist, rather than building the world, and does not run with `--no-build`.
+
+The second build is timed on its own and the row records `no-op build: <s>s (target < 2 s)` with the build's `Plan:` line in its detail and on its PASS line. Over 2 s is a warning, not a failure: the time depends on the machine and its disk cache, while the work the gate judges does not.
+
+## Tests
+
+`NoopGateTests` drives the ledger with synthetic work and restores (work lists its reasons and exits non-zero, restores alone pass, an empty ledger passes, a restore over an existing file fails). No test runs a real build: that needs the clang toolchain, the rules assembly and minutes of compile, and nothing in the suite has a hermetic tiny-build fixture; the `build-noop` row is the end-to-end check.

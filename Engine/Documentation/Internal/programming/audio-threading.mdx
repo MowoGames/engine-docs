@@ -1,0 +1,32 @@
+---
+title: Audio threading
+sidebarTitle: Audio threading
+description: How the game, audio device and stream worker threads talk, through the command and event queues, the stream chunk ring and the device callback rules.
+order: 15
+sources:
+  - Engine/Modules/Audio/Include/AudioCommandQueue.h
+  - Engine/Modules/Audio/Source/AudioCommandQueue.cpp
+  - Engine/Modules/Audio/Scope/FMaudioFileStream.h
+  - Engine/Modules/Audio/Source/FMaudioFileStream.cpp
+  - Engine/Modules/Audio/Source/AudioVFS.cpp
+  - Engine/Modules/Audio/Source/AudioEngine.cpp
+verifiedAt: be82ab8819
+---
+
+The audio device callback is a deadline: when it runs long the speakers click. It follows the model of UE's mixer source manager, and three rules keep it short.
+
+## The device callback never waits
+
+- **No disk IO.** `FMaudioFileStream` reads and decodes on a job on the background band and hands chunks over through a ring of preallocated slots (`kRingChunks`, about two seconds of a default-cooked clip). The mix only copies ready frames out of it.
+- **No lock against the game thread.** `AudioVFS` takes no mutex: every opened file is its own handle.
+- **No allocation in the steady state.** The slots, the loop head and both queues are allocated when a stream is primed or the process starts.
+
+`FAudioThread::NoteForbiddenOnDeviceThread` marks the places that would break a rule (the VFS callbacks, the stream's disk read). Inside the device callback it counts and logs the first breach; `AudioStreamingTest` asserts the count stays zero.
+
+## Command and event queues
+
+`FAudioCommandQueue` holds two bounded lock-free rings of plain cells. `AudioEngine::PostCommand` queues a function-pointer command that runs at the top of the next device callback, in post order; while nothing mixes on another thread (headless, offline render, no device) it runs at once, so callers see the same result either way. A full ring makes the game thread wait for the device to drain it. The reverse ring carries events from the device thread: a voice's sound ended, a stream underran, a looping stream wrapped. `AudioEngine::UpdateVoices` reads them each tick.
+
+## Stream chunk ring
+
+A seek is a generation bump: the worker restarts at the target and chunks of the old position are dropped. The first frames of the loop point stay decoded (the head), so a loop wrap is served from memory while the worker refills behind it. A chunk that is missing when the mix asks is an underrun: the voice gets silence for the shortfall, holds its position, and the stream counts it (`GetUnderrunCount`, surfaced as `AudioEngine::GetStreamUnderrunCount`). A host that pulls the mix with no deadline (headless, offline render) produces the missing chunk on its own thread instead, so a render is exact on any disk. Where the platform has no background threads `ServiceStreams` does the worker's job from `UpdateVoices`.

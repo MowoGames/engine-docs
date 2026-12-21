@@ -1,0 +1,89 @@
+---
+title: Module system and DLL export
+description: How modular and monolithic builds differ, what the module loader checks before mapping a library, how export macros are generated, and how registries unload.
+order: 6
+sources:
+  - Engine/Modules/Core/Include/FModuleManager.h
+  - Engine/Modules/Core/Include/ModuleAnchor.h
+  - Engine/Modules/Core/Include/BuildAbi.h
+  - Engine/Modules/Core/Include/BuildManifest.h
+  - Engine/Modules/Core/Include/ModuleIntegrity.h
+  - Engine/Modules/Core/Include/StaticModuleRegistry.h
+  - Engine/Modules/Core/Include/Platform.h
+  - Tools/MowoBuildTool/src/MowoBuildTool.Core/Modules/ModuleResolver.cs
+  - Tools/MowoBuildTool/src/MowoBuildTool.Core/Modules/TierRules.cs
+  - Engine/Documentation/Internal/programming/architecture.mdx
+  - Engine/Documentation/Internal/programming/hot-reload.mdx
+verifiedAt: db63f6633d
+---
+
+[Architecture](/docs/programming/architecture/) says which module sits in which tier. This page is about what a module is at run time: how it is built into a library or linked into the executable, how the engine loads and checks it, and how it leaves without leaving dangling pointers in a registry. It matters whenever you add a module, a boundary struct or a registry.
+
+## Modular and monolithic
+
+Every runtime module builds as a shared library in a **modular** build (the editor, debug and dev, and a game's modular package). A **monolithic** build (the default for the release and profile game and server, and always for the programs) links every module's archive into the one executable.
+
+The differences that reach code:
+
+- **The export macro** is real in a modular build and empty in a monolithic one, and empty off Windows.
+- **Feature entry points self-register.** Under `MOWO_MONOLITHIC` a Feature's entry translation unit constructs a static `StaticModuleRegistry` entry, and `FFeatureManager` runs the pending initializers at the point it would have loaded the DLLs, so registration timing matches the dynamic path (the logger and core systems are up). The monolithic link uses whole-archive for every first-party archive so these objects survive. In a modular build `StaticModuleRegistry` is empty and every call a no-op.
+- **There is no modules manifest** in a monolithic build, and nothing to check.
+
+A linker that drops an archive's unreferenced objects drops static registrars (MClass descriptors, component ops, console variables) and still links clean. `/WHOLEARCHIVE` is lld-link's syntax; ld64 takes `-force_load`, ld and lld `--whole-archive`. MBT emits the form for the toolchain; see [Modules and targets](/docs/build-tool/modules-and-targets/).
+
+## The export macro
+
+Every module gets `<MODULE>_API` from MBT. Nothing in a header defines one:
+
+| Where it is used | Expands to (Windows, modular) |
+| --- | --- |
+| Compiling the module itself (`MOWO_BUILD_<MODULE>` is defined) | `__declspec(dllexport)` |
+| In a dependent, or any module that has it on its include path | `__declspec(dllimport)` |
+| Monolithic, or off Windows | empty |
+
+`MW_DYNAMIC_LINK` is defined publicly alongside. A new exported symbol uses its own module's macro; `MOWO_API` is EngineLoop's legacy macro. Header-only classes get no macro. Four rules come from past crashes:
+
+- A class with `unique_ptr` members that is exported has its copy constructor and assignment deleted, or the compiler instantiates a copy inside the DLL.
+- An explicit template instantiation is exported where it is defined.
+- A header that declares a pointer-to-member includes the class it points into. The MSVC ABI sizes a pointer-to-member of an incomplete class differently, so two translation units disagree on layout and one calls through a null.
+- A lower tier never includes a higher tier's header. `TierRules` fails the build on an upward dependency or include; calls up go through hooks the higher layer installs.
+
+## What a module must export
+
+Every module that is not an engine module (`MowoEngine.<Name>`) exports two C functions, both written by one line in any translation unit:
+
+```cpp nocompile
+MOWO_IMPLEMENT_MODULE_API_VERSION()
+```
+
+A game or project module declares its entry points with `MOWO_IMPLEMENT_MODULE(name, init, shutdown)` instead, which takes two `static void` functions defined above it. In a modular build it expands to the API-version export plus `InitializeModule` and `ShutdownModule` exports that call them. Under `MOWO_MONOLITHIC` it registers the pair with `FStaticModuleRegistry` (`Register` and `FStaticModuleRegistrar` take an optional shutdown function). A packaged game's host runs a linked game module's init from the manifest's `build.gameModules` (`FGameHostBootstrap::LoadGameModules`), and `MGameEngine::StopGame` calls `FStaticModuleRegistry::ShutdownAll()`, which runs the shutdowns of the initialized modules last first, while the device is still up. Before this, a linked game module's `InitializeModule` never ran.
+
+- `MowoModuleApiVersion()` returns `MOWO_MODULE_API_VERSION` (currently 3). **Bump it whenever a struct or interface a module hands the engine by value changes shape.** `FModularSceneSystem` is the recorded case: a Feature built against an older layout registers a short struct and the engine reads past its end. Version 2 added the build ABI, version 3 grew `FEditorMenuExtension` and the editor extension registry.
+- `MowoModuleBuildAbi()` returns the C++ runtime the module was compiled against. A module built `/MDd` loaded into a `/MD` host would allocate a `std::string` on the Debug CRT heap, hand it over, and have the Release CRT free it, with a different layout under `_ITERATOR_DEBUG_LEVEL` besides. The crash lands nowhere near the cause, so the loader compares the signatures first. It branches on the toolchain and standard library, not the OS: MSVC and clang-cl share the MSVC ABI and agree; libc++ and libstdc++ never do.
+
+Optional `InitializeModule` and `ShutdownModule` C exports run after load and before unload. Reflection registrations need no explicit export: the generated `.refl.cpp` registrations run at the library's static init.
+
+## What the loader checks
+
+`FModuleManager::LoadModule(name)` looks first in the open project's own binaries folder (`Build/Binaries/<platform>/<folder>`, set by `SetProjectDir`; `ProjectBinaryDirFor(projectDir)` answers the same folder for any project root), then resolves the newest `<name>.v<N>.dll` in the executable's folder (hot reload emits versioned files because Windows locks the loaded DLL), else `<name>.dll`; a modular macOS package keeps its modules in the `.app`'s `Contents/Frameworks`, so that folder is searched last. `LoadModuleFromPath` takes a specific path and, in builds with the editor, maps a **private shadow copy** of a game module so the build can overwrite the original; engine-owned modules always load in place.
+
+1. **Signature (distribution builds).** A distribution build (release and profile, and the installed editor, linked modular) checks every engine library against `MowoEngine.modules.sig`, a hybrid-signed statement of file hashes, before it is used. An engine library of the executable's folder that fails ends the process with the reinstall message; one loaded by name is simply not loaded. Game modules and third-party Features are never checked here.
+2. **The verify gate (opt-in).** A higher tier can register one `FModuleVerifier`; the loader calls it on the resolved path **before** the image is mapped, with an image handle it holds from before the verifier runs until after mapping, so what is verified is what is mapped. Imports that are files the game ships are verified the same way, so an unsigned DLL beside a signed Feature cannot come in as its dependency. This exists because the ABI check below runs after `LoadLibrary` has executed the image's static init.
+3. **Map and static init.** Reflection and registry entries register.
+4. **ABI and version.** A missing or different `MowoModuleApiVersion`, or a different build ABI, refuses the load: the static registrations are swept back out and the image freed before `LoadModule` returns false. `CompatibilityProblem` is pure, so the refusal rules are tested without building a binary for each way of being wrong.
+5. **The modules manifest.** In a modular build `MowoEngine.modules` (written by MBT beside the binaries) records each image's link id and the ids of the same-folder images in its closure. Core refuses to start when the executable or a mapped module is not the file the manifest describes, or was built against a module rebuilt since; `FModuleManager` applies the same check to a module loaded by name. Exit code 78 with "modules from another build" is this check.
+6. **`InitializeModule`.**
+
+`PreMapModule` does steps 1 to 4 on any thread: the boot maps Feature DLLs on a worker while the main thread creates the graphics device, then `LoadModule` finishes on its own thread. `DiscardPreMappedModules` unmaps the ones no load took, sweeping their registrations first.
+
+`OrderByImports` orders a set so a module that imports another's binary loads after it. The OS loads an import by itself without running `InitializeModule`, so directory order is wrong whenever a dependent sorts first. A failed load records a sentence a person can act on (`GetLoadFailure`): the missing file or DLL, both build ids of a mismatch, the OS error text. The editor shows it in the Output Log and in the Play error.
+
+## Leaving cleanly
+
+A registry that stores a function pointer, a `std::function` or a descriptor from a module holds an address into code that unload frees. Three pieces keep that safe:
+
+- **`FModuleAnchor::Here()`** is an inline function whose address lies inside the image it was compiled into. A registry takes it as a defaulted parameter (`const void* owner = FModuleAnchor::Here()`) and learns which module registered an entry with no caller changing. A captured lambda carries no address of its own to ask about, which is why such registries once kept entries past their module's unload. The function is hidden on ELF and Mach-O: at default visibility its static became a weak exported symbol, the dynamic loader bound every image to one definition, and every anchor pointed into Core, so no unload sweep matched.
+- **The unload broadcast.** `UnloadModule` runs the module's `ShutdownModule`, then fires `FModuleManager::AddUnloadHandler` handlers **before** the image is freed, so a handler can still touch code inside the dying module. Handlers are plain function pointers from never-unloaded engine modules; `OwnsAddress(handle, address)` is the attribution test they filter with. This is how the scene systems, reflection descriptors, online services, asset validators and net-session providers drop their entries (`ReflectionRegistry::RemoveAllInModule` is one).
+- **Object purge.** The caller (the hot-reload orchestrator) destroys every `MObject` whose vtable lies in the module (`FMObjectArray::PurgeModuleObjects`, then a collection) and unregisters its classes before `UnloadModule`. `WithLoadedDependents` extends a set to the loaded modules that import it, because a module that imports a DLL keeps it mapped, so a dependency swaps only together with the modules above it. See [Garbage collector internals](/docs/programming/gc-internals/) and [Hot reload](/docs/programming/hot-reload/).
+
+When you add a registry, take the owner as a defaulted `FModuleAnchor::Here()`, store it, and add an unload handler that drops entries whose owner `OwnsAddress` claims. A registry without one is the next freed-pages crash after a Live Coding or a Feature disable.

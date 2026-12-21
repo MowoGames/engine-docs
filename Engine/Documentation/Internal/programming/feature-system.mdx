@@ -1,0 +1,79 @@
+---
+title: Feature system internals
+description: How the Features manager reads manifests, orders load phases, picks module hosts, layers config and sweeps extension registries on unload.
+order: 11
+sources:
+  - Engine/Modules/Project/Include/FeatureManager.h
+  - Engine/Modules/Project/Source/FeatureManager.cpp
+  - Engine/Modules/Project/Include/FeatureManifestSchema.h
+  - Engine/Modules/Core/Include/ConfigFile.h
+  - Engine/Modules/GameHost/Source/FCookDeps.cpp
+  - Engine/Modules/Game/Source/ModManager.cpp
+  - Engine/Modules/AssetFormats/Include/ImportTranslator.h
+  - Engine/Modules/EditorFramework/Include/EditorFeatureExtensions.h
+  - Engine/Modules/Core/Include/ModuleAnchor.h
+  - Engine/Modules/MowoEditor/Source/FeatureSettingsPage.cpp
+  - Tools/MowoBuildTool/src/MowoBuildTool.Core/Assets/FeatureDescriptor.cs
+  - Tools/MowoBuildTool/src/MowoBuildTool.Core/Assets/FeatureDependencies.cs
+  - Tools/MowoBuildTool/src/MowoBuildTool.Core/Modules/EngineFeatureScan.cs
+  - Tools/MowoBuildTool/src/MowoBuildTool.Core/Packaging/ConfigStager.cs
+  - Tools/MowoBuildTool/src/MowoBuildTool.Tests/Assets/FeatureDescriptorTests.cs
+  - Templates/TemplateResources/Feature/Code/Feature.mfeature.in
+  - Engine/Modules/MowoEditor/Source/FeaturesWindow.cpp
+  - Engine/Modules/Core/Source/ProjectLayout.cpp
+verifiedAt: 10e8c7bb19
+---
+
+This page is for engine developers. The user-facing contract is [Writing a Feature](/docs/programming/features/).
+
+## Kinds, folders and discovery
+
+A Feature's manifest is `<Name>.mfeature` (through `FFileTypes`). Discovery scans `Engine/Features` and `<Project>/Features`. A project entry keeps its modules under `Modules/` (the build is passed `--extra-source <entry>/Modules`); an engine entry keeps them at the folder root. Mods are a third thing: a `.mmod` descriptor read by `FModManager`, with no `"mod"` key; {/* restructure: keep */}
+
+Enable state is `Config/Features.yaml` with a `Features` section (`FFeatureManager::StateKey(name)` is `Features.<Name>`; `FeatureEnableState` on the MBT side keys the same way). The platform overlay is `<Platform>Features.yaml`. The mount and VFS prefix is `Features/<Name>`, staged config goes to `Config/Features/<Name>`, the shader root is `/Feature/<Name>` (blob keys `Feature/<Name>/...`). Modules linked into the engine are filtered by a static registry that asks `IsModuleWanted`; Header-tool extensions an entry ships as `.mht.cs` are loaded by `HeaderToolExtensionFiles`.
+
+The editor's **Features** window (`FFeaturesWindow`) is a document tool window (`tool:Features`) over `FFeatureManager`; the toggle calls `SetEnabled`, which writes the `Features` switch.
+
+## One schema, two readers
+
+`Project/FeatureManifestSchema.h` is the definition of what a `.mfeature` may say: the key table (`name:type` rows), the module keys, the mod and DLC extension keys, the module types, the loading phases, the categories, the targets and the platforms. `FFeatureManager::LoadDescriptor` walks it; the build tool's `FeatureDescriptor` (`MowoBuildTool.Core/Assets`) carries the same tables. `FeatureDescriptorTests.SchemaTablesMatchTheCppHeader` parses the header and fails when a table differs, so a key added on one side cannot be ignored on the other.
+
+Both readers behave the same way. An unknown key is a warning, a wrong type or an unknown module type, loading phase, platform or target is an error and the manifest is skipped, and `enabledByDefault` is `false` when absent. Every build-side consumer (`EngineFeatureScan`, `FeatureContent`, `FeatureDependencies`, package staging) reads through `FeatureDescriptor`; `FeatureDependencies.BlockedForProject` also takes the engine root and blocks a Feature whose `engineVersion` major.minor differs, as `FFeatureManager::ResolveDependencies` does at run time. `DlcPackager`, the docs `FactsExtractor`, `ModTooling` and the game's `FModManager` read through the same schema too (mod and DLC keys are in the tables).
+
+`FeatureDescriptorTests.EveryEngineFeatureManifestIsCanonical` lints `Engine/Features/*/*.mfeature`: required keys, one of the fixed categories, module `type` and `loadingPhase` spelled out, no key written at its default, and a warning (not a failure) for an icon two Features share.
+
+## Hosts and module types
+
+`FFeatureManager::SetHostKind` names the executable: Player (the default), Editor (`SetLoadsEditorModules(true)`), Cook (`FCookDeps::Run` sets it, then loads the engine Features and the project's). `ModuleLoadsOnHost` is the one table of which module type loads where; the build tool's `FeatureModuleDescriptor.LoadsOn` mirrors it and the xUnit and C++ rows pin both.
+
+A Feature that owns editor chrome (SmartProps) puts it in its own `Editor`-typed module, which registers viewport modes, Details customizations, asset editors (`FFeatureAssetEditors`) and thumbnails through `EditorFramework` / `EditorAssetFramework`.
+
+`Uncooked` exists because the cook host never ran `SetLoadsEditorModules`, so an editor-typed importer did not load there and a scene that referenced a source format only that importer reads could not transcode in `mbt cook`. `BuildOrchestrator` rides Uncooked modules along with a non-release `MowoGame` build (the cook host); packaging and the monolithic link drop them with Editor modules (`FeatureDependencies.IsNeverShipped`).
+
+## Loading phases
+
+`LoadModulesForPhase(phase)` discovers the engine Features on first use, runs the static registry once, then completes every phase up to `phase` in order: each phase loads the live Features that have a module in it, dependencies first, and calls the phase listeners. `Engine::Initialize` calls PostConfigInit after memory init, PreDefault before the engine content mounts, `LoadEngineFeatures` (Default) where it always was, and PostDefault / PostEngineInit around `OnPostEngineInit`. Discovery at PostConfigInit has no VFS, so `LoadEngineFeatures` runs `ApplyDependencyState` again to mount content. `LoadEnabledFeatureModules` (project open, enabling a Feature) loads every phase already reached, and at least Default, so callers that never ran the engine loop behave as before. A per-feature `LoadedPhaseMask` keeps a phase from loading twice. `ResolveDependencies` blocks a Feature whose first module loads before a dependency's last (`PhaseConflict`).
+
+`FFeatureManager::PlanModuleBinaries(through)` lists, as (module name, binary path), what `LoadModulesForPhase(through)` would load next: the live Features' modules in the phases after the one reached, for this host, not compiled in, not loaded and built. The engine's boot maps those on a worker (`FModuleManager::PreMapModule`) while the graphics device comes up, and the loads that follow on the main thread only run `InitializeModule`. `ResolveModuleBinary` is the one place that finds a module's file: the module directories, else the Feature's own `Binaries/<platform>/` or `Binaries/`.
+
+In a shipped build a Feature that is not an engine one and declares an unknown or unallowed capability, or is unsigned under `signedOnly` (or ships code in a build with no signing key to verify it against: `FFeatureSecurity::CanVerifySignatures`), does not get its code loaded (it fails closed and the log names the line to add); the editor and a dev build only warn through the Features window.
+
+## Platform and target lists
+
+`UnsupportedHostReason` blocks a Feature outside its `supportedPlatforms` / `supportedTargets`; the Editor host admits a Feature listed for Game, since it runs game code. `Config/<Platform>/<Platform>Features.yaml` is read into `m_platformState` and consulted before the shared file, so the editor never writes a platform override into `Features.yaml`. `FeatureEnableState.Read(root, platform)` is the build-side twin.
+
+## Config layers
+
+`FConfigLayerDirs::FeatureConfigDirs` puts each live Feature's `Config/` between the engine's and the project's layers in `FConfigHierarchy::LayerFiles`. Core cannot call the Features manager, so `DirsForProject` asks a provider the manager installs. Feature layers that appear after the project's config tier was applied (a project Feature, or a late `SetEnabled`) go through `FConfigLayersChangedHook`, which `ProjectManager` answers with `ReapplyFeatureConfigLayers` before the Feature's modules load. Packages stage `Config/Features/<Name>/` (`ConfigStager.StageFeatureLayers`) and a packaged Feature's `ConfigDir` points there.
+
+A `FEditorSettingsPageExtension` names a settings page three ways, in this order of precedence: `Build` (a page of your own), then `ConfigClass`, then `CvarCategory`, a cvar category subtree such as `Online/Discord` whose registered cvars (categorised through `FCVarEditorMeta`, defaults and help read from the cvar) become the page's rows. `MoreSection` files a New asset entry under **More** in a section of that name instead of the top of the menu. `AddConsoleBinding` records the cvars and commands an editor surface other than a settings row edits or runs (a panel's controls, a toolbar button), which is what the `editor-coverage` gate counts as configurable from the editor.
+
+`FConfigFile` keeps the files combined into it (`GetSourceFiles`) and answers `AccessSource()` for a cook's access recorder; `ConfigStager` leaves the engine's own tooling layers out of every package (`DevOnlyLayers`: `BasePerfTrends`, `BaseBenchScenes`, the editor-coverage exceptions and the test quarantine files), and a file opts out with the `; mowo-stage: dev-only` comment in its leading block.
+
+## Extension registries and unload
+
+`FEditorFeatureExtensions` (settings pages, asset actions, New asset entries) and `FImportTranslatorRegistry` store `FModuleAnchor::Here()` with each entry and register an unload handler, so `FModuleManager::UnloadModule` removes a module's entries before the image is freed. No `std::function` crosses the boundary in these two. `FModuleAnchor` is hidden on ELF and Mach-O: at default visibility the loader binds every image's copy of the inline anchor to one definition (dyld coalesces weak symbols), so each module's entries were filed under Core and no unload sweep matched them. An owner must be an address inside the image. A module handle is one only on Windows, where an `HMODULE` is the image base. `FeatureSettingsPage` renders a config-class page from the class's `MPROPERTY(Config)` rows and writes `Config/DefaultGame.yaml`.
+
+## New Feature templates
+
+The templates live in `Templates/TemplateResources/Feature/<Kind>/` (Code, ContentOnly, Importer, ThirdParty), which the installed editor ships; they used to sit under `Tools/MowoBuildTool/Templates`, which `EditorPackageAudit` refuses to ship, so the form failed in the editor people download. `FFeatureTemplateFields::Kind()` picks the folder.

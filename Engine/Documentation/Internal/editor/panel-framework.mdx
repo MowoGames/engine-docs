@@ -1,0 +1,101 @@
+---
+title: Panel framework
+description: How editor dock panels and asset-editor document kinds are registered, ticked, hosted and unloaded, so a Feature can add a panel with one descriptor.
+order: 23
+sources:
+  - Engine/Modules/EditorFramework/Include/EditorPanelRegistry.h
+  - Engine/Modules/EditorFramework/Include/EditorPanelTicks.h
+  - Engine/Modules/EditorFramework/Include/EditorUtilityPanels.h
+  - Engine/Modules/MowoEditor/Source/RewindDebuggerSubsystem.cpp
+verifiedAt: f3752fb553
+---
+
+A panel is a Miri widget tree the editor hosts in a dock tab. The shell does not know panels by name: each one is declared once as data and the shell dispatches through the registries below. This page is for someone adding a panel or changing how panels are hosted. How a user arranges them is in [Main window](/docs/editor/main-window/).
+
+## Two kinds of registration
+
+| Registry | Describes | Descriptor |
+|---|---|---|
+| `FEditorDockPanelRegistry` | A docked tool panel (Asset Browser, Rewind Debugger, a Feature's panel) | `FEditorDockPanelDesc` |
+| `FEditorPanelRegistry` | An asset-editor document kind (a Sequencer or PCG tab) | `FEditorPanelDesc` |
+
+They are separate on purpose. A dock panel is a tool the user opens and may open more than once. A document kind is the editor for one asset, and many documents of one kind can be open.
+
+## Dock panels
+
+`FEditorDockPanelDesc` carries:
+
+| Field | Meaning |
+|---|---|
+| `Kind` | The tab kind, for example `AssetBrowser`. Instance 0 is spelled exactly this; extra instances are `<Kind>#<n>` |
+| `Title`, `Icon` | The tab title (extras append their 1-based number) and the Lucide glyph on the Window menu row |
+| `Neighbour` | The tab an extra instance docks beside when the layout has no home for it; empty means the kind itself |
+| `MaxInstances` | Default 1, and the Window menu never offers a second. Raise it only once a second instance is driven end to end |
+| `CreatesPrimary` | Default true: instance 0 comes from `Create` too. False is for the editor's own panels, which build instance 0 as a shell member |
+| `TickPolicy` | `WhenVisible` (default) or `Always`; see below |
+| `ListInWindowMenu` | False keeps the kind out of Window ▸ Features; Editor Utility panels use it |
+| `Create(instanceIndex)` | The factory, returning an `FEditorDockPanelInstance` |
+
+An instance is a `Surface` (the widget the tab hosts) plus optional hooks: `Tick`, `CaptureState` and `ApplyState` (what the panel carries across a restart, a string the layout stores), and `SetLocked` and `IsLocked`.
+
+A subsystem registers when it initializes and unregisters on the way out:
+
+```cpp title="Register a dock panel" nocompile
+FEditorDockPanelDesc desc;
+desc.Kind = "RewindDebugger";
+desc.Title = "Rewind Debugger";
+desc.Icon = "history";
+desc.Create = [this](int32_t) {
+	FEditorDockPanelInstance instance;
+	instance.Surface = m_panel.Build();
+	return instance;
+};
+FEditorDockPanelRegistry::Get().Register(std::move(desc));
+
+// Deinitialize: the factory captures this, so it must not outlive it.
+FEditorDockPanelRegistry::Get().Unregister("RewindDebugger");
+```
+
+### Why the registry hands out stable pointers
+
+`Find` returns a pointer into the storage and callers dispatch through it. Descriptors therefore live in a `std::deque`, and a re-registration or `Unregister` marks the old entry retired instead of erasing it. Both a vector reallocation and an in-place overwrite would destroy a `std::function` that may be running. On unregister the factory is cleared while the Feature's DLL is still mapped, because a `std::function` destroyed after the unload calls into freed pages.
+
+`FEditorDockPanelRegistry::Get()` is defined in the EditorFramework library, not as a header-local static, because a header static is one instance per image: a Feature DLL would register into its own copy and the editor would never see the panel.
+
+`Unregister` first calls the handler the editor installed with `SetUnregisterHandler`, which closes and releases every live instance. Their widgets, and the shared-pointer control blocks owning them, were allocated by the Feature's code too. `Show(kind)` focuses a tab, opening it if needed, through the handler set with `SetShowHandler`; a menu row added through the extension registry has no other way to reach the dock. `Revision()` increases on every registration so a menu built from `All()` can tell a Feature enabled after startup added a panel.
+
+## Ticking
+
+Panels used to rebuild rows for nobody every frame while they sat behind another tab. `FEditorPanelTicks` makes the policy data:
+
+- `WhenVisible` ticks only while the tab is shown. The panel's dirty flags persist and `OnShown` runs on the first frame it is seen again, so it catches up once.
+- `Always` is for panels that drive work nobody has to watch: jobs, reimports, audio, a recording.
+
+`FEditorPanelTickDesc` has `Id`, `TabId` (the tab whose visibility gates the tick; empty means `Id`), `Policy`, `Tick(deltaSeconds)`, `OnShown` and `OnHidden`. The shell installs the visibility query with `SetVisibilityQuery` (a tab is shown if it is the front one of its stack, floating, or in the open drawer); `MEditorEngine::Tick` calls `TickAll` once a frame on the game thread. Without a query every `WhenVisible` panel counts as shown, so a test host with no dock ticks everything. A `Tick` may register or unregister panels; the change applies from the next frame. `Register` records the calling module (`FModuleAnchor::Here()`) and `RemoveAllInModule` drops a module's ticks when it unloads. For an instance the shell itself keeps, `ShouldTick(tabId, policy)` answers the same question.
+
+## Editor Utility panels
+
+`FEditorUtilityPanels` is a thin layer over the dock registry for panels a project or Feature adds for its own team. `Register` takes `Id`, `Title`, `Icon`, `TickPolicy` and `Create`; the dock kind is `Utility.<Id>`, `ListInWindowMenu` is false, and the row appears under Tools ▸ Utilities (`kMenuGroup`). Registering an id again replaces the first and closes its open tab. `Open(id)` focuses it. Visual Scripting classes deriving from `AEditorUtilityPanel` are registered here by the EditorUtility Feature, with a panel it builds from the class.
+
+## Document kinds
+
+`FEditorPanelDesc` replaced three hard-coded string switches in `MEditorEngine`. It declares, per document kind:
+
+- `TitleLabel`, the titlebar type label (empty means the kind verbatim);
+- `GetSurface`, the dock surface for an active document tab, read at dispatch time because surfaces are built after registration (a null result falls back to the default document surface);
+- `OnDocumentClosed(path)`, called when a tab of this kind closes. One kind may feed several panels (a `.mmodel` document feeds both mesh editors); that stays inside the closure.
+
+Unknown kinds keep the fallbacks the old switches had.
+
+## Layout migration
+
+The dock layout file carries a version (`skLayoutVersion`); a file with another version is discarded and the default frame is used.
+
+## Checklist for a new panel
+
+1. Build the panel as a Miri widget tree.
+2. Register a `FEditorDockPanelDesc` when your subsystem initializes; unregister in `Deinitialize`.
+3. Pick `TickPolicy` deliberately; `Always` needs a reason.
+4. Give the kind an icon and make sure it shows under Window ▸ Features or Tools ▸ Utilities.
+5. Capture and apply state only for things a user expects to survive a restart.
+6. Add the guide page and an editor test that opens the panel and ticks it.

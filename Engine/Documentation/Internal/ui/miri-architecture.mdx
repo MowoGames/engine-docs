@@ -1,0 +1,116 @@
+---
+title: Miri architecture
+description: How Miri and MiriGraphics are laid out, how a frame travels from input to pixels in the shared-device overlay, and the rules that keep Miri engine-independent.
+order: 1
+sources:
+  - Engine/Modules/Miri/Miri.Build.cs
+  - Engine/Modules/Miri/Include/MWidget.h
+  - Engine/Modules/Miri/Include/CMiriWindowManager.h
+  - Engine/Modules/Miri/Include/MiriInvalidate.h
+  - Engine/Modules/Miri/Include/CMiriRenderer.h
+  - Engine/Modules/Miri/Include/MiriMowoBridge.h
+  - Engine/Modules/Miri/Include/IMiriRHIDevice.h
+  - Engine/Modules/Miri/Include/IMiriPlatformBackend.h
+  - Engine/Modules/Miri/Source/MiriMowoBridge.cpp
+  - Engine/Modules/Miri/Source/CMiriWindowManager.cpp
+  - Engine/Modules/MiriGraphics/Include/CMiriGraphicsScreenStack.h
+  - Engine/Modules/MiriGraphics/Include/FMiriGraphicsWidgetFactory.h
+  - Engine/Modules/MiriGraphics/Include/FMiriGraphicsViewModel.h
+verifiedAt: e80697f4b4
+---
+
+Miri is the engine's only UI framework. It has two halves that live in different tiers and must not leak into each other. This page is the map: what each half owns, how a frame moves through it, and which rules are load-bearing. For the invalidation model in depth, read [Typed invalidation and retained paint](/docs/ui/invalidation/).
+
+## Two halves
+
+| Half | Module | Tier | Owns |
+| --- | --- | --- | --- |
+| **Miri** | `Miri` | UI | The framework: widgets (`MWidget` and its subclasses), layout, input, the renderer, text, styles, animation, accessibility, docking. Also the editor's panels. |
+| **MiriGraphics** | `MiriGraphics` | Gameplay | The game-UI layer: `.ui` assets, the widget factory that builds a Miri tree from one, the screen stack, bindings, view models, the input router and focus graph, the Visual Scripting statics. |
+
+Miri widgets are `shared_ptr`-owned objects named `M*`, not `MObject`s: they are not reflected and not collected. MiriGraphics objects that gameplay holds (`UIWidget` components, statics) are ordinary engine objects.
+
+Miri knows nothing about gameplay. It builds against `Data` and the abstract RHI it declares itself, takes `Core`, `Platform`, `Filesystem`, `Logging` and `Serialization` as private dependencies (so no public Miri header names an engine type), and reaches the engine's graphics device only through the glue in `Impl/Mowo/`. MiriGraphics depends on Miri and the engine above it; nothing in Miri includes a MiriGraphics header. `TierRules` fails the build on an upward edge, so a call from Miri up to the game layer goes through a hook the higher layer installs.
+
+## The folders of Miri
+
+| Folder under `Api/Miri` | What it is |
+| --- | --- |
+| `Core` | Value types (`MiriVec2`, rectangles), `TAttribute<T>`, delegates, `CText`, the hit-test grid. |
+| `Framework` | `MWidget`, `CGeometry`, events and replies, the window manager, focus scopes, popups, undo, clipboard, the invalidation reasons. |
+| `Widgets` | Every widget class. A widget header declares its arguments with `MIRI_WIDGET_ARGS`. |
+| `Rendering` | `CMiriRenderer`, paint types, the sprite atlas, custom draw elements, the GPU upload queue. |
+| `Style`, `Text`, `Vector` | Style sets and tokens, fonts and shaping, SVG (`CMiriSvg` over lunasvg: `mbt thirdparty --libs lunasvg`; a platform without the archives builds with a stub that refuses SVG). |
+| `Animation`, `Accessibility`, `Docking`, `DragDrop`, `Commands`, `Input`, `Serialization`, `Debug` | The subsystems their names say. |
+| `RHI`, `Platform` | Abstract interfaces for a graphics device and a window backend, with SDL3 and adapters behind them in `Impl/`. |
+| `Mowo` | The engine glue: the bridge, the capture widget, the image cache, the generated style set. This is the only folder allowed to know the engine's RHI. |
+
+Accessibility goes both ways. A widget publishes its state to a screen reader through the `GetAccessible*` virtuals, and a reader's request comes back through `CMiriAccessibilityManager::ApplyRequest` on the UI thread: `SetAccessibleSelection` (caret and selection, as UTF-8 byte offsets into the value), `SetAccessibleNumericValue`, `SetAccessibleText`, and `ApplyAccessibleEdit` for a piecewise insert, delete, cut, copy or paste that runs the same path as the keys, so undo and read-only hold. Each answers whether the widget took it, and the default for a widget that says nothing is no. `GetAccessibleTextGeometry` gives a reader the glyph boxes of the value. Text boxes, sliders, spin boxes and combos implement them. The glyph atlas can open a further page once a page at the maximum size is full, so glyph quads carry their page and the renderer breaks a batch when the page changes.
+
+The generated style set (`MiriMowoStyle.gen.*`) is written from the design export; do not edit it by hand.
+
+## A frame in the shared-device overlay
+
+The player and the editor both run Miri on the engine's own graphics device instead of a second one. `CMiriMowoBridge` adopts the device, the queue and the engine window, builds its pipelines against the swapchain format, loads its four shaders from the shader archive and registers the bundled fonts <Source symbol="CMiriMowoBridge" path="Engine/Modules/Miri/Include/MiriMowoBridge.h" />. The engine still owns the swapchain; Miri records into the engine's main command buffer during the overlay callback.
+
+<Flow steps={["SDL event", "Input processor", "Widget handlers", "Tick and animate", "Layout", "Paint to draw data", "Record into the overlay pass"]} highlight={6} caption="One frame of the overlay. Each stage can skip itself when nothing changed." />
+
+1. **Input.** The host feeds each SDL event to the bridge. It returns whether Miri recognised the event and, separately, whether the UI actually consumed it, which is what gates game input. A widget that is only focused or hovered does not consume: gating on focus made every game key die while a HUD button held focus.
+2. **Tick and animate.** Widgets with active timers, scroll animators or caret blinks request frames; a window that asked for none and saw no input is eligible for the skip path below.
+3. **Layout.** `ComputeDesiredSize` then `ArrangeChildren`, per window. Desired sizes are cached for widgets that opt in with `CanCacheDesiredSize`; arrange is skipped for widgets that opt in with `CanSkipArrange`.
+4. **Paint.** `OnPaint` writes draw elements into `CMiriRenderer`. A widget that returns true from `CanRetainPaint` has its slice recorded once and replayed while clean.
+5. **Merge.** The renderer merges adjacent commands that share pipeline, texture, layer and clip when reordering cannot change a pixel.
+6. **Record.** The merged batch is uploaded and recorded.
+
+### Skip-unchanged windows
+
+A window with no invalidation, no input and an unchanged last two paints shows its previous batch and skips layout, paint and upload. Anything that changes with the clock (a running animation, a blinking caret, a particle emitter) must keep requesting frames, or the window freezes. The decision, the log variable and the counters are in [Typed invalidation and retained paint](/docs/ui/invalidation/).
+
+### The overlay serial
+
+The game thread paints frame N+1 while the render thread may still be recording frame N. Each painted overlay batch gets a serial, and the bridge records "the newest batch whose serial is at most what the caller passes". A record that starts late therefore cannot show the next frame's UI over the previous frame's scene. Hosts without a render thread record the batch they just painted.
+
+### Other windows
+
+Tear-off panels and the crash reporter are Miri-owned secondary windows. Each owns its swapchain and renders itself; a host with a render thread splits the work into produce, record and present so recording happens after the main window's frame ends, on the render thread.
+
+## From a `.ui` file to a Miri tree
+
+<Flow steps={["FMiriGraphicsAsset", "Widget factory", "Miri widgets", "Screen stack", "Bindings and anim player"]} highlight={1} caption="MiriGraphics turns data into the framework's widgets." />
+
+- `FMiriGraphicsAsset` is the parsed document: a tree of nodes, styles, animations, bindings, events and a design size.
+- `FMiriGraphicsWidgetFactory` maps each node's `Type` to a Miri widget through a table of builders (`Factory/Panels.cpp`, `Controls.cpp`, `Text.cpp`, `Media.cpp`) and the property table, which is also what the editor's Details panel reads. A project can register custom types through the widget type registry; the builder returns a Miri widget.
+- `CMiriGraphicsScreenStack` owns what is on screen: layers, push and pop, pooling, modal state, back handling, the input router and focus graph, and the per-tick binding pass.
+- Bindings write widget properties; the animation player writes them over time; both go through the property table, so a property that is not in the table is neither bindable nor animatable.
+
+A widget created by the factory is a plain Miri widget. Nothing in `Miri` knows it came from a `.ui`.
+
+## Data in: view models, collections, published values
+
+The three binding sources differ in how they announce a change:
+
+| Source | Change announced? | Applied |
+| --- | --- | --- |
+| A published name, `vm.<Model>.<field>`, `self.<field>` | Yes, by a version counter | Once on the next tick |
+| `controller.<name>`, `visualscript.<Class>.<Func>`, reflection paths | No | Polled every tick, cached per tick |
+
+`FMiriGraphicsViewModel::Write` returns false without notifying when the new value equals the old one; a batch (`BeginBatch`/`EndBatch`) defers notification until the outermost end. A collection adds keyed rows to the same idea so a list rebuilds only changed records.
+
+## Rules that cost real bugs
+
+- **No engine type in a public Miri header.** The `Mowo` folder is the seam; everything else stays portable and testable without a device.
+- **Code in `namespace Miri` names the engine as `::Mowo::`.** The generated style lives in `Miri::Mowo`, which captures a bare `Mowo::` once a neighbouring file in the same unity chunk declares it. Files that include engine headers (which pull in `<windows.h>`) are excluded from the unity chunks in `Miri.Build.cs` for the same kind of reason.
+- **A widget that paints from something other than its own fields must refuse retention.** `CanRetainPaint` returning true on a widget that reads a bound getter replays stale pixels.
+- **A widget that arranges against live state refuses `CanSkipArrange`.** A retainer decides per frame whether its subtree renders, against the arrange it just did.
+- **Changing a property goes through its setter,** which raises the typed invalidation. A direct field write paints stale until something else invalidates.
+- **UI actions never synthesise mouse events.** Accept activates the focused widget itself.
+- **Retained and skipped output must match a full repaint.** The verify variable compares them; run it when you change paint code.
+
+## Where the tests are
+
+Framework cases sit in `Engine/Modules/Miri/Tests/` (widgets, invalidation, draw merge). MiriGraphics cases sit in `Engine/Modules/MiriGraphics/Tests/` (binding, layers, input router, focus). Rows that need a real device and window live in the hosts under `Tests/`. Run the narrowest filter, as in [Testing](/docs/testing/writing-tests/).
+
+## Related
+
+- [Typed invalidation and retained paint](/docs/ui/invalidation/).
+- [Editor style tokens](/docs/ui/editor-style-tokens/).

@@ -1,0 +1,149 @@
+---
+title: CI
+description: What the GitHub Actions workflows run (docs and changelog only), how docs reach mowoengine.com, where CI posts, and why local mbt test is the real gate.
+order: 3
+sources:
+  - .github/workflows/docs.yml
+  - .github/workflows/changelog.yml
+  - .github/workflows/engine.yml
+  - .github/notify.sh
+  - .github/notify.py
+  - .github/changelog.py
+  - Tools/MowoBuildTool/src/MowoBuildTool/Commands/TestCommand.cs
+  - Tools/MowoBuildTool/src/MowoBuildTool/Commands/DocsCommand.cs
+  - Tools/MowoBuildTool/src/MowoBuildTool.Core/Docs/SiteDocsBundle.cs
+  - Tools/MowoBuildTool/src/MowoBuildTool.Core/Docs/ConsoleCoverageLint.cs
+  - Engine/Config/EditorCoverageExceptions.yaml
+  - Engine/Documentation/ROADMAP.md
+verifiedAt: 19f559f8c1
+---
+
+Continuous integration is GitHub Actions, on GitHub's own runners. Today it runs **only the documentation jobs** and the changelog: it keeps the generated reference data in step with the code, lints the guides, publishes them to the website, and posts each push to `dev` to Discord and Telegram. **CI builds no C++, runs no engine tests and no build-tool unit tests.** A green run means the documentation is consistent and nothing more <Source path=".github/workflows/docs.yml" />.
+
+The real gate for engine changes is `mbt test` on a developer machine. See [Running tests](/docs/testing/running-tests/).
+
+## When the workflow runs
+
+The `docs` workflow starts for pull requests, for pushes to the `dev` branch and for release tags (`v<major>.<minor>…`). Jobs run in the `mcr.microsoft.com/dotnet/sdk:10.0` container, skip Git LFS downloads, and a newer push to the same branch cancels a superseded run.
+
+<Flow steps={["push to dev or PR", "docs-reference", "docs-lint", "docs-publish", "mowoengine.com deploys"]} caption="docs-reference and docs-lint run side by side; docs-publish runs after docs-lint, on dev and on release tags." />
+
+## The jobs
+
+| Job | Runs | Fails when |
+|---|---|---|
+| `docs-reference` | `./mbt.sh docs`, then compares `Engine/Documentation/Generated` with the commit | On a pull request: the generated data drifted from the code |
+| `docs-lint` | `./mbt.sh docs --lint --require-verified` | A guide has a broken source, symbol, fact or link, or a page without `verifiedAt`; or a published console variable has no editor category (`FCVarEditorMeta`) and is not `DebugOnly` / `Internal`. The variables that had none when the check landed are listed in `Engine/Config/EditorCoverageExceptions.yaml` `Uncategorized`; a listed name that gains a category or no longer exists fails too, so the list only shrinks. The `Unbound` and `Commands` sections belong to MowoEditorTests' `editor-coverage` case, which checks that each variable has a settings row or panel binding and each command a button; this check only fails a name there that is no longer published |
+| `docs-publish` | `./mbt.sh docs --bundle` into the `engine-docs` repository, then moves the website's `engine-docs` submodule to it | A push fails or a deploy key secret is not set. Runs on `dev` and on release tags |
+
+### docs-reference
+
+Regenerates the API, console, command-line and facts data from the code <Source path="Tools/MowoBuildTool/src/MowoBuildTool/Commands/DocsCommand.cs" />. What it does with a difference depends on the pipeline source:
+
+- On a **pull request**, it is a read-only gate. If the generated data differs from what is committed, the job fails and asks you to run `./mbt.sh docs` locally and commit the result.
+- On **`dev`**, it commits the regenerated data back to the branch with the job's own `GITHUB_TOKEN`. A push made with that token starts no workflow, so the bot commit does not trigger another run.
+
+### docs-lint
+
+Checks every guide under `Engine/Documentation/Site/`: frontmatter, that each `sources` path exists, that each cited symbol resolves, that each fact id exists, and links. `--require-verified` makes a page without `verifiedAt` an error. It also fails a bare `<` in prose (`<` followed by a space or by a character that cannot start a tag name, such as `<=` or `< 5%`): MDX reads every `<` as the start of a tag, so one outside backticks breaks the site build that the older `<word` check let through. Put it in backticks or write "less than".
+
+## How the docs reach mowoengine.com
+
+The website does not read the engine repository. It pins the private `MowoGames/engine-docs` as its one submodule, `engine-docs`, and builds from that. `docs-publish` fills that repository with `mbt docs --bundle` <Source path="Tools/MowoBuildTool/src/MowoBuildTool.Core/Docs/SiteDocsBundle.cs" />:
+
+- `Engine/Documentation/Site/`, `Engine/Documentation/Generated/` and `Engine/Documentation/Internal/`, at their engine paths;
+- `bundle.json`: the engine commit, branch and version, the date each guide, internal page and generated file last changed (`dates`, `internalDates`, `generatedDates`), and the release snapshots;
+- a `.gitattributes` that stores every file with LF line endings, written on each run because the bundle replaces the directory's contents;
+- `versions/<tag>/`: `Site/` and `Generated/` as of the newest tag of each minor version.
+
+The website shows the `Internal/` pages under `/docs/internal/`. It is internal to the studio (it has no sign-in and sends `noindex`), so one bundle carries both trees; it renders neither the release snapshots nor the C++ API reference. Links from an internal page to a guide stay `/docs/...` routes.
+
+The job then commits the new submodule commit to the website's `dev`, and that push deploys the site. It writes to the two repositories with deploy keys, one per repository, kept as the secrets `ENGINE_DOCS_DEPLOY_KEY` and `MOWOENGINE_COM_DEPLOY_KEY`; unlike `GITHUB_TOKEN`, a deploy-key push starts the website's deploy workflow. A release tag runs the same job, so a new tag publishes its snapshot without waiting for the next commit.
+
+To build the bundle yourself:
+
+```powershell
+.\mbt.cmd docs --bundle ..\engine-docs
+```
+
+## Discord and Telegram
+
+CI posts to the studio's Discord category «ci/cd updates» and to the Telegram group «Mowo Changelog», one place each for CI and for the changelog:
+
+| What | Discord | Telegram topic | Posted by |
+|---|---|---|---|
+| A `docs` run on `dev` or a tag failed, and the first green run after one | `#engine-ci` | Engine CI | the `notify` job of `docs`, through `.github/notify.sh` and `.github/notify.py` <Source path=".github/notify.py" /> |
+| Every push to `dev`: the titles of the commits it brought | `#engine-changelog` | Engine Changelog | the `changelog` workflow, through `.github/changelog.py` <Source path=".github/workflows/changelog.yml" /> |
+
+Every card links the repository and the run that posted it, and shows who started it. A CI card also says how long the run took and lists each finished job with its result and a link to its log; a failure names the failed job and step and quotes the end of that step's log. That is why the `notify` job has `actions: read`. A changelog line links its commit and, when it came through a pull request, the pull request; a pull request merged with a merge commit is one line with its title. A «Changes» link opens the whole push as one comparison. The colour means the same in every studio project: red is a failure and nothing else, green worked, amber is in progress or worth a look, blue is information. The first green run after a red one says so, including a «Re-run failed jobs» that passes; a cancelled run in between does not count. Other green runs post nothing. If only one of the two channels has its secret, the run shows a warning naming the missing one, and the step's log says where each card was sent. The changelog drops merge commits and the `docs-reference` bot's «Regenerate reference data» commits; everything else is the commit title as written, which is why a title is one readable line <Source path=".github/changelog.py" />.
+
+The Discord webhooks are the repository secrets `DISCORD_WEBHOOK_URL` (CI) and `CHANGELOG_WEBHOOK_URL`; the Telegram bot is the secret `TELEGRAM_BOT_TOKEN`. The group and topic ids are not secret and are written in the workflows. Without a secret nothing is sent, and a message that cannot be sent never fails a job. The two scripts are the same files in every studio repository that posts (durak-online, mowoengine.com, mowogames-website, MowoProtection), so a fix goes into every copy.
+
+## The engine workflow (off until the owner enables it)
+
+`.github/workflows/engine.yml` builds and tests the engine on a **self-hosted Windows runner** <Source path=".github/workflows/engine.yml" />. Every job is guarded by the repository variable `ENGINE_CI_ENABLED`: until an owner sets it to `true`, the workflow starts and every job is skipped. `docs.yml` is separate and unchanged.
+
+| Job | When | Runner labels | Runs |
+|---|---|---|---|
+| `cpu-gate` | push to `dev`, pull request | `self-hosted, windows, mowo-engine` | `mbt doctor`, `format --check --changed`, `lint --changed --no-tidy`, `build -c debug --tests`, then `test --cpu-only --allow-skips --no-build --jobs 0 --durations 15` (the rows without a device, in parallel, with the C# unit tests) |
+| `full-gate` | nightly and manual | adds `gpu` | `test --jobs 0 --durations 25`, then `test --gate-report --gate-count 3` |
+| `gpu-gate` (`gpu-gate.yml`, its own variable `ENGINE_GPU_GATE_ENABLED`) | manual and 04:00 UTC | `self-hosted, windows, mowo-engine, gpu` | `build -c debug --tests`, then `test --tag gpu --no-build --gpu-slots 1`, with a job summary and a results artifact. See [GPU gate](/docs/testing/gpu-gate/) |
+
+`packaged-smoke` (`PackagedSmokeTests.cpp` in RuntimeTests, tags `[runtime][packaged][gpu]`) launches the branded player of a package that `MOWO_PACKAGED_SMOKE_ROOT` and `MOWO_PACKAGED_SMOKE_LAUNCHER` name (or `--packaged-smoke-root` and `--packaged-smoke-launcher`) with `--metrics`, `--no-splash`, `--no-user-config`, `--log --loglevel=info` and its own `--app-data`, lets it run `--packaged-smoke-seconds` (25 by default, never under 12 because the record is rewritten every 10 seconds), then ends it. It fails when the player exits by itself, when the record is missing, says `deviceLost`, carries a non-zero `exitCode` or counts no frames, when anything lands in a `Crashes` folder, or when the log says a device was lost or `FATAL`. Without a package it skips, and `mbt test` exits 2 on a skip, so the job fails on a runner that was set up wrong. The same file holds `packaged-smoke-judge-test`, which feeds the verdict synthetic evidence and runs everywhere.
+
+The Windows jobs upload `junit.xml`, each row's `output.log`, `result.xml` and crash dumps; the full gate also uploads `gate-report.yaml` and the results history. To enable it: register the runner with the labels above, check that `.\mbt.cmd doctor` passes on it, then set `ENGINE_CI_ENABLED` to `true`. Once it runs, the "What CI does not run" table below no longer applies to the jobs it covers.
+
+The runner setup, the interactive-session rule and the enable steps are in [Self-hosted runner](/docs/testing/self-hosted-runner/).
+
+## What CI does not run
+
+| Not in CI | Consequence |
+|---|---|
+| Any engine build | A change that does not compile still gets a green run |
+| `mbt test` and every C++ case | No headless, GPU, editor, packaged or release case runs on the server |
+| The build tool's C# unit tests | `MowoBuildTool.Tests` runs only through `mbt test` locally |
+| Sanitizer runs | `--asan`, `--ubsan` and `--tsan` run only locally |
+| Windows or macOS jobs | The engine's main platforms are never built by CI |
+
+Build, test and packaging jobs existed in earlier versions of the pipeline (on GitLab) and were removed. The ROADMAP lists bringing back a build and CPU-test job, as an owner run <Source path="Engine/Documentation/ROADMAP.md" />.
+
+<Callout type="note">
+When a `mbt test --cpu-only` run skips a quarter or more of the cases, it prints a coverage warning: those GPU cases run nowhere until you run `mbt test` on a machine with a GPU <Source path="Tools/MowoBuildTool/src/MowoBuildTool/Commands/TestCommand.cs" />.
+</Callout>
+
+## Before you merge
+
+Because CI cannot see engine regressions, run the suite yourself.
+
+<Steps>
+<Step title="Run the full suite on your machine">
+
+```powershell
+.\mbt.cmd test
+```
+
+A full, unfiltered run also builds and launches the release player and boots the server tree. It exits 0 only when nothing failed and nothing was skipped.
+</Step>
+<Step title="Treat skips as missing coverage">
+If your change touches a backend or feature your machine cannot run, the matching cases skip. `--allow-skips` makes the run exit 0, but those cases are still unverified. Say so in the pull request.
+</Step>
+<Step title="Regenerate the reference data if you changed public headers, console variables or mbt options">
+
+```powershell
+.\mbt.cmd docs
+.\mbt.cmd docs --lint
+```
+
+Commit the result with your change, or `docs-reference` fails on the pull request.
+</Step>
+<Step title="Attach the JUnit report if it helps review">
+`Output/TestResults/junit.xml` records every case with its status and failure detail.
+</Step>
+</Steps>
+
+<Screenshot id="testing-gitlab-pipeline" alt="The checks of a pull request on GitHub: docs-reference and docs-lint passed, and there is no build or test job." caption="A pull request's checks: documentation jobs only." />
+
+## Related
+
+- [Testing overview](/docs/testing/) for the test executables and the pass, fail and skip model.
+- [Running tests](/docs/testing/running-tests/) for `mbt test` options and exit codes.

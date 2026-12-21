@@ -1,0 +1,160 @@
+---
+title: Typed invalidation and retained paint
+description: What each EMiriInvalidate reason drops, how retained slices replay under a moving transform, the verify console variable and the tests that pin it.
+order: 3
+sources:
+  - Engine/Modules/Miri/Include/MiriInvalidate.h
+  - Engine/Modules/Miri/Include/MWidget.h
+  - Engine/Modules/Miri/Source/MWidget.cpp
+  - Engine/Modules/Miri/Include/CMiriRenderer.h
+  - Engine/Modules/Miri/Source/CMiriRenderer.cpp
+  - Engine/Modules/Miri/Include/CMiriFont.h
+  - Engine/Modules/Miri/Source/CMiriMsdfAtlas.cpp
+  - Engine/Modules/Miri/Source/CMiriWindowManager.cpp
+  - Engine/Modules/Miri/Source/MiriMowoBridge.cpp
+  - Engine/Modules/MiriGraphics/Include/MGraphicsAnimHost.h
+  - Engine/Modules/MiriGraphics/Source/MGraphicsAnimHost.cpp
+  - Engine/Modules/MiriGraphics/Source/MGraphicsDragDropHost.cpp
+  - Engine/Modules/MiriGraphics/Source/MGraphicsParticleEmitter.cpp
+  - Engine/Modules/MiriGraphics/Source/MGraphicsRenderTargetImage.cpp
+  - Engine/Modules/GameHost/Source/MGameEngine.cpp
+  - Engine/Modules/Miri/Include/MScrollBox.h
+  - Engine/Modules/Miri/Source/MScrollBox.cpp
+  - Engine/Modules/Miri/Include/MListView.h
+  - Engine/Modules/Miri/Include/MTreeView.h
+  - Engine/Modules/Miri/Include/MTileView.h
+  - Engine/Modules/MiriGraphics/Source/CMiriGraphicsScreenStack.cpp
+  - Engine/Config/BasePerfTrends.yaml
+  - Engine/Modules/Miri/Source/CMiriInputProcessor.cpp
+  - Engine/Modules/Miri/Source/CMiriSDLBackend.cpp
+  - Engine/Modules/Miri/Include/IMiriPlatformBackend.h
+  - Engine/Modules/Miri/Include/MEmptyState.h
+  - Engine/Modules/Miri/Source/MEmptyState.cpp
+verifiedAt: d6595b8426
+---
+
+A Miri widget tells the framework why it changed, and the framework drops only what that reason invalidates. This page is the reference for the reasons, the retained-paint cache they feed, and the checks that keep the two honest.
+
+## The reasons
+
+`MWidget::Invalidate(EMiriInvalidate)` takes one or more reasons. `Invalidate()` with no argument means `Layout | Paint`, and `InvalidatePaint()` means `Paint`.
+
+| Reason | Measure and arrange | Own slice | Slices above |
+|---|---|---|---|
+| `Layout` | re-measure, re-arrange | dropped | dropped |
+| `Paint` | untouched | dropped | dropped |
+| `Transform` | the parent re-arranges (the transform lives in the arranged geometry the hit test reads); nothing re-measures | kept | dropped |
+| `Opacity` | untouched | dropped | dropped |
+| `Visibility` | `Layout` when the change flips `IsVisible()` or moves into or out of Collapsed, otherwise `Paint` | dropped | dropped |
+| `ChildOrder` | the container re-arranges | dropped | dropped |
+
+Two of those are not obvious.
+
+- `Opacity` drops the widget's own slice. A widget bakes `GetRenderOpacity()` into the colours it emits, so its slice cannot survive a change. Opacity that the renderer applies from outside (a layer pushed by a parent) is a different thing and is handled at replay, below.
+- `Transform` keeps the widget's own slice. The parent applies the transform around the widget's paint, so the widget's picture in its own coordinates is unchanged.
+
+`SetVisibility` resolves its reason from the old and new value. A Collapsed child takes no space in a box panel or a flex box and a Hidden one keeps its space, so a change that flips `IsVisible()` or toggles Collapsed lays out, which includes Hidden to Collapsed and back (siblings must close or reopen the gap); switching between Visible and the hit-test variants is paint-only. `SetRenderTransform`, `SetRenderTransformPivot` and `SetRenderOpacity` use `Transform` and `Opacity`, and skip the invalidation when the value did not change.
+
+`MWidget::GetInvalidationCount(reason)` counts the reasons raised since `ResetInvalidationCounts()`, one count per set bit. Tests use it because the invalidation serial only says that something moved.
+
+## Contracts
+
+These are the rules the headers used to state in doc comments.
+
+- **`CanRetainPaint()`** opts a widget into the retained-paint cache. Return true only when `OnPaint` is a pure function of the arranged geometry, the widget's own attributes and its children, and every input that can move announces itself through `InvalidatePaint()` or `Invalidate()`. A bound attribute the body paints from, a running animation, a blinking caret, a selection highlight, rows a view recycles per frame and a surface re-rendered every frame all disqualify it, because replaying would freeze exactly what the body exists to update. The default is false, so a widget nobody audited keeps painting.
+- **`InvalidatePaint()`** drops the widget's slice and every ancestor slice that contains it without touching layout. Hover, press, focus and a swatch colour belong here: invalidating layout for them would discard a measure and arrange that are still correct. The walk runs to the root rather than stopping at the first flagged ancestor, because only the outermost opted-in widget of a nesting run owns a slice, so the widgets between hold nothing to stop at.
+- **`Invalidate(reason)`** does only the work its reason needs. `Layout` re-measures, re-arranges and drops every slice above (what `Invalidate()` does). `Paint` drops this slice and the ones above. `Transform` makes the parent re-arrange, because the transform lives in the arranged geometry the hit test reads, and drops the slices above; measure and the widget's own slice survive since the parent applies the transform. `Opacity` is `Paint` counted apart. `Visibility` is resolved as described above. `ChildOrder` re-arranges the container and drops its slice. Reasons combine, the strongest path wins and each set bit is counted.
+- **`GetInvalidationCount(reason)`** is for tests: the invalidation serial says only that something moved, the count says which reason was raised.
+- **Per-window invalidation serial.** A widget write ticks the serial of the window root it hangs under (`GetTreeInvalidationSerial`, marked by `CMiriWindow::SetRootWidget`), not the process-wide `GetInvalidationSerial`, and the window manager's paint-skip key mixes both. A hover in a floating Details window therefore repaints only that window. A write under no window root (a tree being built or detached) and the global drops still tick the process-wide serial, which repaints every window, so a widget painted into a window it is not parented under is never left stale.
+- **`SetInvalidationVerify`** is the switch behind `miri.Invalidation.Verify` (below). `IsInvalidationVerify`, `GetInvalidationVerifyChecks` and `GetInvalidationVerifyMismatches` read it back.
+- **`IsPaintCacheable()`** is true when the widget opted in and, with children, proved its whole subtree does too. A cache of its rendering keyed on `GetContentRevision()` is sound only then, because the invalidation walk stops at the first widget that holds no slice.
+- **`GetContentRevision()`** ticks whenever anything under the widget, itself included, drops its slice or changes what it paints. A persistent offscreen layer is valid while it has not moved.
+- **Render transform.** `SetRenderTransform` and `SetRenderTransformPivot` transform how a widget paints and is hit, not its layout, about the pivot (a fraction of its size, the centre by default). The parent applies it, since containers arrange and paint children through `ArrangeChildWidget` and `PaintChildWidget`, so the whole subtree turns with it and hit testing follows. The parent re-arranges and nothing re-measures.
+- **Retained replay compare.** The verify pass compares vertex positions, texture coordinates and colours, then each coalesced draw run: index range, texture, pipeline, clip rectangle, corner radius, border thickness, softness, field mode, layer id and bounds.
+- **Popup and anchor rectangles.** A popup, an input-method rectangle or a context menu centre that must sit on a widget as the user sees it reads `GetPaintAbsoluteRect()`. The combo box, the focus-driven context menu, the text-input hook, the hit-test grid and the keyboard audit report do; `GetAbsoluteRect()` is the arranged rectangle before any render transform.
+- **Pointer routing defaults.** `miri.HitTest.Grid` is 1: the input processor prunes the hit-test walk through a grid of each subtree's painted bounds, rebuilt once per pointer frame and again whenever the window root's or the global invalidation serial moved since the build (a click that rebuilds rows and the release in the same drain would otherwise meet ids keyed by freed addresses). Mode 2 walks both ways and counts differences in `miri.HitTest.Stats`. `miri.CoalesceMouseMove` is 1: a move is routed only when the next queued event is not another move of the same pointer in the same window. Hosts that inject SDL events one at a time get this through `IMiriPlatformBackend::IsSupersededMotion`, which peeks the queue head, and a skipped move reports the last routed move's consumed answer.
+
+## Content revision
+
+Every `DropRetainedPaint` bumps `GetContentRevision()` on the widget, whether or not it held a slice. A cache of a widget's rendering (the animation host's persistent fade layer) is valid while the revision it recorded still matches. The invalidation walk stops at the first widget that holds no slice, so the revision only reaches a widget whose whole subtree retains; `IsPaintCacheable()` states exactly that and a cache must check it.
+
+The revision does not move for global drops (`InvalidateAllPaint`, `SetRetainedPaintEnabled`, a style set swap, a font or density change, an atlas rebuild or page eviction), which bump the paint epoch instead, so a cache keys on both. A glyph atlas opening a new page is not one of them: nothing already packed moves, `CMiriFontAtlas::GetGeneration()` stays put, and a retained slice keeps drawing its glyphs from the pages they were packed into. `CMiriRenderer` does this for every persistent offscreen layer (the retainer box and the animation host): a layer records the paint epoch it was rendered under and `DrawPersistentLayer` refuses it once the epoch moved, so an MSDF atlas upload repaints the layer instead of compositing glyphs sampled from the old atlas. The persistent fade layer also refuses a subtree that holds an observed (getter-bound) widget: a cached layer never runs the child's `OnPaint`, so the poll list would drop the widget after one frame and the binding would stop updating (`MWidget::HasObservedInTree`).
+
+The MSDF text atlas has a content revision of its own (`CMiriFontAtlas::GetContentRevision()`). A generated glyph field replaces its placeholder in the same atlas rectangle, so no UV moves and `GetGeneration()` stays put, yet every retained slice holds a picture of the placeholder. The atlas drains its finished glyphs once per frame boundary, bumps the revision once for the whole batch, and `CMiriRenderer::Begin` sees the change next to the texture and generation checks and calls `MWidget::InvalidateAllPaint()`. The window manager pumps the atlas before it decides to skip a paint and mixes the revision into the skip key, so a screen at rest still picks the finished glyphs up.
+
+## Merging draw commands
+
+`CMiriRenderer::MergeDrawCommands` folds a recorded draw command into an earlier one that shares its pipeline, texture, layer and clip, when that cannot change a pixel. It walks back over at most 48 groups and stops at the first group that overlaps the command. A group answers the overlap question with the rectangle of every command it holds (up to 64, past which it answers yes), not with the union of them: a union of a row of icons covers the cards between them, and treating it as covered kept the card shadows (rounded rect) and their icons and text (unified) apart, which was most of the Menu bench's draw calls. A command with degenerate bounds, a late image, a layer or a backdrop never merges. `miri-draw-merge-order` pins the rule: random frames of rectangles on four pipelines and textures must keep the drawing order of every pair that overlaps, and a grid of disjoint ones must collapse to two draws. `miri-draw-merge-order-extents` repeats it with shadows and glows, text, custom draws, late images and differing clips, judging overlap by the extent each command really painted (read back from its vertices, cut to its clip) instead of the rectangle it was asked for, and `miri-draw-merge-order-large-group` keeps a command from hoisting past a 100-member group when it overlaps a member beyond the 64 the group inspects.
+
+## Replay under a transform
+
+A retained slice records vertices after emission, so it holds whatever transform was active while it was recorded. The renderer therefore records and replays under an active transform with these rules.
+
+- A slice recorded with no transform replays only with none, and a slice recorded under a transform only under one. Emission differs between the two (rects are not snapped to the pixel grid under a transform, glyph coverage may be filtered), so they are different pictures.
+- Under a transform the linear part (scale, shear, rotation) must be identical. A different linear part is a different picture and the widget paints again.
+- A different translation is only a move. `ComputeReplayShift` evaluates the current transform at the moved origin, less the recorded transform at the old origin; for an unmoved widget under an animated translate that is exactly the change of the translation.
+- The layer opacity multiplies every colour, so a replay rescales vertex alpha by the opacity now over the opacity at record. A slice recorded at zero cannot be scaled up and paints again.
+- A rotated clip, an offscreen layer or a body that pushes its own transform (or a clip under a transform) still refuses.
+- A backdrop draw (`DrawBackdrop`) or a custom material quad (`DrawCustom`) inside an open retained record marks every open record frame unreproducible, which `EndRetainedRecord` checks next to the clip balance and the transform: the picture behind a backdrop, and a material's time, change every frame, so the slice is dropped, not recorded. `CBrush::CanRetain()` is false for a brush with either, and `MBorder`, `MButton` and `MImage` read it. Inside an offscreen layer the same two draws mark every open layer live, so a persistent layer that held one is never composited from a stale image (`DrawPersistentLayer` refuses it).
+
+`MGraphicsAnimHost` puts translation in its render transform (the child's rect never moves), invalidates with `Transform` or `Opacity`, and retains its own picture when it has no transform and full opacity. While it animates it does not retain, so ancestors do not hold slices that contain it, but its siblings and the widgets under it keep theirs. A fade without rotation or scale composites a persistent offscreen layer keyed on the host; while the child's content revision, the paint epoch and the layer's rect are unchanged, and the child holds no bound attribute, the fade is one composite of an image already rendered.
+
+Because the translation lives in the render transform, anything that anchors to a widget in screen space (the tooltip anchor, the focus ring, the screen reader rectangle, a menu anchor's absorb test) reads `CGeometry::GetPaintAbsoluteRect()`, the bounds of the arranged rect under the paint transform, so it follows an animated child instead of sitting at its rest position. `MGraphicsDragDropHost` retains like any container; its ghost layer does not.
+
+## Scroll boxes and lists
+
+A clip the body pushes is a replay parameter, not baked state. While a record is open every `PushClipRect` and `PopClipRect` flushes, so no draw command spans a clip change, and each open record frame keeps the pushed rect (cut only by clips pushed inside the same frame) in `FMiriRetainedSlice::NestedClips`, in local space, with `CommandClips` naming the clip each command drew under. `ReplayRetained` moves the nested clip with the geometry and cuts it by the ambient clip of the replay (`ResolveReplayClip`), so a viewport that the ambient clip cut at record time is whole again once it scrolls into view. A slice replayed inside an open record hands its nested clips to every open frame, so the outer slice moves them too.
+
+Records nest one level on request. `MWidget::PaintChildAsRow` calls `CMiriRenderer::AllowNestedRetainedRecord` before a row's paint; the next `BeginRetainedRecord` at that depth opens a frame inside the container's, and the allowance is spent there, so the row's own descendants still paint into the row's slice. A container dropped because one row changed re-records with every other row replayed out of its own slice.
+
+`MScrollBox`, `MListView`, `MTreeView` and `MTileView` retain. Their arrange body still runs every frame (`CanSkipArrange` is false: it clamps the offset and slides the virtual window), so they answer `ArrangeInvalidatesPaint()`: the arrange calls `InvalidatePaint()` itself whenever the offset, the viewport size, the visible window or the content height changed, which is where every offset write (wheel, drag, scroll bar, `ScrollTo`, `EnsureIndexVisible`, a clamp against shrunken content) lands. Code that writes an offset also invalidates, so a window that skips its paint still runs that arrange. `IsChildInLastPaint` keeps children the box culled outside its viewport, and a list's scroll bar while the content fits, out of the fold. Selection, hover, press, focus, expansion and drop-feedback writes invalidate; a recycled row invalidates itself in its refresh. They refuse retention only while the offset moves on the clock (a wheel glide or fling), during a scroll box's body drag and during a tree's row drag. `MScrollBar` retains only when settled: no fade in flight, no hide delay counting down, no page repeat; a scroll publishes through `SetScrollState`, which invalidates only when the state changed. `MTreeView::SetOnIsItemDimmed` is a predicate the paint reads, so a caller whose answer changes calls `InvalidatePaint()` on the tree.
+
+## The verify switch
+
+`miri.Invalidation.Verify` (default off, a debug aid). While it is on, a widget that could replay its slice paints anyway and compares the fresh geometry (positions, texture coordinates, colours, draw commands) with what the replay would have appended. A difference logs `miri.Invalidation.Verify: <Widget> painted differently from its retained slice - an invalidation is missing` and counts in `GetInvalidationVerifyMismatches()`; `GetInvalidationVerifyChecks()` counts the comparisons, so a run that compared nothing is visible. Retained paint is off in effect while it is on (every widget paints), so use it to find a missing invalidation, not to measure.
+
+## Push bindings
+
+A binding on `self.`, `vm.` or a published name is not resolved every tick. `CMiriGraphicsScreenStack` subscribes one listener per live view model (screen view models and the registry models its bindings name) and the listener, or `SetVisualScriptBinding*`, drops the written source into a dirty set. `Tick` swaps that set out once, after the Visual Script latents have run, and resolves only the pushed entries whose source is in it or that are flagged dirty (a fresh build, a view-model attach, a model that appeared, vanished or was replaced). The polled entries (`FBoundWidget::EBindMode::Tick`) keep the old per-tick resolve. World widgets pump outside `Tick`, so they are always polled. Listeners are pruned each tick when no screen holds the model and the registry no longer names it.
+
+## Pooled screens
+
+A screen whose asset sets `pooled: true` is not destroyed when it is removed for good (popped with no leaving transition, or when its leaving transition finishes, or when a push of the same path ends it early). `CMiriGraphicsScreenStack` moves the mounted instance, widget tree included, into `m_screenPool`: at most two per path and eight in all, the oldest dropped first. `PushScreen` takes one back instead of calling `BuildScreen` and resets what a life leaves behind: a new handle, the root and shell visibility the build gave them, every anim host's transform and opacity, the pose of every animation at time zero followed by a restart of the autoplay ones, every bound entry marked dirty with its last value forgotten (and re-classified for push or tick), the view model, the controller-shown flag and the action buttons' edge state, then the glyphs are resolved again. `GetScreenBuildCount()` counts real builds, which is how a test tells a reuse from a rebuild.
+
+The widgets keep the state inside them (a scroll offset, typed text, check box and slider values, selections): that is documented, not reset. A reuse also clears the layer name the screen was last pushed on, applies the stack's current safe insets again and seeds each action button's edge state from the trigger state of the moment, so an action that is still held does not press a button of the screen it just opened. Because a pooled tree holds colours, materials, text and fonts resolved at build time, the pool is emptied whenever the stack rebuilds what is mounted (hot reload of the asset or of anything it embeds, a material change, high contrast, a reading-order change), when the theme is set, when the language changes and on `Clear`. A retained slice cannot go stale across a reuse because the reset above writes through the widgets' own setters, which raise their own invalidations.
+
+## Widgets that paint from outside the tree
+
+Two widgets show something no setter announces, so their retention depends on what they hold. `MGraphicsRenderTargetImage` paints a `CMiriLateTexture` slot that `FUiRenderTargetResolver::Sync` fills the first frame after a capture wrote the target; it refuses retention while the slot is empty (the placeholder must give way on the frame the image lands) and retains once it holds the image, because the image object is stable across captures and a retained slice replays the texture the slot holds. When the image behind a slot changes, `Sync` calls `NotifyMaterialsChanged`, which rebuilds retained screens.
+
+`MGraphicsParticleEmitter` simulates on the CPU in a fixed 512-slot struct of arrays and a seeded xorshift, ticked by the screen stack. It raises `Invalidate` when the first particle spawns and when the last one dies, and refuses retention while any particle is alive, so an idle emitter costs nothing and a live one repaints every frame as one `DrawSpriteQuads` command.
+
+## Caches below retained paint
+
+A widget that pushes its own clip can never hold a slice, so whatever it derives from a handful of numbers it keeps itself. `MEmptyState` is the common case: it clips its body to its rect, and its point-cloud field tiles about 13,000 candidate dots over a full dock and keeps a few thousand. It used to regenerate them on every paint of every empty panel. The field is now generated once and kept until the rect, the content block, the theme generation or High Contrast changes (`MEmptyState::Backdrop`); a paint draws the kept dots, so the pixels are what they were. `GetBackdropBuildCount()` counts the generations, and `miri-empty-state` pins one generation over two paints of the same rect, the same vertices from both, and a fresh one after a resize.
+
+## Where it is pinned
+
+| Row | What it proves |
+|---|---|
+| `game-ui-retain-census` | An animated translate raises only `Transform`; both siblings and the moving subtree replay on every settled frame; fade, hide, show, hit-test variant and collapse each replay what a fresh paint draws under verify (with at least one comparison made); Hidden and Collapsed lay out and a hit-test variant does not. |
+| `game-ui-hidden-collapsed` | Hidden keeps its space and Collapsed gives it back in a box panel and in a flex box; Hidden to Collapsed and back each raise a layout invalidation. |
+| `game-ui-combo-translated` | A combo box under a translated animation host opens, paints and tracks the mouse with its popup under the painted field. |
+| `game-ui-child-order` | `MBoxPanel::MoveSlot` raises `ChildOrder` and no `Layout`, the children land in the new order and the replay matches a fresh paint. |
+| `game-ui-persistent-fade` | A held fade over a static child is one composite; a global paint drop re-renders the layer; a child with a bound attribute is never served from it. |
+| `miri-retained-scroll-test` | A nested clip is stored uncut and replays moved and whole; a second record opens only with an allowance, which the row spends; a replayed row's clip becomes the container's nested clip and moves with it; a transform in the body still refuses. A still scroll box and a still list each replay one slice; one dirty row or a selection change re-records the container with the other visible rows replayed; a scroll replays the rows that stayed in view; every replay under scrolls, row edits, selection and window moves matches a fresh paint in verify mode. |
+| `game-ui-push-binding` | A screen of only pushed bindings (`self.`, `vm.`, published) makes no resolves over 300 idle ticks; three writes in one tick make one resolve and one apply; a `mode: "tick"` binding and the host-resolver ones stay polled and are counted; removing a view model or popping its screen drops the stack's listener. |
+| `game-ui-screen-pool` | A pooled screen reuses its root with the build count flat, shows the new bound value, restarts an autoplay animation at zero, resets focus, is evicted by a hot reload, `Clear` and its own cap, and a screen that does not opt in is rebuilt every time. |
+| `game-ui-particles` | 100 particles after a second at rate 100 with seed 7, a cap at 512 whatever the settings ask, 512 particles in one draw command, none retained while alive and all retainable once they died, the same seed giving the same positions however the elapsed time is split into ticks, a rect burst waiting for its layout, reset restoring the authored rate, the property-table entries and a stack that ticks and resets emitters; `ui-particles-ms` goes to the trend store. |
+| `miri-draw-merge-order` | Over twenty-four random frames, no pair of overlapping rectangles is drawn in a different order after the merge, and a grid of disjoint rectangles on two pipelines merges to two draws. |
+| `miri-draw-merge-order-extents` | Over sixteen random frames mixing rectangles, images, rounded shapes, shadows, glows, glyph runs, custom draws and late images under differing clips, no pair whose painted extents overlap changes order. |
+| `miri-draw-merge-order-large-group` | A command overlapping only the 81st member of a 100-member group stays behind it. |
+| `game-ui-capture-preview` | A `.mrt` target the widget shows: the placeholder until a capture wrote it, then the left half red and the right half blue through a real capture on D3D12 and Vulkan, wrapped once. |
+| `game-overlay-overlap` | The player paints its overlay before the frame fence and the record draws the serial painted for its own frame, on D3D12 and Vulkan. |
+| `miri-hud-bench` | A 200-widget HUD (`Assets/UI/Bench/HUD.ui`) idle and with four animated hosts: UI CPU per frame, draw calls, widget bodies and replays per frame, and the retained census. On optimised builds the idle and animating medians are gated; a debug build reports. The same row then mounts a 120-widget Menu (`Assets/UI/Bench/Menu.ui`: a backdrop-blurred panel, two material brushes, MSDF titles, eight shape meters, thirty atlas icons and a long push and pop fade) against a fixed backdrop texture, and measures it idle (mounted with reduced motion on, so no transition is in flight), while its pop transition runs and while its push transition runs (reduced motion is forced off for those two phases whatever the host setting says, and restored afterwards): CPU, draw calls split by pipeline, and the atlas bytes. On every build the row asserts that the idle Menu drew at least two custom-pipeline commands (it ticks `FUiMaterialResolver` for up to ten seconds until the material brushes resolve), MSDF text, a backdrop blur, and no more than 16 draw calls (it measures 7 today); on optimised builds the push and pop medians are gated at 0.4 ms. The timed region ends after the draw commands merge, so the per-pipeline counting is outside it. Each run appends its numbers (the Menu ones are `menu-*`) to the trend store and `BasePerfTrends.yaml` carries the row's regression rule. |
+
+## Player overlay order
+
+In the overlapped pipeline the game thread produces frame N while the render thread consumes N-1. The overlay batch is double-buffered, so it paints before the frame fence, with texture uploads deferred to the record side (`CMiriGpuUploadQueue::SetDeferring`), and the frame carries the serial `GetOverlayBatchSerial()` returned right after the paint. `RecordConsumeGameScene` records exactly that serial, so a record that starts late never draws the next frame's UI over this frame's scene. The paint profiler counts on the game thread, so a profiled frame keeps the older order of paint after the fence.
+
+The editor gates the deferral on `editor.DeferPaintUploads`, because uploading from the paint lost the D3D12 device in release runs there. The player has no such switch: the overlapped pipeline is the player's default (`--no-overlap` returns to painting after the fence, where nothing is deferred), and the deferred queue is the only upload path that is safe while the render thread records the previous frame, so the player defers unconditionally whenever it paints ahead.

@@ -1,0 +1,67 @@
+---
+title: Apple bring-up
+sidebarTitle: Apple bring-up
+description: The commands to run on a Mac in order, what each unverified Apple piece proves, and the first thing to check when one fails.
+order: 32
+sources:
+  - Tools/MowoBuildTool/src/MowoBuildTool.Core/Platform/AppleToolchainChecks.cs
+  - Tools/MowoBuildTool/src/MowoBuildTool.Core/ThirdParty/ThirdPartyBuilder.cs
+  - Engine/Modules/Http/Source/HttpBackend.cpp
+  - Engine/Modules/Http/Source/Apple/HttpAppleBackend.mm
+  - Tools/MowoBuildTool/src/MowoBuildTool.Core/Packaging/MacDmgLayout.cs
+verifiedAt: d6595b8426
+---
+
+macOS code was written on a Windows host that cannot compile, link or run any of it. This page is the order to work in on the Mac. Everything that does not need Apple hardware (argument lists, plist and entitlement generation, output parsers, the recipe table, the audio-session and device mappings) is covered by cases that run on any host; the rest is the ledger below. The Metal backend has its own page, [Mac bring-up](/docs/shipping/mac-bring-up/).
+
+## Commands, in order
+
+Run from the repository root on an Apple-silicon Mac.
+
+```bash
+# 1. Xcode from the App Store, then:
+sudo xcode-select -s /Applications/Xcode.app && sudo xcodebuild -license accept
+./mbt.sh doctor
+```
+
+`doctor` prints Xcode, the macosx SDK, the Developer ID identity and the notarytool profile. Missing optional rows each carry the command that fixes them. Expected on a ready Mac: Xcode 15 or newer and the macosx SDK.
+
+```bash
+# 2. Libraries (host Mac only; any other host refuses with a message)
+./mbt.sh thirdparty -p osx-arm64
+```
+
+Expect `Lib/Mac/` archives under each `Engine/ThirdParty/<Lib>/`. A recipe whose archive hash differs from its pin stops the build and prints the observed hash.
+
+```bash
+# 3. Build and the CPU rows
+./mbt.sh build -t CoreTests -c debug
+./mbt.sh test --target CoreTests --filter apple-session
+./mbt.sh test --target CoreTests --filter apple-services
+./mbt.sh test --target CoreTests --filter http/backend
+./mbt.sh build -t MowoGame -c debug
+```
+
+The `apple-session`, `apple-services` and `http/backend` rows pass everywhere (the last three have never been run on any host yet: the first full build was blocked by an unrelated GameHost break); on a Mac the last row also proves `hw.machine` answers. Compile errors in `Platform/Impl/Apple/` and `MetalRHI` are expected on the first pass.
+
+```bash
+# 4. macOS, notarized
+./mbt.sh package --project <game>.mproject -p macos-arm64 --sign "Developer ID Application: <name> (<team>)" --notarize <profile> --installer
+xcrun stapler validate <package>.dmg && spctl --assess --type open --context context:primary-signature -v <package>.dmg
+```
+
+Expect `accepted` from notarytool, a stapled ticket and `source=Notarized Developer ID` from spctl. Store the profile once with `xcrun notarytool store-credentials`.
+
+## What each unverified piece proves
+
+| Piece | Written blind | Proven by | First thing to check if it fails |
+| --- | --- | --- | --- |
+| Device model | `FAppleDeviceModels` table and `hw.machine` read | Table lookups and family fallback on every host | Compare the logged identifier with the table; add the row |
+| Thermal state | Existing `FPlatformHardwareSensors::ReadThermalState` | Nothing new | `thermal.Force` raises the level without heating a device |
+| macOS dmg window | `MacDmgLayout` + `MacDmgBuilder.BuildStyledAsync`: read-write image, Finder AppleScript for background, icon size and positions, convert to UDZO; `macDmgBackground=` in `Config/Packaging.yaml` | `MacDmgLayoutTests` goldens for every hdiutil and AppleScript line | `mbt package -p macos-arm64 --installer` with the key set, open the .dmg: arrow background, app left, Applications right. If the window is plain, the log says Finder was refused: allow the terminal under System Settings > Privacy and Security > Automation |
+| macOS notarization | Existing `MacCodeSigner` path | `docs` page [macOS code signing](/docs/shipping/macos-code-signing/) | The notarytool log: `xcrun notarytool log <id> --keychain-profile <profile>` |
+
+## Decisions and gaps
+
+- The macOS platform id is `osx-arm64` and the build is arm64-only. A universal binary would double every third-party archive and the Metal shader build, and no supported Mac needs Rosetta for a game that ships after 2026.
+- Not written: a macOS NSURLSession default (curl stays until a Mac run) and a generated dmg background (supply a PNG). Game controllers arrive through SDL3's `GCController` support and have not been checked on a device.

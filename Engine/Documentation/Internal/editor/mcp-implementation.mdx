@@ -1,0 +1,145 @@
+---
+title: MCP server implementation
+description: "How the editor's Model Context Protocol server is built: the layers, the tool registry, access levels, sessions, deferred tools, batches, and how to add a tool."
+order: 24
+sources:
+  - Engine/Modules/EditorFramework/Include/McpServer.h
+  - Engine/Modules/EditorFramework/Scope/McpProtocol.h
+  - Engine/Modules/EditorFramework/Scope/McpBatch.h
+  - Engine/Modules/EditorFramework/Source/McpServer.cpp
+  - Engine/Modules/EditorFramework/Source/McpBatch.cpp
+  - Engine/Modules/MowoEditor/Source/EditorMcpSubsystem.h
+  - Engine/Modules/MowoEditor/Source/EditorMcpService.h
+  - Engine/Modules/MowoEditor/Source/EditorMcpService.cpp
+  - Engine/Modules/MowoEditor/Source/EditorMcpToolSet.h
+  - Engine/Modules/MowoEditor/Source/EditorMcpTools.cpp
+  - Engine/Modules/MowoEditor/Source/McpAuthoring.h
+  - Engine/Modules/MowoEditor/Source/McpAuthoring.cpp
+  - Engine/Modules/MowoEditor/Source/EditorMcpAgentSurface.h
+  - Engine/Modules/MowoEditor/Source/McpToolCatalog.h
+  - Engine/Modules/MowoEditor/Source/McpDocsIndex.h
+verifiedAt: f3752fb553
+---
+
+The user-facing guide is [MCP server](/docs/editor/mcp-server/): how to turn it on and what agents can do. This page is for someone changing the server or adding a tool.
+
+## Layers
+
+| Layer | Module | What lives there |
+|---|---|---|
+| Public surface | `EditorFramework` `Api/` | `McpServer.h`: `FMcpJson`, `FMcpToolResult`, `FMcpTool`, the tool, resource and prompt registries, `FMcpPathPolicy` |
+| Protocol and transports | `EditorFramework` `Shared/` and `Impl/` | `McpProtocol.h` (`FMcpProtocol`, the HTTP and stdio servers), `McpBatch.h`, `McpServer.cpp` |
+| Service and tools | `Editor` `Impl/Mcp/` | `FEditorMcpService` (transports and endpoint file), `MEditorMcpSubsystem` (lifecycle), the tool sets, the agent surface, the docs index and tool catalog |
+| Authoring tools | `Editor` `Impl/Mcp/Authoring/` | Asset, material, Visual Script, settings, data, game, sequence, import and level tools, written through `FMcpAuthoring` |
+
+`McpServer.h` is what an editor Feature compiles against. It hides the JSON library behind `FMcpJson`; `McpProtocol.h` is `Shared/` and opens `FMcpJson::FImpl` to the editor's own tools, which is where `nlohmann::json` appears.
+
+## Frame model
+
+Everything that touches the editor runs on the game thread. The transports (a worker thread for HTTP, a reader thread for stdio) only queue messages. The editor calls `FMcpProtocol::Poll` and the transports' `Poll` once a frame, from `FEditorMcpService::Tick`, which `MEditorMcpSubsystem::Pump` calls. It is pumped by the editor directly rather than through the subsystem collection's `Tick` because the endpoint has to keep answering while rendering is paused (a minimized editor, a headless run), where the editor returns before subsystem ticks.
+
+A tool that needs frames to finish (Play to start, a high-resolution screenshot) returns `FMcpToolResult::Wait()`. The protocol keeps the call in `m_pending` and calls the handler again every frame with `frame` counting from 0, until it returns a result. The frame loop never blocks on a client.
+
+## Protocol
+
+`FMcpProtocol` implements JSON-RPC 2.0, server name `mowo-editor`. `initialize` negotiates 2025-11-25 (the newest) or 2025-06-18: a client asking for one of them gets it, any other version gets 2025-11-25. A later HTTP request may carry `MCP-Protocol-Version`; a version the server does not speak, or one different from the session's, is answered 400. It dispatches `initialize`, `ping`, `tools/list`, `tools/call`, `resources/list`, `resources/templates/list`, `resources/read`, `prompts/list` and `prompts/get`, and refuses JSON-RPC batches. A notification gets an empty reply, which a transport turns into no body.
+
+The four list methods are paged, 100 rows a page; `nextCursor` names the next page and an unknown cursor is invalid params (-32602). A tool row carries `title`, `annotations` (`title`, `readOnlyHint` for Read tools, `destructiveHint` for Full tools), an `inputSchema` with `$schema` set to JSON Schema 2020-12 and `_meta` with `com.mowoengine/toolset` and `com.mowoengine/access`. With `editor.mcp.ToolSearch` on (bool, default off, Editor Preferences scope) `tools/list` holds only `list_toolsets`, `describe_tools` and `call_tool`; every tool stays callable by name.
+
+### Cancellation and progress
+
+`notifications/cancelled` with a `requestId` cancels the pending call of the same session. A dropped HTTP connection, a deleted, expired or evicted session and a closed stdio input cancel that session's calls as well. A cancelled call is answered with nothing (HTTP 202 while the connection is open). `run_script` checks between commands; `run_tests`, `package_project`, `localization_gather` and the other `mbt`-backed tools stop their process tree. The client records behind the status-bar indicator are per session and are removed when the session ends.
+
+A `tools/call` with `params._meta.progressToken` gets `notifications/progress`. Over HTTP the reply then becomes an SSE stream (`text/event-stream`, `event: message`) when `Accept` includes it, otherwise a plain JSON reply without progress. `run_tests` reports about once a second.
+
+Tool failures use `FMcpToolResult::Failure(code, message, hint)`: the text content is `{"error":{"code","message","hint"}}` so an agent can branch on `code` and act on the hint.
+
+## Transports
+
+- **stdio** (`--mcp-stdio`): one message per line on stdin, one reply per line on stdout; the log goes to stderr. When stdin closes the editor treats the client as gone and closes (`ClientGone`).
+- **HTTP**: `POST http://127.0.0.1:<port>/mcp`, answered as `application/json`, or as an SSE stream for a call with a progress token. The listener binds loopback only; there is no option for another interface. `StartWithFallback` retries once on an OS-chosen port when the asked-for port is busy, so a second editor still gets an endpoint.
+
+The port and token go to `Saved/Config/Editor/McpServer.json`, readable by the current user only (`--mcp-endpoint-file=<path>` names another). `FMcpHttp::RemoveStaleEndpointFile` deletes a file whose recorded pid is gone, because a crash leaves one pointing a client at a dead port. `AnnounceReady` prints one stable stderr line a launcher can wait for.
+
+Start-up comes from `MEditorMcpSubsystem::StartFromCommandLine` (`--mcp-stdio`, `--mcp-port`, `--headless`) or from `SyncWithPreferences` every frame, which follows `editor.mcp.enabled` and `editor.mcp.port`. A switch typed on the command line wins over the preference.
+
+## Security
+
+The server is a code-execution surface, so several independent gates apply.
+
+| Gate | What it does |
+|---|---|
+| Loopback bind | Anything on the machine can reach a loopback port, so the rest of the gates exist |
+| Bearer token | `FMcpHttp::GenerateToken` makes 32 random bytes as hex, new on every enable or rotate. It authorises `initialize` and nothing else |
+| Session id | The `initialize` reply issues `Mcp-Session-Id`; every later request carries both. At most `skMaxSessions` (16), idle for `skSessionIdleSeconds` (3600) |
+| `editor.mcp.RequireSession` | Default on. Off lets a request without the header through at read access only |
+| Origin check | A request with a foreign `Origin` is refused, which stops DNS rebinding from a browser page |
+| Access level | `EMcpToolAccess::Read`, `Edit` or `Full`. Tools above the allowed level are left out of `tools/list` and refused by `tools/call`; a pending call whose tool is no longer allowed is ended |
+| Path policy | `FMcpPathPolicy::Confine` resolves a path against the project root, follows symlinks and junctions, refuses network paths before resolving them and limits the extension. `screenshot` at Read access may write only under the project's Saved folder; `import_asset` and the import tools accept only the importable source categories of `FFileTypes` |
+
+The allowed level comes from Editor Preferences or `--mcp-access=<read|edit|full>`, never from anything a client can reach. A request with no session is treated as Read, whatever a person allowed. The level a tool call answers to is `FMcpProtocol::CurrentCallAccess`; a tool that runs other tools holds each of them to that, not to its own declared level, so a Read-level wrapper can never be a route to an Edit tool.
+
+A tool that does not declare an access level is treated as `Full`. Declare the lowest level that is true.
+
+## Batches
+
+`tool_batch` runs up to `FMcpBatch::skMaxSteps` (16) tool calls in one request; a step still Pending is waited on for at most `skMaxStepFrames` (3600) frames. Each step is `{tool, arguments?, label?}`, and a step's arguments can refer to an earlier step's result (`ResolveRefs`). A batch cannot contain `tool_batch` (`nested_batch`), only one batch runs at a time (`busy`), and every step is admitted against the level the batch itself was admitted at (`FMcpBatch::Admit`).
+
+## Undo
+
+`FMcpProtocol::RunHandler` wraps every Edit or Full tool call in one undo step through `FMcpUndo` / `IMcpUndoStep` (`McpServer.h`). `FEditorMcpService` installs the editor's opener, which calls `MEditorEngine::AutoBeginToolStep` and `AutoEndToolStep`: a compound on `FEditorTransactionBus` named after the tool. An empty compound records nothing; a failed or cancelled call is cancelled and reverts what it applied. While an agent transaction (`transaction_begin`) is open the edits go into it. A call that waits for frames is wrapped per frame, never held open across frames. These are not wrapped: `undo`, `redo`, `transaction_begin`, `transaction_end`, `transaction_cancel`, `open_level`, `new_level`, `pie_start`, `pie_stop`, `console`, `run_script`, `run_tests`, `compile_game_module`, `editor_quit`, `viewport_pie_input`, `ui_click`, `ui_type`, `ui_key`. `tool_batch` steps are each their own step. A tool does not open its own transaction.
+
+## Add a tool
+
+There is one registration path. Every tool family registers with `MOWO_REGISTER_MCP_TOOL_SET(Fn, "toolset", "description")` (`Editor/Impl/Mcp/EditorMcpToolSet.h`). `FMcpToolSets::RegisterAll` runs each function inside an `FMcpToolsetScope`, so the tools it adds belong to that toolset, then runs `FMcpReflectedToolsets::RegisterAll`, and remembers the names it added, so `UnregisterAll` removes exactly those. There are no name lists to keep in step. The tool catalog (`mcp.ExportCatalog`, `tool_catalog`) uses the same row as `tools/list` plus `access` and `toolset`.
+
+### Reflected tools
+
+Prefer a reflected tool when the arguments are scalars, vectors and text. A static `MFUNCTION(AICallable, AIAccess=Read|Edit|Full, ScriptHidden)` on any `MCLASS` is a tool (`FMcpReflectedToolsets`, `EditorFramework/McpReflectedToolsets.h`):
+
+- Name: the function name in snake_case. Toolset: the class name without the leading `M` and trailing `Toolset`. Description: the comment block directly above `MFUNCTION`, or `Tooltip=`; it is required.
+- `// @param name text` lines describe arguments. A parameter with a default is optional, and MHT refuses a default that is not the type's zero or empty value.
+- `AIAccess` defaults to Full. `AICallable` must be static (MHT errors otherwise).
+- Types: `bool`, integers and enums, `float`, `double`, `Vec2`, `Vec3`, `Vec4`, `Quat` (number arrays), and text (`std::string`, `FName`, gameplay tags, asset paths).
+- Results: JSON object or array text is a structured result, other text is text, a value is `{"result": v}`, `void` is `{"ok": true}`. Refuse with `FMcpCallContext::Fail(code, message, hint)`.
+
+The editor's own classes are in `Engine/Modules/MowoEditor/Source/` (`MLevelToolset`, `MEditorToolset`, `MInspectToolset`, `MPlayToolset`, `MAgentToolset`, `MSettingsToolset`, `MGameToolset`, `MDataToolset`, `MFeaturesToolset`). Hand-written tools remain for tools that wait for frames, op-list graph editors, `ui_*`, discovery, and tools whose arguments are objects, arrays or any-typed values. `pie_call` runs any `AICallable` or `CallInEditor` function against that function's access level (`CallInEditor` without `AIAccess` needs Edit).
+
+### Hand-written tools
+
+Register a function that adds to the registry. It runs when the service starts and its tools are removed when the service stops:
+
+```cpp title="MyTools.cpp" nocompile
+static void RegisterMyTools(FMcpToolRegistry& registry, MEditorEngine& editor) {
+	FMcpAuthoring::Add(registry, "my_tool", EMcpToolAccess::Edit, "What it does, for the agent.",
+	    { { "path", "string" }, { "recursive", "boolean?" } },
+	    [](const nlohmann::json& args) {
+		    return FMcpAuthoring::Ok({ { "done", true } });
+	    });
+}
+
+MOWO_REGISTER_MCP_TOOL_SET(RegisterMyTools, "editor", "Tools for the editor itself.");
+```
+
+- `MOWO_REGISTER_MCP_TOOL_SET` takes the toolset name and its description, which `list_toolsets` shows.
+- An input schema is a list of name and type pairs; a type ending in `?` is optional, the rest are required.
+- Make a tool a facade over an operation a person also reaches (the automation host, the scene, Play in Editor, the Visual Scripting serializer) so undo and validation are the same. Do not write a second code path that edits the level.
+- Take a file path from an agent through `FMcpAuthoring::ResolveContentPath` or `FMcpPathPolicy::Confine`, with the extensions the tool may write.
+- Name a tool in `snake_case` and describe it in one or two sentences an agent can act on; descriptions are what the agent reads.
+
+A Feature registers tools directly with `FMcpToolRegistry::Get().Register(tool)` and removes them with `Unregister` when it unloads.
+
+## Resources, prompts and the catalog
+
+`FMcpResourceRegistry` holds providers that list and read resources by URI; `FMcpPromptRegistry` holds prompts with arguments and a builder. The agent surface (`EditorMcpAgentSurface.cpp`) registers four resource providers (the documentation, the project's files, the editor log and the tool catalog) and the built-in prompts. `FMcpDocsIndex` indexes the documentation tree (title, description, body and the published API) for the search tool; its `ToUri` and `UriToRelative` keep URIs stable.
+
+`FMcpToolCatalog` serializes tools, resources and prompts to JSON. The console command `mcp.ExportCatalog` with no argument writes `Saved/Config/Editor/McpToolCatalog.json`; with `docs` in an engine checkout it writes `Engine/Documentation/Generated/mcp-tools.json`.
+
+## Tests
+
+`McpProtocolTests.cpp` under `Engine/Modules/EditorFramework/Tests/` covers the protocol and HTTP parsing. A new tool needs a case that calls it through the registry at each access level.
+
+## Related
+
+- [MCP server](/docs/editor/mcp-server/), [MCP authoring tools](/docs/editor/mcp-authoring/) and [MCP agent surface](/docs/editor/mcp-agent-surface/) for what users see.
+- The Editor structure page (Internal) for the subsystem collection the MCP subsystem belongs to.

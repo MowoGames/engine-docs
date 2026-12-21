@@ -1,0 +1,58 @@
+---
+title: Studio crash reporting
+sidebarTitle: Studio Sentry
+description: "Where the studio's crash reports and symbols go on Sentry's EU cloud (mowo-editor, mowo-games) and how to check an endpoint end to end."
+order: 20
+sources:
+  - Engine/Modules/Http/Source/SentryCrashUploader.cpp
+  - Engine/Modules/Core/Source/CrashReportClientSettings.cpp
+  - Engine/Modules/EngineLoop/Source/BuildInfoManifest.cpp
+  - Tools/MowoBuildTool/src/MowoBuildTool.Core/Packaging/SymbolUploader.cs
+  - Tools/MowoBuildTool/src/MowoBuildTool.Core/Packaging/BuildInfo.cs
+verifiedAt: d6595b8426
+---
+
+Crash reporting runs on Sentry's cloud in the EU region: organization `mowogames`, web and API at `https://de.sentry.io`, events at `o4512323690102784.ingest.de.sentry.io`. The old self-hosted server is gone.
+
+## Projects
+
+| Project | Receives | Where the DSN lives |
+|---|---|---|
+| `mowo-editor` | Mowo Editor, Mowo Project Launcher and their crash reporter | Compiled into the engine: `kDefaultDsn` <Source path="Engine/Modules/Http/Source/SentryCrashUploader.cpp" /> |
+| `mowo-games` | The studio's own games only | Each game's own project settings, never the engine |
+
+The compiled DSN is the fallback only for a report no game configured. A game host (`MowoGame`, a packaged game) always marks its reports configured and turns the fallback off (`SentryCrashUploader::SetEngineDsnAllowed(false)`), so a game without a DSN of its own keeps its reports on disk <Source path="Engine/Modules/EngineLoop/Source/BuildInfoManifest.cpp" />. That is what keeps customers' games out of `mowo-editor`.
+
+## Our own games
+
+A studio game sets the `mowo-games` DSN and symbol project in its own `Config/Engine.yaml`, through **Project Settings › Crash Reporting**:
+
+```yaml title="Config/Engine.yaml"
+CrashReportClient:
+  Dsn: https://e962398b976194a99ddf012861af48e5@o4512323690102784.ingest.de.sentry.io/4512323709239376
+  SentryOrg: mowogames
+  SentryProject: mowo-games
+```
+
+Do not put this DSN in engine code, templates or samples: everything there ships to customers.
+
+## Symbols
+
+`mbt symbols` with no options uploads the editor build's symbols to `mowogames/mowo-editor` at `https://de.sentry.io` <Source path="Tools/MowoBuildTool/src/MowoBuildTool.Core/Packaging/SymbolUploader.cs" />. `mbt package` uploads a game's symbols to the project its settings name and skips the upload when it names none <Source path="Tools/MowoBuildTool/src/MowoBuildTool.Core/Packaging/BuildInfo.cs" />.
+
+The token is an organization auth token with `project:releases` (debug-file upload) rights, read only from `SENTRY_AUTH_TOKEN` on the build machine. Never write it into a file in the checkout; an old `Engine/Config/CrashReporting.json` or `.ini` that still names the retired server or a token should be deleted.
+
+## Checking an endpoint end to end
+
+Fault a test host into a report, then send it through the real uploader with the engine's compiled DSN (or `--crash-upload-dsn=<dsn>`) :
+
+```powershell
+$env:MOWO_NO_CRASH_REPORTER = "1"
+cd Output/Win64/Dev
+./CoreTests --crash-test-fault --crash-test-dir=D:/tmp/sentry-check
+./CoreTests --crash-upload-flush --crash-test-dir=D:/tmp/sentry-check
+```
+
+A dump over the endpoint's attachment limit is not sent: Sentry's minidump endpoint closes the connection on a body that large (a debug editor's dump, with the data segments of every module, is about 290 MB), so a dump over `kMaxMinidumpUploadBytes` (100 MB) is skipped with a log line (`[Sentry] <file> is N MB, over the 100 MB the crash endpoint accepts — sending the report without the dump`) and the report goes as an envelope without it, instead of failing on every run and abandoning the queue behind it. In a packaged macOS game the crash reporter is found in the `.app`'s `Contents/Helpers`, and the Steam runtime in the dmg's app is looked for beside its `Contents/MacOS` binaries.
+
+The log line `[Sentry] uploaded crash_….dmp to o4512323690102784.ingest.de.sentry.io (HTTP 200): <event id>` is the proof; search the project for that id. The probe talks to the live server, so it is a tool and no test row runs it.

@@ -1,0 +1,52 @@
+---
+title: Exploit-mitigation flags and authenticated caches
+description: Which compiler and linker hardening flags the player configurations carry, how to opt out, and how a shared build cache is made tamper-evident.
+order: 9
+sources:
+  - Tools/MowoBuildTool/src/MowoBuildTool.Core/Build/ClangClDriver.cs
+  - Tools/MowoBuildTool/src/MowoBuildTool.Core/Build/ClangDriver.cs
+  - Tools/MowoBuildTool/src/MowoBuildTool.Core/Config/BuildConfiguration.cs
+  - Tools/MowoBuildTool/src/MowoBuildTool.Core/Graph/AuthenticatedDistributedCache.cs
+  - Tools/MowoBuildTool/src/MowoBuildTool.Tests/Build/HardeningFlagTests.cs
+  - Tools/MowoBuildTool/src/MowoBuildTool.Tests/Graph/AuthenticatedDistributedCacheTests.cs
+verifiedAt: d6595b8426
+---
+
+The engine parses network packets, saves and containers in C++, so the player configurations (`release`, `profile`) are built with the cheap half of exploit mitigation. `debug`, `dev` and `debuggame` skip it to keep iteration fast. The decision is `BuildConfiguration.UseHardening()`; set `MOWO_HARDENING=0` to opt a build out when a target shows a measured regression.
+
+| Platform | Compile | Link |
+|---|---|---|
+| Windows | `/guard:cf` (control-flow guard on indirect calls) | `/GUARD:CF /CETCOMPAT` (call-target tables, hardware shadow stack) |
+| macOS | `-fstack-protector-strong` | the platform defaults (PIE, W^X) |
+
+The flags are pinned at the command line by `HardeningFlagTests`, and `ImageHardeningVerifier` reads a linked image back (PE: ASLR, high-entropy ASLR, DEP, control-flow guard) so a flag the linker silently ignored is visible; its rows are `ImageHardeningVerifierTests`. `mbt package` runs it over every staged image (`ImageHardeningVerifier.VerifyDirectory`) and warns, per file, about each missing mitigation, so a flag the linker dropped is visible before the package ships; vendored third-party DLLs built without control-flow guard show up in the same list.
+
+## Measured cost
+
+Measured on 2026-11-25 on the Windows x64 build host with `MpfBuilder` in `release`, built twice from the same commit, once hardened (`/guard:cf`, `/GUARD:CF /CETCOMPAT`) and once with `MOWO_HARDENING=0`. The benchmark is `MpfBuilder create -c best --threads 1` over 8 MiB of generated JSON, eleven runs per build. It is CPU-bound and indirect-call heavy (zstd, the job and VFS layers), the case control-flow guard taxes most.
+
+| | Hardened | `MOWO_HARDENING=0` |
+|---|---|---|
+| Median run time | 2.64 s (min 2.55 s) | 2.70 s (min 2.67 s) |
+| `MpfBuilder.exe` | 1,804,288 bytes | 1,799,680 bytes (hardened is +0.26%) |
+| Full rebuild of the target (65 objects, `-j 4`) | 27.7 s | 36.3 s |
+
+Run time and build time are inside the noise of a build host other agents share (one hardened sample taken under load read 3.23 s and was discarded when the rerun on an idle machine read 2.64 s), so the measured conclusion is "no cost visible above about 5%", not "free". Image size grows by the call-target tables only. The macOS flags were not measured here because no Mac was available; rerun the same recipe there and add a row before relying on a number for them. `ImageHardeningVerifier` read the hardened image back as ASLR, high-entropy ASLR, DEP and control-flow guard all present.
+
+Changing `MOWO_HARDENING` (or the hardening policy of a driver) now rebuilds the target: the compile and link fingerprints carry a hardening stamp. Before that, flipping the variable on an existing tree reported "up to date" and kept whichever objects were built first, so an opt-out or an opt-in silently did nothing until a clean.
+
+## Authenticated shared caches
+
+A remote compile cache is keyed by the input fingerprint only, so anyone able to write to the share or bucket could plant an object file that every build then links. When `MOWO_CACHE_HMAC_KEY` is set, `AuthenticatedDistributedCache` wraps the remote tier: a push stores `<key>.mac`, HMAC-SHA256 over the key and the SHA-256 of the content, and a pull whose sidecar is missing, made with another secret or bound to another key counts as a miss and deletes the downloaded file. Give the secret to the CI writers and to the developers whose builds should trust the tier; it protects against a compromised store, not against a compromised builder. Use an `https://` location for object-storage caches.
+
+The same secret guards the derived-data tiers: the shader derived-data cache (`ShaderDerivedDataCache`) and the runtime HTTP backend (`FHttpDerivedDataBackend`) store `<key>.mac`, HMAC-SHA256 hex over the key, a NUL and the value, and treat a value without a matching sidecar as a miss. Both sides compute the same string (`AuthenticatedDistributedCache.EntryMacHex` and `FCacheMac::ForEntry`), and the C++ and C# rows pin one shared vector.
+
+## Distributing the cache key
+
+`MOWO_CACHE_HMAC_KEY` is a shared secret, so how it travels decides what the tag protects.
+
+- **Generate** 32 random bytes and keep them as hex: `openssl rand -hex 32`. One key per cache; rotate by issuing a new key to every writer and reader at once, because a blob tagged with the old key then reads as a miss and is rebuilt (no data is lost).
+- **Writers** (CI jobs that populate the cache) get it from the CI secret store as an environment variable. Never put it in a repository, a build log or an artifact; `mbt` does not echo it.
+- **Readers** (developer machines that should trust the tier) get it from the same store through the machine's secret mechanism, not a committed `.env`. A developer who does not set it still builds correctly: every shared blob is a miss.
+- **Runtime HTTP derived-data backend** (`FHttpDerivedDataBackend`) reads the same variable, so a studio that runs a shared derived-data service sets it in the environment of the editor and of any cook machine, not in a project file that ships with a game.
+- **Scope**: the tag proves a blob came from someone holding the key. It does not defend against a compromised CI writer, and it is not a code-signing key; the engine's module signing and the launcher update key are separate secrets with their own procedures.

@@ -1,0 +1,150 @@
+---
+title: Steam live run (S7)
+sidebarTitle: Steam live run
+description: The two-machine Steam runbook for ROADMAP S7 — what to click on each machine, what to expect, and which log lines prove each feature.
+order: 20
+sources:
+  - Engine/Features/SteamPlatform/Source/SteamOnlineService.cpp
+  - Engine/Features/SteamPlatform/Source/SteamInit.cpp
+  - Engine/Features/SteamPlatform/Source/SteamLobby.cpp
+  - Engine/Features/SteamPlatform/Source/SteamCommerce.cpp
+  - Engine/Features/SteamPlatform/Source/SteamStats.cpp
+  - Engine/Features/SteamPlatform/Source/SteamWorkshop.cpp
+  - Engine/Modules/Networking/Source/Achievements.cpp
+  - Engine/Features/SteamPlatform/Source/SteamTransport.cpp
+  - Engine/Modules/Networking/Source/NetSession.cpp
+  - Engine/Modules/Networking/Source/NetSessionPlatform.cpp
+  - Engine/Modules/Game/Source/PlatformActionInput.cpp
+  - Engine/Features/SteamPlatform/Source/SteamRichPresence.cpp
+verifiedAt: d6595b8426
+---
+
+ROADMAP S7 is the one Steam check no test can make: two real Steam accounts on two machines, a real App ID, the game packaged and started through Steam. Everything below is also covered by CPU rows against a stand-in service (`online-achievements-test`, `online-presence-test`, `steam-relay-privacy-test`, `steam-input-bridge-test` in NetTests); this run proves the Steam half. Before it, run the single-machine live smoke below: it checks everything one account on one machine can check, against the real Steam client.
+
+## Single-machine live smoke on Spacewar (480)
+
+`steam-live-smoke-test` in NetTests loads the real SteamPlatform Feature through `FFeatureManager` (the same switch as the Features window), brings Steam up through `FPlatformInit::Apply` with App ID 480 (Valve's public test app Spacewar), and drives every feature end to end. It reads Steam back through the flat C API of the `steam_api64.dll` the Feature loaded, so the observations do not go through the code under test. It is armed by an environment variable, so `mbt test` skips it (exit 77, "set MOWO_STEAM_LIVE=1 with the Steam client running") and the gate is unchanged.
+
+Needs: the Steam client running and logged in on this machine; no other build. Nothing else is required: the row writes `steam_appid.txt` (480) beside the test exe and removes it at the end, and stops if an existing one names another App ID.
+
+```bash
+./mbt.cmd build -t SteamPlatform -c debug    # the Feature is off by default, so no target builds it
+./mbt.cmd build -t NetTests -c debug         # after the Feature: rebuilding it replaces engine DLLs NetTests links (exit 78)
+cd Output/Win64/Debug
+MOWO_STEAM_LIVE=1 ./NetTests.exe -tc=steam-live-smoke-test
+```
+
+`MOWO_STEAM_LIVE_RESET=1` beside it returns the 480 account to fresh at the end (both test achievements cleared, every stat reset) instead of restoring the values from before the run.
+
+Each sub-check prints `PASS`, `FAIL` or `INCONCLUSIVE` with its reason, then a summary. The row passes when nothing is `FAIL`; `INCONCLUSIVE` lines are what this machine cannot judge and are printed in a warning block.
+
+| Sub-check | What it proves | Result on 2026-11-02 |
+|---|---|---|
+| 0. Setup | The Feature builds, enables, loads `steam_api64.dll` and registers the `Steam` service; the loaded runtime exports every flat entry point the vendored SDK declares | PASS (Feature load 37 to 78 ms) |
+| 1. Init, App ID, relay | `SteamAPI_Init` succeeds, App ID 480, the service's user is the client's user, `InitRelayNetworkAccess` ran (status Waiting right after init, not NeverTried) and the relay network reaches Current | PASS: `FPlatformInit::Apply` (with `SteamAPI_Init`) 760 ms cold, 68 ms on later runs; relay Current after about 5.7 s |
+| 2. Achievements and stats | An unlock made before Steam is up is queued, then pushed by the merge once Steam has the values; `SetAchievement` / `IsAchievementUnlocked` / `SetStat` / `GetStat` / `IndicateAchievementProgress` round trip; the stats-received callback fires through `SteamAPI_RunCallbacks`; two writes cost one `StoreStats`, ten writes in half a second cost one; `Flush` uploads a write still inside the debounce window | PASS. Spacewar defines `ACH_WIN_ONE_GAME`, `ACH_WIN_100_GAMES`, `ACH_TRAVEL_FAR_ACCUM`, `ACH_TRAVEL_FAR_SINGLE`, `NEW_ACHIEVEMENT_0_4`; the row uses the first two and the stats `NumGames` and `FeetTraveled` |
+| 3. Rich presence | `status`, `details`, `state`, `steam_player_group` and its size read back; Steam accepts the `steam_display` token; `ClearRichPresence` empties every key | PASS, plus INCONCLUSIVE: Steam never returns `steam_display` for the local user (every token and plain text read back empty), so whether the friends list shows it is an S7 check |
+| 4. Steam Input | `ISteamInput` initialises; an action set the manifest lacks resolves to handle 0; unknown actions read inactive; with no controller the engine keeps reading the pad itself | PASS, plus INCONCLUSIVE: no controller under Steam Input on this machine |
+| 5. Overlay and Remote Play | `IsOverlayEnabled` and the Remote Play session count agree with the SDK; no session | PASS. The overlay reports disabled: a windowless process has no swap chain to hook |
+| 6. Workshop | The subscribed list matches `ISteamUGC`; listing mounts nothing | PASS, plus INCONCLUSIVE: no item subscribed for 480 |
+| 7. Private lobby | `HostSession` with `createSteamLobby` makes a Private lobby of 2 with one member, owned by the local user, with `host_steamid` and `game` lobby data; the `connect` presence is `+connect <SteamID64>`, no IP or port; leaving the session leaves the lobby and clears `connect` | PASS, plus INCONCLUSIVE: invites, Join Game and a client over the relay need the second account |
+| 8. Relay privacy | A release build hosting through Steam opens no IP socket: the OS UDP table shows no endpoint owned by the process id (28 before and after), nothing on the game port, and the game port can still be bound by another socket | PASS |
+| 9. Cleanup | Both test achievements and both stats are back to their values before the run, no presence key is left | PASS. Spacewar's stats refuse a lower value, so the row falls back to `ResetAllStats(false)` when every Spacewar stat was zero before the run; otherwise it reports what it could not restore |
+
+The dev editor with the Feature on (Features window) and **Enable Steam** with 480, checked the same day: `steam_api64.dll` loads with the Feature, `SteamAPI_Init` takes about 100 ms, the editor itself brings Steam up (the account shows as in the app while the editor is open) and writes `steam_appid.txt` beside `MowoEditor.exe`, and the log has no warning about Steam.
+
+What the run found and fixed: the SteamPlatform Feature is off by default (`enabledByDefault: false`), so `steam-soak-test` loaded every engine Feature except Steam and failed before asking Steam anything; the soak row now enables it. `SteamRichPresence::Set` ignored Steam's refusal of a key over 64 characters, a value over 256 or a 31st key; it now logs a warning. The run logs no engine warning about Steam. The SteamID64 appears in the Feature's own log lines (`Advertising session … '+connect <id>'`) and in a line `steam_api64.dll` prints itself; mask it before sharing a log.
+
+What only the S7 run below can cover: a friend's Join Game and an overlay invite from a second account, a client connecting through the relay from another machine and network, the friends-list display token and party grouping as a third account sees them, a disconnect mid-run (the offline queue across a lost connection), Steam Input actions and glyphs with a real controller, a subscribed Workshop item mounting as a mod, Remote Play Together, cloud saves across machines, and a packaged game started from the Steam library (the smoke runs a dev build with `steam_appid.txt`).
+
+Logs are in `%LOCALAPPDATA%\<Product>\Saved\Logs\` for a packaged game (the per-user product directory). Grep them for the bracketed tags below.
+
+## Before the run
+
+- A Steamworks app with: two or more achievements and the stats from the game's `Config/Achievements.yaml` (same API names); a presence localisation file with the token in **Steam Display Token**; a Steam Input configuration from `Config/SteamInput/in_game_actions.vdf`; Steam Cloud on; the Workshop enabled with one test item.
+- Both accounts own the app (a beta branch or keys) and are Steam friends.
+- Features window: **Steam Platform** on. It is off by default, and with it off nothing below loads Steam at all.
+- Project Settings › Platform: **Enable Steam**, the real **Steam App ID**, **Steam Input** on.
+- Package with `mbt package`, upload with `mbt steam-upload --branch <beta>` (see `Site/shipping/steam.mdx`), install on both machines from Steam. Start the game **from the Steam library**, not from the folder.
+- Machine A hosts, machine B joins. Different networks if possible (a phone hotspot for B is enough), so the relay is really used.
+
+## 1. Startup (both machines)
+
+| Do | Expect | Log proof |
+|---|---|---|
+| Start from the library | The game starts once (no relaunch loop), the overlay toast appears | `[Steam] Initialized (AppID: <id>)` |
+| — | Relay warmed at startup | no line; `InitRelayNetworkAccess` runs inside `FSteamPlatform::Init` |
+| — | Steam Input up | `[SteamInput] Initialized` |
+| — | Achievements definitions loaded | `[Achievements] N achievement(s), M stat(s) from …Achievements.yaml` |
+| — | Player values arrive and merge | `[Achievements] Platform stats received — merging with the local store` |
+
+## 2. Hosting through the relay only (A)
+
+| Do | Expect | Log proof |
+|---|---|---|
+| Host a session from the menu | Hosting succeeds | `[SteamTransport] Hosting via the Steam relay` |
+| On A, `netstat -ano -p udp` filtered by the game's PID | No UDP socket on the game port (7777 by default) | — |
+| — | Advertisement | `[SteamLobby] Advertising session '<name>' — connect string '+connect <A's SteamID64>'` |
+
+A line `[SteamTransport] Hosting via the Steam relay and 127.0.0.1:…` here is a failure in a release build: release builds open no IP socket. Only a development build logs it.
+
+## 3. Join from the friends list and invites (B)
+
+| Do | Expect | Log proof (B) |
+|---|---|---|
+| Friends list › A › **Join Game** | B connects to A | `[SteamLobby] Rich-presence join requested: '+connect <id>'`, then `[NetSession] Connecting to <id>:0` and `[Network] Connecting via Steam P2P to <id>` |
+| Leave; on A open the overlay invite (`ShowInviteDialog`), invite B, accept on B | Same join | `[SteamLobby] Invite accepted — connecting to host <id>` |
+| With `Require Ticket Auth` on and a listen host: join | Host validates | host log names the SteamID; no `validation is disabled` line |
+
+## 4. Rich presence and party
+
+| Do | Expect |
+|---|---|
+| Look at A and B in a third account's friends list | Both show the localised display token text, grouped as one party with a count of 2 |
+| B leaves | B's entry loses the party; A shows a party of 1 |
+
+Steam caches presence for a few seconds; wait before judging.
+
+## 5. Achievements and stats
+
+| Do | Expect | Log proof |
+|---|---|---|
+| Earn an achievement in play | Steam's toast | `[Achievements] Unlocked ACH_…`, then `[Achievements] 1 write(s) handed to Steam`, then about 2 s later `[SteamStats] Stats stored successfully` and `[SteamStats] Achievement stored: ACH_…` |
+| Raise a stat repeatedly for 10 s | One upload per debounce, not per write | `Stats stored successfully` a few times, not hundreds |
+| Quit straight after an unlock | Unlock survives | the store line before `[Steam] Shutdown` |
+| Unplug the network, earn an achievement, quit; reconnect, start again | The unlock reaches Steam on the second run | second run: `Merge: … pushed up from this machine` |
+| Check the Steam community profile | Achievements and stats match | — |
+
+Reset test achievements between runs from the partner site, never from code in the shipped game.
+
+## 6. Steam Input
+
+| Do | Expect | Log proof |
+|---|---|---|
+| Play with an Xbox or PlayStation controller | Actions work through the Steam configuration; one press is one action | `[SteamInput] Action set 'Gameplay' with N layer(s)` (debug log level) |
+| Push a context that is a layer (for example the scanner) | The layer's bindings apply | the same line with the layer count |
+| Open the controller configuration (`ShowControllerBindingPanel` or Shift+Tab › Controller) and rebind Scan | The new binding works without a restart; the HUD prompt shows the new glyph | — |
+| Turn Steam Input off for the game in Steam's properties | The engine reads the pad itself; prompts fall back to the binding names | — |
+
+## 7. Remote Play Together, Workshop, cloud saves
+
+| Do | Expect | Log proof |
+|---|---|---|
+| A: Remote Play Together invite to B (overlay or `InviteToRemotePlayTogether`) | B streams A's game; `GetRemotePlaySessionCount` is 1 | — |
+| Subscribe to the test Workshop item, start the game | The item is listed and mounted as a mod | `[SteamWorkshop] 1 subscribed item(s), 1 installed` |
+| Subscribe to a second item while the game runs | It is listed at once, mounted on the next start | `[SteamWorkshop] Item <id> installed — listed now, mounted on the next start` |
+| Save on A, start on a second machine with A's account | The save is there | SaveGame cloud lines |
+
+## 8. Commerce (Steam Inventory)
+
+Steam commerce runs through the Inventory Service in `SteamCommerce.cpp`: the item definitions are the offers, the inventory is what the account owns, and checkout is Steam's overlay. It needs an app with an item schema, so Spacewar (480) cannot prove it; run it on the real app id, with `RedeemEntitlements` left at its default (false), because Steam grants arrive on their own and a key is activated in the Steam client.
+
+| Do | Expect | Log proof |
+|---|---|---|
+| `QueryOffers` with the item definition ids | One offer per definition with its price | — |
+| `PurchaseOffer` for one of them | `StartPurchase` opens the checkout in the Steam overlay; after payment the entitlement appears in `QueryEntitlements` and `GetCachedEntitlements` | — |
+| `ConsumeEntitlement` on a stack with a quantity | The stack drops by that quantity; the next `QueryEntitlements` agrees | — |
+
+## Record the result
+
+Write the outcome into the ROADMAP's Steam owner item (§4, history §31.11 S7): date, build, the two machines and networks, which rows passed, and the log excerpts for anything that failed. Move the Site guides' status callouts (`Site/multiplayer/steam-features.mdx`, `online-platforms.mdx`, `shipping/steam.mdx`, `shipping/shipping-checklist.mdx`) only when every section above passed.

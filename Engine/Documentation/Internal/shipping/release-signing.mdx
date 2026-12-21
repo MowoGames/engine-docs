@@ -1,0 +1,83 @@
+---
+title: Release signing on an isolated stage
+description: Signing a release with keys that never leave a hardware token, HSM or signing service - signer profiles, Authenticode providers and the external signer.
+order: 34
+sources:
+  - Tools/MowoBuildTool/src/MowoBuildTool.Core/Packaging/SignerProfile.cs
+  - Tools/MowoBuildTool/src/MowoBuildTool.Core/Packaging/CodeSigner.cs
+  - Tools/MowoBuildTool/src/MowoBuildTool.Core/Utils/HybridSigner.cs
+  - Tools/MowoBuildTool/src/MowoBuildTool.Core/Utils/HybridSignature.cs
+  - Tools/MowoBuildTool/src/MowoBuildTool.Core/Packaging/ModuleSigningKey.cs
+  - Tools/MowoBuildTool/src/MowoBuildTool.Core/Modules/ModuleManifestSignature.cs
+  - Tools/MowoBuildTool/src/MowoBuildTool/Commands/PackageCommand.cs
+  - Tools/MowoBuildTool/src/MowoBuildTool/Commands/PackageEditorCommand.cs
+  - Tools/MowoBuildTool/src/MowoBuildTool.Tests/Packaging/ExternalSignerTests.cs
+  - Tools/MowoBuildTool/src/MowoBuildTool.Tests/Packaging/SignerProfileTests.cs
+verifiedAt: 94e82e2ff5
+---
+
+A Mowo Games release carries two signatures made with keys that should never sit on a build machine's disk: the Authenticode signature on every Windows binary, and the engine's hybrid module-signing signature (`MowoEngine.modules.sig`, Ed25519 + ML-DSA-65 + SLH-DSA-SHAKE-192s) that Core checks before it maps an engine library. Both can be made by a device the key never leaves. Which device to buy (a USB token, a network HSM or a cloud signer) is the owner's purchase; the code path is the same for each. The user-facing half for game studios is [Installers and code signing](/docs/shipping/installers-and-signing/).
+
+## Signer profiles
+
+`mbt package --signer <name>` and `mbt package-editor --signer <name>` read a `Signer.<Name>` section (`SignerProfiles.Resolve`), from the release machine's user `Engine.yaml` first, then the project's `Config/Packaging.yaml` (`mbt package` only). `MOWO_SIGNER` names the profile when the flag is absent; `mbt package` also falls back to `signer=` in `packaging`, the editor's **Signer Profile** field. A profile names devices, certificates and commands. A `Password`, `Pin`, `PrivateKey` or `Secret` key in it is refused when the file is parsed, so no secret can be committed through one.
+
+```yaml
+Signer.Release:
+  Provider: Csp
+  Certificate: C:/Signing/MowoGames.cer
+  Csp: eToken Base Cryptographic Provider
+  KeyContainer: p11#1a2b3c4d
+  HybridCommand: C:/Signing/mowo-hsm-sign.exe
+  HybridArguments: "--slot 0"
+```
+
+A named signer is a release run. When its tool is missing, the host cannot reach the device or a signature fails, the package stops (`CodeSignOptions.Required`). Without a profile, `--sign` keeps its old behaviour: a skipped or failed step is a warning.
+
+## Authenticode providers
+
+`CodeSigner.BuildArguments` and `BuildOsslsigncodeArguments` turn a profile into the tool's command line.
+
+| `Provider=` | Command | Use |
+|---|---|---|
+| `Certificate` | `signtool sign /sha1 <thumbprint>` or `/n <subject>` or `/f <pfx>` | a token certificate whose non-exportable key the token's CSP exposes through the store |
+| `Csp` | `signtool sign /f <cert.cer> /csp <provider> /kc <container>` | a key addressed by container in a CSP or KSP (SafeNet, YubiKey minidriver, an HSM's KSP) |
+| `Dlib` | `signtool sign /dlib <dll> /dmdf <metadata.json>` | Azure Trusted Signing (`Azure.CodeSigning.Dlib.dll`; the timestamp default switches to `http://timestamp.acs.microsoft.com`) or any service that ships a signtool digest-signing library |
+| `Pkcs11` | `osslsigncode sign -pkcs11module <module> -pkcs11cert <uri>\|-certs <pem> -key <uri> -h sha256 -ts <url> -in <f> -out <f>.signed` | a PKCS#11 device from a macOS release machine; the signed copy replaces the original |
+
+Every provider timestamps. Azure Key Vault has no first-party signtool dlib; a Key Vault deployment uses Trusted Signing, a vendor dlib through `Provider=Dlib`, or its PKCS#11 provider through `Provider=Pkcs11`.
+
+macOS signs with `codesign`, which takes an identity from the keychain. A token's identity appears there through CryptoTokenKit, so `--sign "<identity>"` already signs with a key on a token, and no profile is needed.
+
+## The external hybrid signer
+
+The engine's module-signing key signs one statement per distribution folder: the header and one `file TAB sha256` line per engine library. With `HybridCommand=` in the profile, `EngineModuleSigning.Resolve` does not look for the private key at all. It builds an `ExternalHybridSigner` pinned to the fingerprint in `Engine/Config/ModuleSigning.yaml`, and `ModuleManifestSignature.Seal` signs through it. A profile with a command but no committed fingerprint is an error.
+
+mbt runs `HybridCommand HybridArguments` once per signature, writes one JSON request to its standard input and reads one JSON response from its standard output:
+
+```json
+{ "protocol": "mowo-hybrid-sign-1", "suite": 1, "domain": "EngineModules", "domainId": 3,
+  "fingerprint": "<hex>", "message": "<hex of M'>", "messageSha512": "<hex>" }
+```
+
+`message` is M' (`HybridSignature.SignedMessage`): `"MOWO-HSIG\0" || suite || u64 length || domain || fingerprint || statement`, the exact bytes all three algorithms sign. The three schemes are pure, so the device signs M' itself rather than a digest; `messageSha512` is there for the device's audit log or an approval prompt. Every statement the hook signs is a few kilobytes of hashes, never a file.
+
+The command answers with the public key and the three signatures, or with a whole envelope:
+
+```json
+{ "publicKey": "<hex, 2032 bytes>", "ed25519": "<hex, 64>", "mlDsa65": "<hex, 3309>", "slhDsa192s": "<hex, 16224>" }
+{ "envelope": "<hex>" }
+```
+
+mbt assembles the envelope (`HybridSignature.AssembleEnvelope`) and verifies it against the pinned fingerprint and the domain before anything is written. A non-zero exit, an answer that is not the protocol, a device holding another key and a signature that does not verify all fail the package and name the command. A command that does not answer within five minutes is killed, so a PIN prompt nobody answers cannot hold a release forever.
+
+The device needs Ed25519, ML-DSA-65 and SLH-DSA-SHAKE-192s. HSMs with all three are rare today. The usual setup is a small signing service on the HSM host that keeps the three seeds wrapped by the HSM's key and unwraps them only inside its boundary; the protocol does not care which.
+
+## Tests
+
+- `ExternalSignerTests`: a fake device that sees only the request signs M' with a test key, and the sealed statement verifies; another key, a tampered signature and malformed answers are refused; the real process transport (a command whose output is a canned answer) works; a profile with `HybridCommand` resolves to the external signer with no private key on the machine.
+- `SignerProfileTests`: each provider parses and validates, secrets are refused, the user file wins over the project file, the signtool and osslsigncode arguments of each provider, and a required signer whose tool is missing fails.
+
+## What a release run still needs
+
+The device and its middleware on the release machine, the certificate (or the Trusted Signing account and metadata file), and for the engine key a `HybridCommand` that reaches the device. None of it is in the repository. Engine ROADMAP §5 #3 and the Security ROADMAP track the purchase.

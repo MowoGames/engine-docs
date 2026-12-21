@@ -1,0 +1,106 @@
+---
+title: Editor productivity internals
+description: How the bulk operations, cvar presets, level snapshots, devices, Object Mixer and source control providers are built, and where each one hooks into the editor.
+order: 20
+sources:
+  - Engine/Modules/Core/Include/CVarPresets.h
+  - Engine/Modules/Core/Source/CVarPresets.cpp
+  - Engine/Modules/MowoEditor/Source/AssetBulkOps.h
+  - Engine/Modules/MowoEditor/Source/AssetBulkOps.cpp
+  - Engine/Modules/MowoEditor/Source/EditorProductivity.h
+  - Engine/Modules/MowoEditor/Source/EditorProductivity.cpp
+  - Engine/Modules/MowoEditor/Source/MEditorEngineProductivity.cpp
+  - Engine/Modules/EditorFramework/Include/EditorSubsystems.h
+  - Engine/Modules/MowoEditor/Source/LevelSnapshot.h
+  - Engine/Modules/MowoEditor/Source/LevelSnapshot.cpp
+  - Engine/Modules/MowoEditor/Source/PropertyMatrixPanel.cpp
+  - Engine/Modules/MowoEditor/Source/SourceControlProvider.h
+  - Engine/Modules/MowoEditor/Source/PerforceSourceControl.cpp
+  - Tools/GDBPrinters/mowo_printers.py
+  - Tools/LLDBDataFormatters/mowo_lldb.py
+  - Engine/Modules/EditorFramework/Include/PropertyHandle.h
+  - Engine/Modules/EditorFramework/Include/PropertyAccess.h
+  - Engine/Modules/EditorFramework/Include/DetailCustomization.h
+  - Engine/Modules/MowoEditor/Source/ClassSettingsPage.h
+  - Engine/Modules/EditorFramework/Include/EditorPanelTicks.h
+  - Engine/Modules/EditorFramework/Include/EditorUtilityPanels.h
+  - Engine/Modules/EditorFramework/Include/EditorCommandlets.h
+  - Engine/Modules/MowoEditor/Source/DockPanelInstances.cpp
+  - Engine/Modules/MowoEditor/Source/MowoEditor.cpp
+  - Engine/Features/EditorUtility/Include/EditorUtilityPanelModel.h
+verifiedAt: d3baa70bba
+---
+
+The user-facing behavior is in the Productivity tools guide. This page is for the code.
+
+## One hub, three seams
+
+`FEditorProductivity` is the single object the editor creates (`MEditorEngine::InstallProductivityTools`, next to the utility host). It takes accessors, not references, the way `FEditorUtilityHostImpl` does: the edited scene, whether the editor is editing, the transaction bus, a scene-edited notifier and a hook that opens the Object Mixer. It owns three things: the console commands (`cvar.preset.*`, `device.*`, `snapshot.*`), the Tools menu rows it registers through `FEditorExtensionRegistry`, and the one deploy job.
+
+Menu rows are removed and re-added whenever a preset, device or snapshot list changes. Removing a row rebuilds the menu synchronously, so a row's own callback never does it: it sets `m_menuDirty` and `Tick` re-syncs. `Uninstall` removes every row and command before the object goes, because the registry holds closures over `this`.
+
+## Bulk operations
+
+`FAssetBulkOps` has no UI. The Asset Browser keeps its sliced rename runner and calls `FAssetBulkOps::ExpandRename` for the regex path only; the plain path is unchanged. The static API is what the MCP tools wrap.
+
+- Rename goes through `EditorAssetManager::RenameAsset`, which keeps the UUID and the sidecar and leaves a redirect, with a plain file rename for a file the registry does not know. One `FFileOpHistory` entry covers the batch and undoes in reverse order.
+- Property edit loads a struct data asset from text (`DataAsset::LoadFromString`), walks a dotted path through struct properties, writes with `EditorPropertyMatrixPanel::WriteCellValue` and serializes back; an enum cell is matched by its display name (`FReflectionLookup::EnumValueByDisplayName`). Undo records the before and after text, capped at 16 MB per batch.
+- Resave uses `FAssetResave::ResavedPackageText`, the same transform `mbt asset resave` applies.
+
+## Cvar presets
+
+`FCVarPresets` (Core) is pure: parse and write the `CVarPreset <name>` sections, capture, apply, revert. Apply records each variable's prior value and source; revert walks that list backwards and only touches a variable whose source is still Console, so a later hand edit survives. `ProjectManager::ApplyConfigTierFrom` calls `ApplyFromCommandLine` after the command-line cvars, so `--cvar-preset` outranks the config and works in a packaged game. The file is `DefaultCVarPresets.yaml` so the `Default*.yaml` stager ships it; `EditorDevices.yaml` does not match that rule and stays out of packages. Capture writes each variable's `GetPersistableValue`, not its live value, so a session-only experiment (`IsSessionOnly`) never lands in a preset.
+
+## Level snapshots
+
+A `.lsnap` file is length-prefixed text, so the YAML entity records inside need no escaping. Each entity stores its state (`SerializeEntityStateToData`, used for the diff), its tree (`SerializeEntityTreeToData`, used to recreate it) and its parent. Restore folds into one compound on the bus: changed actors use `ApplyEntityStateFromData`, deleted ones `RestoreEntityTreeFromData` (the original UUIDs, so references keep resolving), added ones `DeleteEntity`. The first two are recorded with `RecordApplied`, which is why the restore undoes as one step. State is applied as an overlay, so a component added after the capture is not removed. `CaptureSnapshotTo(path)` writes a capture to an explicit path for the Asset Browser's Create menu; the named `snapshot.*` capture always lands in the project's `LevelSnapshots` folder.
+
+## Object Mixer
+
+A third `EPropertyMatrixSource`, `LevelObjects`. Rows come from `CollectLevelObjects`; columns, fan-out, fills and undo are the actor path unchanged.
+
+## Source control providers
+
+`ISourceControlProvider` is additive. `GitSourceControl` and the Source Control panel are unchanged; `FGitSourceControlProvider` adapts the same object to the interface, and `FPerforceSourceControl` implements it over `p4 -ztag` through `FPackagingJob`. The parsers are static and tested without a server. Moving the panel onto the interface is the open step.
+
+## Debugger visualizers
+
+`Tools/GDBPrinters/mowo_printers.py` (`source` it from `.gdbinit`) and `Tools/LLDBDataFormatters/mowo_lldb.py` (`command script import`) cover the types `MowoEngine.natvis` covers for math, ids and object pointers. Keep the three in step when a type's members change.
+
+## Property handles
+
+`IPropertyHandle` (`EditorFramework/PropertyHandle.h`) is object-agnostic. It covers what is edited, through an `IPropertyObjectSource`, and how the field is reached. `FStructPropertyHandle` walks a `PropertyInfo` path, with nested structs, list elements and map keys, and `FObjectPropertyHandle` reads an `FMPropertyInfo`. `GetValue` reports `Success`, `MultipleValues` or `Failure`. Every write runs the source's `BeforeWrite`, then a `BeginTransaction`/`EndTransaction` bracket with `PreChange`/`PostChange` around each object. A source that keeps its own history (`WantsChangeRecords`) also gets undo/redo closures from `CaptureRestore`. A struct snapshots its whole root through the reflection serializer, because a list or nested struct cannot be byte-copied. An object snapshots the field's text. Reset compares against a freshly constructed default (`constructDefault`, or `MClass::construct`), never the class default object, because the CDO is what a settings page edits. The path walk, compare/copy and text forms moved from the Details panel into `FPropertyAccess`, and the panel's statics now forward to it.
+
+`FPropertyHandle` (`Panels/PropertyHandle.h`) is the level binding: an `FStructPropertyHandle` over `FEntityComponentSource`. That source re-resolves each component on every access and records through `FPropertyEditSession`, as a bus compound when more than one entity is edited. A feature's `FDetailsCustomizationContext::Properties` is the same source.
+
+Every customization lives in one registry, `FDetailCustomizationRegistry` (EditorFramework). It holds class layouts, per-type widgets, category order and hidden fields; a feature's appended component rows (`RegisterComponentRows`, an `IEditorDetailsCustomization`, whose removal runs the editor's change handler before the customization is released); and the editor's own blocks, which take the panel and `FRow` and are therefore stored through the opaque `IDetailsPanelCustomization` base (`RegisterPanelClass`, `RegisterPanelProperty`, `RegisterPanelPropertyType`) and read back with the `FindDetails*` helpers in `Panels/DetailsCustomizationRegistry.h`. The editor polls the registry's `Revision` beside the extension registry's, so an addition reaches open Details views on the next frame. `detail-customization-registry-test` covers the tables and the release order. The panel reads the layout half in four places: `SectionCategories` and the category regroup sort by `SortCategories`, `AppendPropertyRow` skips hidden fields (keyed by the declaring struct type), `MakeValueWidgetUngated` asks for a per-type widget after the private table, and a struct whose type customization `HidesChildren` becomes a leaf row.
+
+`FClassSettingsPage` is the single generated settings page, used for every `MDeveloperSettings` class and for a feature's `ConfigClass` registration. `FFeatureSettingsPage` only hosts a feature's `Build` page. The class page lays its rows out through `FDetailLayoutBuilder`. All platforms edits the CDO live. A platform keeps text drafts that are validated by parsing into a scratch field, and `Apply` writes them to `Config/<Platform>/<Platform><File>.yaml`. `Apply` writes a key only when it changed this session or the file already holds it, so a later engine default still reaches every project. `property-handle-test`, `editor-property-handle-test`, `class-settings-test` and the feature extensions test cover it.
+
+## Editor subsystems
+
+`MEditorSubsystem` (`Core/EditorSubsystem.h`) lives in the editor's `FEditorSubsystemCollection` (see the Editor structure page). It is created lazily by `GetEditorSubsystem<T>()`, or at startup when registered with `MOWO_REGISTER_EDITOR_SUBSYSTEM`. It is rooted against the collector, ticked each frame, and deinitialized from `ShutdownEditorSubsystems` in the reverse of the order its `Initialize` completed. The Class Viewer panel and the Rewind Debugger live in subsystems; a feature that registers a dock panel from a subsystem must `Unregister` it in `Deinitialize` because the factory captures the subsystem.
+
+## Panel ticks
+
+`FEditorPanelTicks` replaces the hand-written `if (IsTabActive(...))` guards for anything that registers with it. The shell installs the visibility query (`EditorShell::IsTabActive`: front tab of its stack, floating, the open drawer, or the front tool document) and `MEditorEngine::Tick` calls `TickAll(dt)` once per frame, before the editor subsystems tick; `FEditorDockInstances::Tick` asks `ShouldTick` with the kind's `TickPolicy`. Every built-in panel is an entry: `MEditorEnginePanelTicks.cpp` registers them in `InstallPanelTicks` (removed in `RemovePanelTicks`). `Always` is for panels whose tick does work nobody sees in the tab, such as draining a log, following the selection, or a profiler's sampling, which it switches off through `SetPanelVisible(IsShown(...))`. `WhenVisible` is for display-only panels (Levels, Property Matrix, Undo History, World Journal, World Settings, Reference Viewer, Size Map, Asset Manager, Console Variables, Render Graph, Data Layers, Gameplay Debugger). Subsystem-owned panels register their own entries (Class Viewer), tick inside their dock instance (Vehicle Setup), or gate on `ShouldTick` (the Weather forecast). Without a visibility query every panel counts as shown, so a host with no dock ticks everything. Entries live in a deque and are only marked during `TickAll`, because a tick may unregister itself. `editor-panel-ticks-test` covers it.
+
+## Utility panels and batch commands
+
+`FEditorUtilityPanels` is a thin layer over the dock registry: kind `Utility.<Id>`, `ListInWindowMenu = false`, and a Tools row in the `Utilities` group that calls `FEditorDockPanelRegistry::Show`, which the shell answers with `ShowRegisteredPanel`. The EditorUtility feature syncs one panel per `AEditorUtilityPanel` class on the class registry's revision and re-registers a class only when its fields or buttons changed, because re-registering closes the open tab. `FEditorUtilityPanelModel` holds the fields as `VisualScriptValue`s; a press spawns, writes the variables, calls the function inside `FEditorUtilityRunner::RunInTransaction`, reads them back and destroys the actor.
+
+`FEditorCommandlets` is the `--run` table. `MowoEditor.cpp` treats `--run` as headless, runs `InitEditor` as usual (so feature modules have registered their commands and the utility host is installed), hands the command to `MEditorEngine::SetBatchCommand` and enters `engine->Run()` as a normal start would. `TickBatchCommand`, at the top of `MEditorEngine::Tick`, lets the first Tick pass and runs the command on the second, after one whole frame (panel ticks, editor subsystems, draw) has completed. That is the ready point: anything that finishes initializing on its first tick is done. The command's return value becomes `m_exitCode`, the engine `Stop`s and the loop ends after that frame. If the loop ends before the command ran (`HasPendingBatchCommand`), the run exits non-zero instead of reporting success. `editor-commandlets-test`, `editor-utility-panels-test`, `editor-utility-panel` and `editor-utility-vs-panel` (a Visual Script panel class: fields in through `SetVar`, results back through `FindVar`) cover it.
+
+`--render-queue=<file>` is the other unattended start: `MowoEditor.cpp` hands the file to `MEditorEngine::SetRenderQueueOnStart` before the project opens, so the run counts as unattended from the first prompt, renders the movie render queue and exits with whether every job rendered. It needs the GPU and a viewport, so it is not headless like `--run`.
+
+## Extension points
+
+`FEditorExtensionRegistry` lets a feature add entries to the Outliner context menu (`AppendExtensionMenuEntries`) and to the toolbar, where a registered group gets a divider before it. Entries are built when the menu opens.
+
+## Rewind Debugger
+
+`FRewindRecorder` is a deque of `FRewindFrame`, each a vector of `FRewindActorSample` captured from the world (transform, `AnimatorComponent` clip and time, body velocities when the physics world has a body). It is plain data, so `rewind-debugger-roundtrip` proves the ring and `Restore` headlessly. `MEditorRewindSubsystem` begins a session when play starts, captures while `EPieState::Playing` and draws the ghost through `DebugDraw`. Only actors with a transform are captured; a session with thousands of actors can pass an entity list to `Capture`.
+
+## Content Browser listing
+
+`SelectFolder` lists from the AssetRegistry and runs the stat and recursive walks on the `JobSystem` background band; `Tick` polls the futures and applies the result. Tests call `WaitForListing()` before reading the list.

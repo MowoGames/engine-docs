@@ -1,14 +1,14 @@
 # Writing Mowo docs
 
 The documentation lives here, in the engine repo, next to the code it describes.
-mowoengine.com renders it: on every build the site copies
-`Engine/Documentation/Site/` and builds the reference pages from
+mowoengine.com, the studio's internal docs site, renders it: on every build the site copies
+`Engine/Documentation/Site/` to `/docs/`, `Internal/` to `/docs/internal/`, and builds the reference pages from
 `Engine/Documentation/Generated/`. Change the code and its page in the same commit.
 
 **Site is for users of the installed editor build.** The engine is closed source:
 a reader installs the editor, makes games with content, Visual Scripting and a C++
 game module, and ships them. Write for that reader, as Unity's manual does. Engine
-internals go to `Internal/`, which uses the same format and is never published:
+internals go to `Internal/`, which uses the same format and is published only under `/docs/internal/`:
 building the engine from source, the checkout layout (`Engine/Source/...`,
 `Output/Intermediate`, ThirdParty vendoring), MBT and header-tool internals, the
 module DAG and engine architecture, engine tests (`mbt test`, the gate, CI),
@@ -19,10 +19,11 @@ header where it helps a C++ game programmer, or nothing.
 ```
 Engine/Documentation/
   Site/<section>/<page>.mdx      published guides, written by hand (this folder)
-  Internal/<section>/<page>.mdx  unpublished pages about the engine itself
+  Internal/<section>/<page>.mdx  pages about the engine itself (/docs/internal/)
   Generated/                     written by `mbt docs`, never by hand:
     api/<module>.json            the scripting API: allowlisted public headers and
-                                 every reflected type (→ /docs/api/)
+                                 every reflected type (checked by `mbt docs --lint`;
+                                 the site does not render an API reference)
     console.json                 user-facing console variables and commands (→ /docs/reference/console-*/)
     cli.json                     the mbt commands a project uses (→ /docs/reference/mbt-cli/)
     facts.json                   version, API modules, Features, templates, RHIs, file types, counts
@@ -33,8 +34,8 @@ What the API, console and CLI references publish is decided in MBT
 (a module's `bPublicSdk` rules flag and `PublishedReference`; see the MBT `CLAUDE.md`). A console
 variable whose help starts with `Debug:` stays off the site.
 
-`ROADMAP.md`, `ARCHITECTURE.md`, the audits, `Security/` and `Internal/` stay
-internal and are never published.
+`ROADMAP.md`, `ARCHITECTURE.md`, the audits and `Security/` stay in the
+repository and are never rendered.
 
 ## Pages
 
@@ -61,7 +62,7 @@ module, `.vscript` files, class names, console variables such as `r.GI.BakedSdf`
 ---
 title: Install Mowo            # page H1 and sidebar label
 sidebarTitle: Install          # optional shorter sidebar label
-description: One sentence, under 160 characters. Used for SEO and the page lead.
+description: One sentence, under 160 characters. Used for the page lead and search.
 order: 2                       # sidebar order inside the section (index.mdx orders the section)
 icon: Rocket                   # index.mdx only: Rocket, LayoutDashboard, Sun, Gamepad2, Workflow, PanelsTopLeft, Network, FolderInput, PackageCheck, Hammer, FlaskConical, Braces, Boxes, Layers, FileText
 status: partial                # optional: available, partial or in-development; shows a status badge under the title
@@ -81,8 +82,8 @@ verifiedAt: 63a35e050          # required: the engine commit the page was last c
   (`.cpp` files, MBT, shaders) goes under `tracks`, which `mbt docs --bundle`
   strips before publishing.
 - An `Internal/` page lists everything under `sources` and has no `tracks`. It is
-  never in the public bundle; `mbt docs --bundle --internal` publishes `Internal/`
-  alone to a private repository the site shows only to users with a role.
+  bundled with `Site/` by `mbt docs --bundle`, and the site shows it under
+  `/docs/internal/`.
 - Both list code, config and data files, never other docs. When one of them
   changes after `verifiedAt`, `mbt docs --lint` lists the page as stale: re-read
   the page against the change, fix it, and move `verifiedAt` to the new commit.
@@ -100,7 +101,7 @@ built from `##`/`###`.
 - `<Flow steps={["A", "B", "C"]} highlight={1} caption="…" branch={{ from: "D3D11", label: "…" }} />` for pipeline diagrams.
 - `<Tabs>` with `<Tab label="Windows">…</Tab>` children, for platform-specific instructions.
 - `<CodeTabs>` wrapping several fenced blocks, each with `tab="C++"` in the fence meta.
-- `<Source symbol="AActor::BeginPlay" />` cites a symbol of the published API; the site resolves the file and line from `Generated/api`. Use the qualified name as the API reference shows it (`Type`, `Type::Member`, or a free function name). A symbol outside the published API is an error on a published page.
+- `<Source symbol="AActor::BeginPlay" />` cites a symbol of the published API (`Generated/api`); the site shows it as code. Use the qualified name as the API reference shows it (`Type`, `Type::Member`, or a free function name). A symbol outside the published API is an error on a published page.
 - `<Source path="Engine/Modules/Game/Include/AActor.h" />` cites a file with no symbol to name. On a published page it must be something the installed build ships (see `sources`); an `Internal/` page may cite any file, and `path=` beside `symbol=` for a private symbol. Do not add `line=`: line numbers go stale with every edit.
 - `<Fact id="engine.version" />` prints a value from `Generated/facts.json` so numbers never go stale. Paths are dotted: `engine.version`, `engine.versionShort`, `counts.consoleVariables`, `counts.publicTypes`, `features.length`, `templates.length`, `modules.length` (the API modules), `rhiBackends` (a list prints comma-separated).
 - `<Kbd>F5</Kbd>`, `<Status />` (renders "In development").
@@ -112,14 +113,14 @@ Escape `{`, `}` and `<` in prose (MDX): write `\{`, `\}`, `&lt;`, or put them in
 ## Links
 
 Link with the trailing slash: `/docs/rendering/shadows/`. Generated targets:
-`/docs/api/<module>/`, `/docs/reference/console-variables/`,
+`/docs/reference/console-variables/`,
 `/docs/reference/console-commands/`, `/docs/reference/mbt-cli/`, `/docs/reference/file-types/`.
 
 ## Rules
 
 1. Every claim comes from the code. Never invent features, numbers, flags, class names or paths. When the code and an older text disagree, the code wins.
 2. Things in progress get `status: in-development`, `<Status />` or a `warning` callout. Say what does not work yet.
-3. C++ samples must compile against the public headers. From mowoengine.com, run `node scripts/check-code-samples.mjs [section]` (clang, `-fsyntax-only`).
+3. C++ samples must compile against the public headers. From the website checkout (`../mowoengine-website`), run `node scripts/check-code-samples.mjs [section]` (clang, `-fsyntax-only`).
    - A full translation unit compiles as written.
    - Add `wrap` to the fence meta for statement snippets: `#include` lines are hoisted and the rest is wrapped in a function.
    - Add `nocompile` only for deliberate fragments (declarations that need a `.cpp` body elsewhere, pseudo-code). Prefer compiling samples.
@@ -133,5 +134,5 @@ Link with the trailing slash: `/docs/rendering/shadows/`. Generated targets:
 ```
 
 CI runs `mbt docs --lint --require-verified` on every merge request and on `dev`.
-To preview the site, run `npm run dev` in `../mowoengine.com` (it syncs from this
-checkout, or from `MOWO_ENGINE_ROOT`).
+To preview the site, run `pnpm sync:docs:engine` and then `pnpm dev` in
+`../mowoengine-website` (it syncs from this checkout, or from `MOWO_ENGINE_ROOT`).

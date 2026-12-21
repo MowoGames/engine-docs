@@ -1,0 +1,48 @@
+---
+title: Viewport hold and asset-editor ticks
+description: What moves the editor's held-viewport stamp, how a writer outside the editor asks for a redraw, and which asset editors tick only while they are on screen.
+order: 25
+sources:
+  - Engine/Modules/EditorAssetFramework/Include/EditorIdle.h
+  - Engine/Modules/EditorAssetFramework/Source/EditorIdle.cpp
+  - Engine/Modules/MowoEditor/Source/AssetEditorTickGate.h
+  - Engine/Modules/MowoEditor/Source/AssetEditorTickGate.cpp
+  - Engine/Modules/MowoEditor/Source/MEditorEngine.cpp
+  - Engine/Modules/EditorFramework/Include/EditorViewportRedraw.h
+  - Engine/Modules/EditorFramework/Source/EditorViewportRedraw.cpp
+  - Engine/Modules/Game/Include/SceneTextureStreaming.h
+  - Engine/Modules/Game/Include/TextureStreamingManager.h
+  - Engine/Modules/PCG/Source/PcgOutput.cpp
+  - Engine/Features/SmartProps/Source/SmartPropSystem.cpp
+  - Engine/Features/SmartPropsEditor/Source/SmartPropsEditorModule.cpp
+verifiedAt: 116e0b4f0f
+---
+
+## The hold and its stamp
+
+A non-realtime level viewport stops rendering once `MEditorEngine::IdleSceneStamp` has not moved for the settle window and renders again the moment it does. The stamp therefore has to include every writer that changes pixels. The ones that move it:
+
+- the camera, pane size and mode, the world's signature version, the selection and the input handed to the viewport (`EditorViewportPanel::SceneStillStamp`);
+- committed edits (`m_sceneEditSerial`, the transaction cursor), a live Details drag, a console variable write and a render pass extension change;
+- the asset manager's async completion serial;
+- `FEditorIdle::AsyncWriterSerial`: the material shader compile service's generation (a compiled graph shader replacing its fallback), `FPcgGeneration::OutputSerial` (bumped whenever PCG output is applied or cleared, because foliage and instance data change in place), and the texture streaming manager's swap count (a mip arriving or being dropped);
+- `FEditorViewportRedraw::Serial`, moved by `FEditorIdle::RequestViewportRedraw` and by `FEditorViewportRedraw::Request`.
+
+A Feature editor module cannot reach `FEditorIdle`, so the counter is in EditorFramework. Smart Props bumps `SmartPropSystem::BuildSerial` when it rewrites or re-packs a prop's parts in place; its editor module polls that from an `Always` panel tick and calls `FEditorViewportRedraw::Request`.
+
+### Settle window and Global Illumination
+
+The window defaults to `editor.IdleSceneSettleFrames` (72). DDGI keeps relighting every probe until its inputs have been static for `r.GI.DDGI.ConvergedFrames` rendered frames (150), so a project with `r.GlobalIllumination.EnableForProject` on waits for that many frames plus 8 before it holds. Holding earlier froze the probes half converged.
+
+The safety net is `editor.ViewportHold.VerifyFrames`: one render per that many held frames, so a writer nobody wired in shows up late instead of never.
+
+## Asset-editor ticks
+
+`FAssetEditorTickGate::WantsTick` answers, per panel group, whether the panel's document is the one on screen (`FAssetEditorRegistry::IsActiveShown` and the active document's type), or was on the previous call, which gives a panel one frame to see a hide or close and release what it held. `MEditorEngine::Tick` asks it before ticking each registry-typed asset editor: for an asset-editor module's panel, with the types its descriptor lists in `TickWhileShown` (the Editor structure page describes the descriptors).
+
+Always ticked, because their work outlives the tab: Visual Script (debugger pump during Play), Behavior Tree and State Tree (debug overlays), Anim Graph, Control Rig, Pose and Physics Asset (async preview loads and draw release), Sequencer and the movie queue, Prefab, Curve, Skeleton, Fracture, UI Style and feature asset editors.
+
+## Tests
+
+- `editor-asset-editor-tick-gate`: the gate over a headless registry.
+- `editor-viewport-redraw-writers`: material shader completion, PCG output and a feature's redraw request each move the folded serial. Texture mip arrival needs a device and Smart Props lives in a Feature the editor tests do not link, so those two are checked through the counters they feed.

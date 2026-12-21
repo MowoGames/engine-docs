@@ -1,0 +1,75 @@
+---
+title: Logging in engine code
+description: The level an engine line takes, how engine and game categories differ, what MBT defines for a project module, the flood guard and its pinning tests.
+order: 6
+sources:
+  - Engine/Modules/Logging/Include/Logger.h
+  - Engine/Modules/Logging/Source/Logger.cpp
+  - Engine/Modules/EditorAssetFramework/Include/EditorLogSink.h
+  - Engine/Modules/MowoEditor/Source/OutputLogPanel.cpp
+  - Engine/Modules/Logging/Include/MessageLog.h
+  - Engine/Modules/EditorAssetFramework/Source/MessageLog.cpp
+  - Tools/MowoBuildTool/src/MowoBuildTool.Core/Modules/ModuleResolver.cs
+verifiedAt: 110ab6c8ad
+---
+
+The published [Logging](/docs/programming/logging/) page is the API. This page is the policy engine code follows, so the editor's Output Log stays as quiet as Unreal's.
+
+## Pick the level
+
+| Level | For | Examples |
+| --- | --- | --- |
+| `Debug` (Verbose) | Per item, per frame, per binding, per cvar | A shader stage loaded, a device-profile cvar applied, a component type redirected |
+| `Info` (Log) | Detail a bug report needs, at most a few lines per subsystem per session | Adapter chosen, archive mounted, subsystem started |
+| `Display` | Something the user did finished, or the state they work in changed | Project opened, level opened or saved, Play started, paused, stopped or travelled, a game module compiled, an import finished |
+| `Warning` | A real fault the user can act on, or the engine degraded | A missing asset, a budget exceeded, a feature off on this device |
+| `Error` | An operation failed | |
+
+A warning that fires in a clean session of a fresh template project is a bug: fix the cause or, if nothing is wrong, the level. A line on a per-frame path is `Debug`, once-only (`MOWO_LOG_ONCE`), on change, or rate-limited (`MOWO_LOG_RATE_LIMITED`); a cvar-gated diagnostic keeps `Info`, because someone turned the cvar on to read it.
+
+`MOWO_LOG_DEBUG` and `MOWO_LOG_TRACE` compile out where asserts are off. A value computed only for one of them becomes an unused variable there.
+
+## Engine and game categories
+
+Every category starts at `Info` in every configuration, and `Logger`'s own threshold is `Trace` outside release, so the category alone decides what is written. A category carries an `engine` flag. The built-in ones and every category an engine module defines are engine categories; MBT adds `MOWO_LOG_PROJECT_MODULE=1` to a module outside the engine's roots (`Engine/Source`, `Engine/Features`, or an installed engine), and `MOWO_DEFINE_LOG_CATEGORY` there defines a game category. Such a module's default category is `LogGame` instead of `LogGeneral`. Script output (`Print` and Visual Scripting logpoints) goes to `LogScriptUser`, also a game category.
+
+`EditorLogSink` records each line's category, whether it is an engine one, and whether the category was lowered below its declared level when the line was written. `EditorOutputLogPanel::PassesSourcePolicy` shows a line at `Display` or above, a game category's line, a line from a lowered category, a console command's answer, or anything once **Show engine logs** is on.
+
+Levels set before a category registers (config, `--logcmds`, `log` for a module not loaded yet) wait in the registry and apply in `FLogCategoryRegistry::Register`. `ProjectManager::ApplyConfigTierFrom` applies `Core.Log` from the Engine config hierarchy and then the command line again.
+
+## The flood guard
+
+`Logger::NoteVolume` counts lines per category per second for call sites that carry a source file, which a release or profile build compiles out. A category over the budget (20 lines a second by default, `[Core.Log] FloodGuardLinesPerSecond`) for three consecutive seconds gets one `LogCore` warning naming its busiest call site, once per category per session. It is a development aid: the fix is at the call site it names. The flood windows and the category registry are allocated once and never freed, so a line logged while statics are destroyed at exit does not touch a destroyed mutex ("mutex lock failed").
+
+## Format checking, the minimum level and Fatal
+
+`Logger::LogFormat` and `FVisualLogger::Format` carry `__attribute__((format(printf, …)))` (6/7 for the member, 1/2 for the static: the implicit `this` is argument 1). Clang's `-Wall -Wextra` turns a wrong specifier into a warning; warnings are not errors yet (ROADMAP §32.3), so a fresh `-Wformat` count from a full build is the sweep to run before anyone makes them so. `Logger::m_minLevel` is an atomic read relaxed on the hot path.
+
+`MOWO_LOG_FATAL` logs, then calls `Logger::TerminateAfterFatal`: flush every sink, `FCrashHandler::WriteManualReport`, `CrashFlush`, `abort`. A bare `Logger::Log(LogLevel::Fatal, …)` and `MOWO_ASSERT` stay lines, because `MOWO_ASSERT` debug-breaks itself. A failure a caller handles (`return false`, a thrown backend init that falls back to another RHI) is `MOWO_LOG_ERROR`: the D3D12 root-signature, Vulkan descriptor-set and context, Metal swap-chain and `Engine::ShowError` sites were Fatal while carrying on, and a terminating Fatal there would have broken the backend fallback and the error box.
+
+`Logger::Log` calls `StampContext` (frame from `FTime::GetFrameNumber`, thread as a first-logged slot number, `thread_local`) before the sinks and `ForwardToProfiler` after them, which posts to `MOWO_PROFILE_MESSAGE` when `MOWO_PROFILE_WITH_TRACY` is on (mode in `SetLogProfilerForward`, default Warning and above). The printed prefix is `GetLogLinePrefixFlags`, a plain atomic rather than a console variable so a line logged during static initialisation never touches a cvar that is not built yet; it is set by `log prefix`, `--logprefix=`, `[Core.Log] LinePrefix` and read by `LogSink::FormatContextInto` without allocating, so the crash flush path still formats. `PruneOldLogs` and the log file name take the extension from `FFileTypes` (`EFileType::LogFile`, category Runtime so `.gitattributes` is untouched).
+
+## The lock and the console
+
+`Logger::m_mutex` used to be held across every sink's `Write`, including a synchronous stdout `ConsoleSink`, so a terminal or a pipe nobody reads stalled every logging thread behind it. Every line is handed once, in order, to one lazily started log thread (UE's `FOutputDeviceRedirector` thread): `Logger::Dispatch` pushes the message onto `m_slowQueue` while it still holds `m_mutex` (so the queue order is the order the inline sinks saw), and `LogThreadLoop` pops batches and delivers them outside every Logger lock: the sinks that answer `IsSlow()` (only `ConsoleSink`), the `FOutputDeviceRedirector` subscribers, and the flood guard (`NoteVolume`, which judges each line by the `LogMessage::monotonicMs` stamped at the call, so the per-category window mutex is touched by the log thread alone). The other sinks, the file sink included, are written inline under the lock; the file sink only appends to a memory buffer. Lock order is `m_mutex` then `m_slowMutex`, and the log thread takes them one at a time. `Logger::Flush` waits (two seconds at most) for the queue, so a test that reads a flood warning or a redirector line calls it first; the crash path never depends on the thread (the file sink wrote the line synchronously). Where no thread exists (the browser) the line is delivered on the calling thread.
+
+`Flush` (and so `Shutdown` and `TerminateAfterFatal`) first waits, at most two seconds, for the queue to empty and the writer to go idle, so a fatal line is on the console before the abort. A full queue (16384 lines) drops the newest line below Error and the writer prints how many; the file sink has them. The crash handler's pre-report hook (`CrashFlush`) does not wait for or drain the console queue: it may run with the heap broken, and the file sink is what a report reads. A console line still queued at a hard crash is lost.
+
+`Mowo-latest.log` (`Logger::LatestLogPath`, `UpdateLatestLink`) is made on the file sink's flusher right after the open, beside the prune: a hard link to the live file, else a symbolic link. Pruning matches `Mowo_` and the link's name has a hyphen, so it is never counted.
+
+## Message Log and Output Log retention
+
+`FMessageLog` (`Logging/MessageLog.h`) is the model; `FEditorMessageLog` (MowoEditor) keeps its own ring and window state. `FEditorMessageLog::InstallRuntimeBridge`, called from `MEditorEngine`'s startup beside the Output Log sink, registers an `FMessageLog` observer that converts each entry (`FromRuntime`) and replays what was posted before the editor existed. Pages are ids: ten map to the fixed `EEditorMessageCategory` values, the next eight claim `Custom0..Custom7` in first-seen order with the registered label, and a ninth falls back to Scripts with the page name as the row's source. The same call adds `FPieLogMirrorSink` to the Logger; `MEditorEnginePie` turns it on with `SetMirrorPieLog(true)` when Play starts and off when it stops. It mirrors Warning, Error and Fatal lines onto the Pie page with a source-file token, skips the editor's own `pie` lines (they reach the page through `ReportPieFailure`) and drops anything over 200 a second.
+
+The Output Log's cap is `editor.OutputLog.MaxEntries` (default 100000, clamped 1000 to 2000000). The panel applies it each tick to its own `std::deque` and to `EditorLogSink::SetCapacity`; both used to be fixed at 2000 and 4000.
+
+## Tests
+
+| Case | Pins |
+| --- | --- |
+| `log-diagnostics-test` (CoreTests) | The line prefix, `FLogFields`, a bare Fatal line not terminating, `PruneOldLogs` through `FFileTypes`, the latest-log link, a stuck slow sink not blocking `Log`, `Flush` draining it in order; concurrent `SetMinLevel` against `LogFormat`, the Visual Logger recording format, the runtime Message Log (pages, observers, tallies, bound) |
+| The Output Log checks in MowoEditorTests (same function) | The sink's capacity, a runtime post reaching the editor Message Log with its token, the PIE mirror on and off |
+| `log-verbosity-test` (CoreTests) | Level names, `Apply`/reset/global, pending levels, `--logcmds`, `Core.Log`, the `log` command, once and rate-limited helpers, the flood guard |
+| The Output Log checks in MowoEditorTests (`RunEditorOutputLogChecks`, run by the asset-editor contract case) | The default view policy, the sink's engine/game classification, collapse |
+| `build-config-contract-test` (CoreTests) | Debug macros compile in where asserts are on (lowers every category first) |
+| `log-compiled-floor-test` (CoreTests) | The release compile-time floor (now numbered with `Display` at 3) |

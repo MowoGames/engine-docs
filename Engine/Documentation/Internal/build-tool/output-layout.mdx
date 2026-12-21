@@ -1,0 +1,194 @@
+---
+title: Output layout
+description: The Output folder that holds every build product, the platform ids and folder names, how binaries are named, and which builds get a variant folder.
+order: 5
+sources:
+  - Tools/MowoBuildTool/src/MowoBuildTool.Core/Packaging/MacOSBundleStager.cs
+  - Tools/MowoBuildTool/src/MowoBuildTool.Core/Build/BuildInputPolicy.cs
+  - Tools/MowoBuildTool/src/MowoBuildTool.Core/Modules/BinaryLayout.cs
+  - Tools/MowoBuildTool/src/MowoBuildTool.Core/Rules/ModuleScopes.cs
+  - Tools/MowoBuildTool/src/MowoBuildTool.Core/Utils/EngineLayout.cs
+  - Tools/MowoBuildTool/src/MowoBuildTool.Core/Utils/OutputLayout.cs
+  - Engine/Modules/Core/Source/FPaths.cpp
+  - Tools/MowoBuildTool/src/MowoBuildTool/Commands/CleanCommand.cs
+  - Tools/MowoBuildTool/src/MowoBuildTool.Core/Rules/TargetRules.cs
+  - Engine/Modules/Platform/Include/BinaryNames.h
+  - Engine/Modules/Core/Include/FPaths.h
+  - Engine/Modules/EngineLoop/EngineLoop.Build.cs
+  - Engine/Modules/Miri/Miri.Build.cs
+  - Tools/MowoBuildTool/src/MowoBuildTool.Core/Modules/ModulesManifest.cs
+  - Tools/MowoBuildTool/src/MowoBuildTool.Core/Build/ImageBuildId.cs
+  - Tools/MowoBuildTool/src/MowoBuildTool.Core/Graph/SharedCompileCache.cs
+  - Engine/Modules/Core/Include/BuildManifest.h
+  - Engine/Modules/Core/Source/BuildManifest.cpp
+  - Tools/MowoBuildTool/src/MowoBuildTool/Commands/BuildCommand.cs
+  - Engine/Modules/Core/Source/FModuleManager.cpp
+  - Tools/MowoBuildTool/src/MowoBuildTool.Core/Build/ClangDriver.cs
+  - Tools/MowoBuildTool/src/MowoBuildTool.Core/Graph/DistributedCache.cs
+  - Tools/MowoBuildTool/src/MowoBuildTool.Core/Codegen/CodegenShareStore.cs
+  - Tools/MowoBuildTool/src/MowoBuildTool.Core/Build/StagedFileCopy.cs
+  - Tools/MowoBuildTool/src/MowoBuildTool.Core/Utils/StoreTrimmer.cs
+  - Tools/MowoBuildTool/src/MowoBuildTool.Core/Build/SharedPrecompiledHeader.cs
+verifiedAt: 110ab6c8ad
+---
+
+Every build product lands in one folder, `Output/` at the checkout root; deleting it is a clean build. Nothing a build writes lives in the source tree.
+
+## The Output folder
+
+```text
+Output/
+  Win64/Dev/ ...      binaries, one folder per platform and configuration
+  Intermediate/       objects, dependency files, generated code
+  TestResults/        mbt test: cases/, junit.xml, gate-report.yaml, coverage/, Perf/
+  Package/            mbt package and package-editor output; beside a game package: <Product>-chunks.yaml and <Product>-paks.yaml (opaque pak file name to logical name, never shipped)
+  PGO/                raw and merged profiles
+  Cache/              mbt's state: build.db, Rules/, plan/, the shared stores, livecoding/
+  Downloads/          toolchain and third-party source downloads
+  Mbt/                the published mbt itself
+  Dotnet/<Project>/   bin/ and obj/ of the MBT and MHT C# projects
+  EngineRoot.txt      the checkout this output belongs to
+```
+
+`--output-root <dir>` (alias `--output` on verbs that have no `--output` of their own), or `OutputRoot: <dir>` under `Build:` in `%LOCALAPPDATA%\MowoEngine\Config\Engine.yaml`, moves the folder anywhere, for example to a faster drive; the command line wins, and `--no-user-config` ignores the file <Source path="Tools/MowoBuildTool/src/MowoBuildTool.Core/Utils/OutputLayout.cs" />. `Mbt/` and `Dotnet/` stay in the checkout's own `Output/` whatever the root, because `mbt.cmd` publishes mbt before it can read either setting. Every build writes `EngineRoot.txt` with the checkout path: a binary whose folder is not under the checkout reads it to find the engine root <Source path="Engine/Modules/Core/Source/FPaths.cpp" />.
+
+A checkout built before 1.3.0 keeps its old folders (`Engine/Binaries/`, `Engine/Intermediate/`, `build/`, the hidden mbt cache folder, each C# project's own `bin/` and `obj/`) until someone deletes them. Nothing reads them: git ignores them, the C# projects exclude their in-tree `bin/` and `obj/` (otherwise the stale generated `AssemblyInfo.cs` compiles again as CS0579 duplicate attributes), and every walk over a project skips `build/` and the old cache like `Output/` <Source path="Tools/MowoBuildTool/src/MowoBuildTool.Core/Utils/ProjectLayout.cs" />. {/* restructure: keep */}
+
+Each configuration gets a folder of its own, and file names carry only the name, so two configurations never share a folder and a file never has to be told apart by a suffix.
+
+## Platform ids and folders
+
+A platform has an id and an output folder name <Source path="Tools/MowoBuildTool/src/MowoBuildTool.Core/Utils/OutputLayout.cs" />:
+
+| Platform | Id | Folder under `Output/` |
+|---|---|---|
+| Windows x64 | `win-x64` | `Win64` |
+| macOS arm64 | `osx-arm64` | `Mac` |
+
+`mbt --platform` takes the ids; the older selectors (`win64`, `macos-arm64`) still work. At run time `PlatformName()` and `FBinaryNames::PlatformId()` return the id and `FBinaryNames::PlatformFolder()` the folder name <Source path="Engine/Modules/Platform/Include/BinaryNames.h" />. Vendored ThirdParty folders (`Lib/<Platform>`, `Bin/<Platform>`) use the folder name like the output does; only a packaged game's own `Binaries/<id>/` keeps the id.
+
+## Binaries
+
+Executables and module libraries land in `Output/<Platform>/<Config>[-<Variant>]/`, where `<Config>` is `Debug`, `Dev`, `Profile`, `Release` or `DebugGame` for `-c debug`, `dev`, `profile`, `release` and `debuggame` <Source path="Tools/MowoBuildTool/src/MowoBuildTool.Core/Modules/BinaryLayout.cs" />:
+
+| Build | Folder | Executable |
+|---|---|---|
+| `mbt build -c dev -t MowoEditor` | `Output/Win64/Dev/` | `MowoEditor.exe` |
+| `mbt build -c debug -t MowoGame` | `Output/Win64/Debug/` | `MowoGame.exe` |
+| `mbt build -c release -t MowoGame` | `Output/Win64/Release/` | `MowoGame.exe` |
+| `mbt build -c dev -t MowoEditor` on macOS | `Output/Mac/Dev/` | `MowoEditor` |
+
+An executable is its name with the platform's extension: `MowoEditor.exe`, `MowoGame.exe`, `MowoProjectLauncher.exe`, `MowoCrashReporter.exe`, `MowoEngineSetup.exe`, `CoreTests.exe`, and no extension on macOS. A module library is its run-time module name: `MowoEngine.Core.dll`, `libMowoEngine.Core.dylib`, `MowoEngine.dll` for the engine loop, `MowoEngine.Features.SteamPlatform.dll` for a Feature.
+
+The C++ side finds a module's file at run time through `Platform/BinaryNames.h`. The only identifier `mbt` passes for it is `MOWO_BINARY_PLATFORM` (`win_x64`, `osx_arm64`) <Source path="Engine/Modules/Platform/Include/BinaryNames.h" />.
+
+`FModuleManager` looks for a module beside the executable first. A modular macOS package keeps its modules in the `.app`'s `Contents/Frameworks`, not in `Contents/MacOS`, so the loader falls back to that folder, and `FPaths::PackageBinariesDir()` answers it when the package's Data folder has no `Binaries/`. A project's own modules are looked up under the project's `Build/Binaries/<Platform>/<Config>`, where mbt links them (`ProjectBinaryDirFor`); the loader once searched `<project>/Binaries` and never found them. `ProgramHosts` in `EngineLayout` lists the program hosts built with the tree: `CrashReporter`, `EngineSetup` and `VersionSelector`.
+
+`MacOSBundleStager` makes a development `<Exe>.app` (MowoEditor.app, for one) hold `Contents/MacOS/<exe>` as a relative symlink to the loose binary three levels up, not a copy, replacing an older copy; the up-to-date fast path restages it, which repairs a bundle an older MBT copied. The engine takes its binaries folder from its own resolved path, so a copy started from Finder or `open` looked for its modules inside the bundle and ran with none.
+
+### Variant folders
+
+A build whose every image differs from the default one adds a suffix to the configuration folder, so it never overwrites the default binaries. Suffixes come in this order: target tree, sanitizer, analysis, link type.
+
+| Build | Folder |
+|---|---|
+| `--asan`, `--ubsan`, `--tsan` | `Debug-Asan/`, `Debug-Ubsan/`, `Debug-Tsan/` |
+| `--analyze` | `Dev-Analyze/` |
+| Monolithic in `debug`, `dev` or `debuggame` | `Dev-Monolithic/` |
+| Modular in `release` or `profile` | `Release-Modular/`, `Profile-Modular/` |
+
+A separate tree is named after its target without `Mowo` (or without `MowoGame` before a variant word), with its first letter capitalised <Source path="Tools/MowoBuildTool/src/MowoBuildTool.Core/Rules/TargetRules.cs" />.
+
+### Beside the binaries
+
+The build packs the engine's archives into each configuration folder, next to the executables <Source path="Engine/Modules/EngineLoop/EngineLoop.Build.cs" />. Every configuration folder has its own copy, and `mbt shaders -c <config>` packs into that folder.
+
+| File | Contents |
+|---|---|
+| `Shaders.mpf` | The engine's compiled shaders |
+| `StandaloneShaders.mpf` | The UI shaders small tools draw with <Source path="Engine/Modules/Miri/Miri.Build.cs" /> |
+| `EngineContent.mpf` | `Engine/Content` |
+
+`Content/` and `Resources/` sit there too. Vendor runtime files (SDL3, the D3D12 Agility SDK in `D3D12/`, Steam, upscalers) are staged beside the modules that need them. A binary finds the engine root from its own path, not the working directory, so you can start it from anywhere <Source path="Engine/Modules/Core/Include/FPaths.h" />.
+
+### The modules manifest
+
+Every target built into one folder shares that folder's module libraries. A build of one target can therefore replace a library that another target's executable was compiled against, for example a `MowoProjectLauncher` build relinking `MowoEngine.Miri.dll` after a header change, while `MowoEditor.exe` in the same folder still has the old layout of the types the two share. To catch this, a modular build writes `MowoEngine.modules` into each binaries folder it links into, as Unreal Engine does with its `.modules` files <Source path="Tools/MowoBuildTool/src/MowoBuildTool.Core/Modules/ModulesManifest.cs" />.
+
+Each executable and module library carries a build id, an exported `MowoImageBuildId` string that `mbt` compiles in right before each link. On Windows a module library's id is the hash of its interface, never of its objects: the link command without the object list, the content of every header its translation units read except its own `Impl/` headers, the toolchain's headers and the generated `Version.h`, the module's compile flags, the content of the libraries it links, the ids of the images it links against, and a generation counter that moves when the import library's bytes (the exported surface) change after a link <Source path="Tools/MowoBuildTool/src/MowoBuildTool.Core/Build/ImageBuildId.cs" />. A body-only edit therefore relinks the library under the same id and nothing that was built against it goes stale. The rule that makes this safe: a library and a dependant can only disagree on the layout of a type or an inline function through a header both compiled, and every such header is in the library's hash when the library reads it (and in the dependant's own fingerprint, so the dependant recompiles); a change to the exports moves the generation and so the id, and a dependant whose link input (the import library) changed relinks. Executables and the other platforms keep the older id, a hash of each object's compile fingerprint, because they have no import library to read. `Version.h` is left out because no engine header includes it (`ImageBuildIdTests` fails when one starts to). For every image, the manifest records its id, the target that built it, and the ids of the images in the same folder it was built against. A library that a full-tree build linked records its own module as the target, so `-t <Module>` rebuilds it. An image built with `--extra-source` (a sample's host such as `ArenaShooter`) also records those folders, checkout-relative, because a plain `-t ArenaShooter` cannot find a project target and fails with "Module not found". The rebuild command in the warning, in the refusal and in the automatic dependant rebuild passes them back as `--extra-source`. A build rewrites only the entries of the images in its own closure. Images it did not touch keep the record of what they were built against. The one exception is an engine library (`MowoEngine.<Module>`, not a Feature's) whose module no longer exists: `mbt build` drops its entry before the dependant pass, because a renamed or deleted module leaves its old image on disk, and its entry would otherwise read as stale on every build and send the pass rebuilding a target that can never produce it again.
+
+At startup, Core checks the executable and every module of its folder that it has mapped. Modules loaded later by name (feature modules, Features, game modules) are checked by the module manager before they are mapped <Source symbol="FBuildManifest" path="Engine/Modules/Core/Include/BuildManifest.h" />. A process is refused, with a message that names the file and the command that rebuilds it, when:
+
+- the file is not in the manifest,
+- the file carries no build id, or a different one than the manifest records (it was replaced, copied in, or left behind by an interrupted link),
+- a module it was built against has been rebuilt since, or is gone.
+
+```text
+Mowo: modules from another build: Refusing to start. MowoEditor.exe was built against MowoEngine.Miri.dll build 1f0c…, but MowoEngine.Miri.dll has since been rebuilt (build 9a42…, by a build of MowoProjectLauncher). … Rebuild MowoEditor.exe: ./mbt.cmd build -t MowoEditor -c dev
+```
+
+The process exits with code 78. The build that makes another target's binaries stale also prints a warning that lists them and the commands that rebuild them. Set `MOWO_IGNORE_BUILD_ID=1` to run anyway; the process then prints the problem and continues.
+
+After a full-tree build or a one-target build, mbt reads the manifest it just wrote and rebuilds the target of every image that went stale (up to three passes), so `mbt build` and `mbt test` leave the template game modules, the Feature probe and the test hosts loadable. The programs are skipped in a full-tree build: they link monolithic, and the copies listed in the shared manifest never read its libraries. `package-editor` does the same sweep before it stages each folder, with the stale libraries first and the stale executables last (`EditorPackager.StaleImagesToRebuild`): the Project Launcher's build compiles engine modules as static libraries over the DLL import libraries' file names, so a later link relinks DLLs under executables that were already built, and an executable relink touches no DLL.
+
+The relink check reads a monolithic executable's engine archives too. `BuildInputPolicy.LinkInputLibraries` adds the archives passed as `-Wl,-force_load,<lib>` (ld64) or `-Wl,--whole-archive,<lib>,--no-whole-archive` (ld and lld) to the library list the check reads. Before that, a monolithic game (`mbt package`) on macOS or Linux was not relinked when only an engine library changed, and shipped a stale engine. Windows' `/WHOLEARCHIVE` archive was always in the list.
+
+- A monolithic build has nothing to check and writes no manifest.
+- A modular package ships a manifest of its own, with the entries of the staged files under the names the package gives them. The installed editor build keeps the entries of the files it ships.
+- A hot-reload build links a new versioned file (`<Module>.v<N>.dll`) and records it like any other image, so loading it passes the check. Live Coding patches code in memory and does not load modules through the module manager.
+- A folder without a manifest, such as a tree built before manifests existed, is not checked.
+
+**macOS player images get a `.dSYM` at link time.** In `release` and `profile`, `ClangDriver` runs `dsymutil` and then `strip -S` on every Mach-O executable and library it links, so `MowoGame.dSYM` (or `libMowoEngine.Core.dylib.dSYM`) sits beside the image <Source path="Tools/MowoBuildTool/src/MowoBuildTool.Core/Build/ClangDriver.cs" />. The image keeps no debug map, the N_SO/N_OSO stabs that name every source folder and object of the checkout, the way a Windows image keeps its symbols in the PDB. That is what `deterministic-relink` checks: no build-tree path in the release player. `dev` and `debug` images keep their map, so lldb reads the objects directly and no link pays for a dsymutil pass. `mbt package` keeps a `.dSYM` whose UUID matches the built image and only strips the shipped copy (`DebugInfoSplitter`, `MachOUuid`).
+
+## Intermediates
+
+| Path | Contents |
+|---|---|
+| `Output/Intermediate/<Platform>/<Config>[-<Variant>]/<Module>/Obj/` | Object files |
+| `Output/Intermediate/<Platform>/<Config>[-<Variant>]/<Module>/Deps/` | Dependency files |
+| `Output/Intermediate/<Platform>/<Config>[-<Variant>]/<Module>/Obj/ThinLTOCache/` and `Obj/LTOObjects/` | ThinLTO's cache, and on macOS the optimised objects ld64 would otherwise delete, which dsymutil reads for the `.dSYM` |
+| `Output/Intermediate/Generated/<Config>/<Module>/` | Generated code, including the header tool's output in `Reflection/` |
+| `Output/Intermediate/<Platform>/<Config>/_SharedPCH/<key>/` | The precompiled `Core/Platform.h` and standard-library header shared by every Windows module without a PCH of its own, one per compile environment, keyed on the defines minus the module-identity ones (`MOWO_BUILD_<MODULE>`, `<MODULE>_API`) unless the header's engine includes spell one, so no module's dllexport spelling reaches another's; consumers compile with `-Wno-clang-cl-pch`, because the PCH leaving those defines out is by design (`MOWO_SHARED_PCH=false` turns it off) |
+| `<Project>/Intermediate/Build/<config>/<Module>/Generated/` | A project module's generated code, kept with the project |
+
+An intermediate folder has the same name as its binaries folder (`Win64/Release-Gameslauncher`, for example); there is no environment folder. <Source path="Tools/MowoBuildTool/src/MowoBuildTool.Core/Rules/ModuleScopes.cs" /> defines these paths. Everything under `Output/Intermediate/` is disposable.
+
+`mbt` keeps its own state in `Output/Cache/`: a `build.db` of compile fingerprints per output tree, `Rules/` with the compiled rules assemblies, and `plan/` with the file hash store, each tree's plan snapshot and each build request's saved module plan (`build-<key>.yaml`; every one of these but `build.db` is YAML, and a JSON one an older `mbt` left is ignored and rebuilt, see [the no-op build gate](/docs/build-tool/noop-gate/)). `mbt clean` invalidates the fingerprints before it removes build output, so an interrupted clean only makes the next build rebuild more.
+
+## Stores shared across configurations and checkouts
+
+Three content-addressed stores under `Output/Cache/` let work done once serve every configuration, a cleaned `Output/Intermediate/` and a branch switch. Each is on by default, bounded by least recent use, and removed by `mbt clean --all`.
+
+| Store | Folder | Switches | What it saves |
+|---|---|---|---|
+| Shader DDC | `ShaderDDC/` | `MOWO_SHADER_DDC`, `MOWO_SHADER_DDC_MAX_MB` | Compiled shader blobs |
+| Compile cache | `CompileCache/` | `MOWO_COMPILE_CACHE`, `MOWO_COMPILE_CACHE_MAX_MB` (20480) | Compiled objects |
+| Codegen store | `CodegenStore/` | `MOWO_CODEGEN_CACHE`, `MOWO_CODEGEN_CACHE_MAX_MB` (256) | The header tool's output per module |
+
+`0` turns a store off and a folder path relocates it.
+
+**Compile cache.** Lookup is two steps, the way ccache's direct mode works. A manifest keyed by the source's path relative to the checkout, its content, the compile flags and the toolchain names the headers the unit included; the object is keyed by the manifest plus the current content of each of those headers. The checkout root is cut out of the flags, so the key holds no absolute path of its own. Two things bake the root into an object: `__FILE__` (stripped by `-fmacro-prefix-map` in the optimised configurations `dev`, `profile` and `release`, absolute in `debug` and `debuggame`) and the debug info, which names the sources of the checkout that compiled the object and is never normalised (`-fdebug-prefix-map` is not used, because developers debug `dev` builds). Every configuration emits debug info, so every configuration adds the root to the key: an object only hits in a tree at the same path, and a cleaned tree in the same checkout still does. Otherwise a second worktree would restore the first one's object, its PDBs would point at the first worktree's sources, and deleting that worktree would take the sources away from the debugger and from Sentry symbolication. A configuration that emitted no debug info and stripped `__FILE__` would share across checkouts. `MOWO_COMPILE_CACHE_BIND_ROOT=1` forces the root into the key for such a configuration. Per-file flags are in the key. A unit that includes a file outside the checkout is never stored, unity files name their members by absolute path so they only hit at the same root, and a precompiled-header module is keyed on the root and the `.pch` bytes it compiled against, so it too only hits at the same path. Static analysis and `--timing` builds bypass the cache, so their diagnostics and traces are real.
+
+Objects are queued while the build runs and published at its end, and only when the build had no errors. The keys are taken at compile time, while the sources still match, so an edit during the build cannot file an object under the wrong content. The object's length and timestamp are noted at the same moment, and an object another compile replaced before the publish is skipped rather than filed under the old inputs' key. The tail line `compile-cache-publish` times the copy.
+
+Behind the machine folder a team store is a second tier: `--shared-cache <folder|https bucket>` (also `MBT_SHARED_CACHE`) names a shared folder or S3-compatible bucket, and `MOWO_COMPILE_CACHE_HTTP=<base url>` names a MowoDDC server (`mbt ddc serve`), under `<base>/ddc/v1/compile/`, with the shader DDC's `MOWO_DDC_HTTP_TOKEN` and `MOWO_DDC_HTTP_READONLY=1`. A remote hit is copied into the machine folder. `--shared-cache-read-only` (or `MBT_SHARED_CACHE_PUSH=0`) only governs the remote tier; the machine folder always fills.
+
+**Codegen store.** The header tool takes directories and no defines, so its output does not depend on the configuration: the `Reflection/` trees of `debug` and `dev` are byte-identical (the other generated files, `Version.h` and the `Assets/` archives, are not the header tool's and are not shared). A pass that is out of date looks up the key of the tool identity, the module and its scanned headers' relative paths and content, then the content of the headers outside the module that the pass reported using. A hit writes only the files whose bytes differ, removes stale ones, and writes the stamp; a pass that errors writes nothing and publishes nothing. A module whose headers or include root lie outside the checkout is never shared.
+
+**Staging.** Runtime DLLs and directories are copied only when the destination is missing or its bytes differ. A file with the same bytes and another timestamp is left alone, timestamp included, so a running process and everything that compares stamps stay undisturbed. Staging does not hardlink: a hardlinked DLL shares one file with `Engine/ThirdParty/<Lib>/Bin/`, where a running editor's lock would block replacing the source and an in-place patch of a staged copy would change the vendored original.
+
+## Third-party files
+
+| Path | Contents |
+|---|---|
+| `Engine/ThirdParty/<Lib>/` | Headers, the library's `.Build.cs`, its license |
+| `Engine/ThirdParty/<Lib>/Lib/<Platform>/` | Static and import libraries |
+| `Engine/ThirdParty/<Lib>/Bin/<Platform>/` | Runtime files and tools: DLLs, DXC, spirv-cross, astcenc, dump_syms, sentry-cli |
+
+<Source path="Tools/MowoBuildTool/src/MowoBuildTool.Core/Utils/EngineLayout.cs" /> owns these fixed paths.
+
+## Related
+
+- [Build configurations](/docs/build-tool/configurations/)
+- [Toolchains and platforms](/docs/build-tool/toolchains-and-platforms/)
+- [Packaging and shipping](/docs/shipping/), for the layout of a package

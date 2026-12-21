@@ -1,0 +1,724 @@
+---
+title: MowoProtection integration
+description: How the engine builds and uses MowoProtection, the libraries, the MowoProtect CLI and pass plugin, the seed, the COMDAT fix, library signing and tests.
+verifiedAt: 43736aa7c3
+sources:
+  - Engine/Modules/MowoProtection/Include/fold.h
+  - Engine/Modules/MowoProtection/Source/fold.cpp
+  - Engine/Modules/MowoGame/Source/GameIntegrityProbes.cpp
+  - Tools/MowoProtectionPasses/Source/include/Mba.h
+  - Tools/MowoProtectionPasses/Source/include/MowoSupport.h
+  - Tools/MowoProtectionPasses/Source/flatten/FlatteningPass.cpp
+  - Tools/MowoProtectionPasses/Source/budget/SizeBudgetPass.cpp
+  - Tools/MowoBuildTool/src/MowoBuildTool.Core/Packaging/CustomerFingerprint.cs
+  - Tools/MowoBuildTool/src/MowoBuildTool/Commands/TestCommand.ProtectionRegression.cs
+  - Engine/Modules/MowoProtection/MowoProtection.Build.cs
+  - Engine/Modules/MowoProtection/Source/runtime.cpp
+  - Engine/Modules/MowoProtection/Include/runtime.h
+  - Engine/Modules/MowoProtection/Include/scrubheaders.h
+  - Engine/Modules/MowoProtection/Include/codesection.h
+  - Tools/MowoProtect/MowoProtect.Build.cs
+  - Tools/MowoProtectionPasses/Source/strings/StringObfuscationPass.cpp
+  - Tools/MowoBuildTool/src/MowoBuildTool.Core/Packaging/ProtectionPlugin.cs
+  - Tools/MowoBuildTool/src/MowoBuildTool.Core/Packaging/ProtectionPluginBuilder.cs
+  - Tools/MowoBuildTool/src/MowoBuildTool.Core/Packaging/PerFileFlagFingerprint.cs
+  - Tools/MowoBuildTool/src/MowoBuildTool.Tests/Packaging/ProtectionPluginResolutionTests.cs
+  - Engine/Config/Protection.yaml
+  - Engine/Modules/MowoProtection/Include/seed.h
+  - Tools/MowoBuildTool/src/MowoBuildTool.Core/Packaging/ProtectionSeed.cs
+  - Tools/MowoBuildTool/src/MowoBuildTool.Core/Packaging/MowoProtectionReport.cs
+  - Tools/MowoBuildTool/src/MowoBuildTool.Core/Packaging/MowoProtectionRunner.cs
+  - Tools/MowoBuildTool/src/MowoBuildTool.Core/Rules/TargetRules.cs
+  - Tools/MowoBuildTool/src/MowoBuildTool.Core/Rules/ModuleRules.cs
+  - Tools/MowoBuildTool/src/MowoBuildTool.Core/Modules/ModuleResolver.cs
+  - Tools/MowoBuildTool/src/MowoBuildTool.Core/Modules/ResolvedModule.cs
+  - Tools/MowoBuildTool/src/MowoBuildTool.Core/Build/BuildOrchestrator.cs
+  - Tools/MowoBuildTool/src/MowoBuildTool.Core/Packaging/EditorPackageAudit.cs
+  - Tools/MowoBuildTool/src/MowoBuildTool.Core/Packaging/EditorPackager.cs
+  - Engine/Modules/MowoEditor/MowoEditor.Target.cs
+  - Engine/Modules/MowoProjectLauncher/MowoProjectLauncher.Target.cs
+  - Engine/Modules/MowoEditor/MowoEditor.Build.cs
+  - Engine/Modules/MowoEditor/Source/MowoEditor.cpp
+  - Engine/Modules/MowoProjectLauncher/MowoProjectLauncher.Build.cs
+  - Engine/Modules/MowoProjectLauncher/Source/MowoProjectLauncher.cpp
+  - Engine/Modules/MowoGame/Source/MowoGame.cpp
+  - Tools/MowoBuildTool/src/MowoBuildTool.Core/Build/ClangDriver.cs
+  - Engine/Modules/Core/Include/EngineIntegrity.h
+  - Engine/Config/ModuleSigning.yaml
+  - Engine/Modules/Core/Include/ModuleIntegrity.h
+  - Engine/Modules/Core/Source/ModuleIntegrity.cpp
+  - Engine/Modules/Core/Source/IntegrityMonitor.cpp
+  - Engine/Modules/SceneRenderer/Source/SceneRendererGi.cpp
+  - Engine/Modules/Core/Include/EngineIntegrity.h
+  - Engine/Modules/Core/Source/FModuleManager.cpp
+  - Engine/Modules/Core/Core.Build.cs
+  - Tools/MowoBuildTool/src/MowoBuildTool.Core/Modules/ModuleManifestSignature.cs
+  - Tools/MowoBuildTool/src/MowoBuildTool.Core/Packaging/ModuleSigningKey.cs
+  - Tools/MowoBuildTool/src/MowoBuildTool/Commands/CryptoCommand.cs
+  - Tools/MowoProtect/Scripts/re-metrics.ps1
+  - Engine/Modules/Filesystem/Include/EmbeddedCryptoKeys.h
+  - Engine/Modules/Filesystem/Source/EmbeddedCryptoKeys.cpp
+  - Engine/Modules/MowoGame/Source/MowoGame.cpp
+  - Engine/Modules/Core/Include/IntegrityMonitor.h
+  - Engine/Modules/Core/Include/EngineIntegrity.h
+  - Engine/Modules/Networking/Include/FNetSession.h
+  - Engine/Modules/Filesystem/Include/ProjectProtectionSettings.h
+  - Engine/Modules/MowoEditor/Source/ProtectionSettingsPage.h
+  - Tools/MowoBuildTool/src/MowoBuildTool.Core/Packaging/ProtectionSettings.cs
+  - Tools/MowoBuildTool/src/MowoBuildTool.Core/Packaging/MowoProtectionPluginPolicy.cs
+  - Tools/MowoBuildTool/src/MowoBuildTool.Core/Build/ClangClDriver.cs
+  - Tools/MowoBuildTool/src/MowoBuildTool.Tests/Packaging/MowoProtectionPluginProofTests.cs
+  - Tools/MowoBuildTool/src/MowoBuildTool.Tests/Packaging/MowoProtectionPluginPolicyTests.cs
+---
+
+# MowoProtection integration
+
+Native-code protection: compile-time string obfuscation, LLVM obfuscation passes,
+selective virtualization, runtime integrity + anti-tamper, Ed25519 licensing,
+on-disk code-section packing. The upstream SDK is a separate repo; this engine
+holds its source (imported from MowoProtection@b119b24) and builds all of it with
+`mbt build`. The SDK itself is summarised in [MowoProtection SDK reference](/docs/security/mowo-protection-sdk/).
+
+## What ships in the engine
+
+| Feature | How to reach it | Status |
+|---|---|---|
+| `MOWO_STRING("…")` compile-time XOR string obfuscation | `#include <mowo/string.h>` (via `mowo/protection.h`) | always on where the module depends on `MowoProtection` |
+| `MOWO_PROTECT_LIGHT/MEDIUM/HEAVY` function annotations | header macros from `<mowo/protection.h>` | compile cleanly everywhere; **transform only when the LLVM plugin is loaded** |
+| `MOWO_VIRTUALIZE` function annotation | same header | compile cleanly everywhere; **transform only when the LLVM plugin is loaded** |
+| `mowo::runtime::VerifyIntegrity()` + `ScrubHeaders()` | called in `MowoEditor::GuardedMain` and `MowoGame::GuardedMainImpl` | always on in builds that depend on `MowoProtection` |
+| `mowo::runtime::IntegrityToken()` + `MOWO_INTEGRITY_FOLD(x)` | header + runtime lib — D4 non-destructive tamper response | available; initial fold sites are the integrator's choice (candidate list below) |
+| `mowo::runtime::DebuggerPresent / HardwareBreakpointPresent / VirtualMachinePresent / TimingAnomaly` | runtime lib | available; feed into fold machinery, never gate control flow |
+| `mowo::runtime::Watermark(len)` | runtime lib, stamped post-link by `mowoprotect watermark` | always on when `bEnableMowoProtection` is on |
+| `mowoprotect protect` (integrity hash) | post-link MBT action on `bEnableMowoProtection` targets | always on when `bEnableMowoProtection` is on |
+| `mowoprotect pack-code <exe> .mowot` (on-disk code encryption, Windows) | post-link MBT action on `bEnableMowoPackCode` targets | opt-in on Windows; requires crown-jewel sources tagged `__declspec(code_seg(".mowot"))` and the launch module linked `/ENTRY:MowoPackedEntry` (both done automatically when the flag is on) |
+| `mowo::license` (Ed25519 verify, Monocypher) | linked via the `MowoProtection` dependency | the SDK's own token tool (`mowoprotect license-keygen/sign/verify`) for a game's licensing; the engine itself has no editor licence to verify |
+| `mowo::binary` (watermark/integrity/section ops) | linked via `MowoProtection` dep | available for direct use |
+| `mowo::pack` (XChaCha20-Poly1305 encrypt/decrypt) | linked via `MowoProtection` dep | available for direct use |
+
+The Feature reports every annotated function to the compiler's stderr — a
+`remark: [mowo] <fn>: <what>` when a transform applied, a
+`warning: [mowo] <fn>: <what> not applied - <reason> (left unprotected)` when it
+could not (`transforms/report/Report.cpp`). On a release, profile or
+installed (`dev-installed`) build MBT parses those warnings
+(`MowoProtectionReport`, wired into `BuildOrchestrator.BuildModuleAsync`) and
+**fails the build**, so a shipping binary never silently leaves an annotated
+crown-jewel function unprotected. Internal debug/dev builds only warn. The gate
+is dormant until a Feature is built or vendored and loaded.
+
+Selective virtualization and the per-build polymorphic VM have their own page: [virtualization](/docs/security/virtualization/).
+
+The LLVM pass plugin (`MowoStringObfuscation.{dll|so|dylib}`) carries nine passes:
+`mowo-annotate`, `mowo-string-obf`, `mowo-substitute`, `mowo-opaque`,
+`mowo-splitblocks`, `mowo-flatten`, `mowo-integrity-fold`, `mowo-virtualize`,
+`mowo-mutate`. A TU opted into the Feature via
+`ModuleRules.AddMowoProtectionPlugin("Impl/Foo.cpp")` compiles with
+`-fpass-plugin=<plugin>` (the plugin built in-tree, or the vendored one, see "The pass plugin")
+and the clang driver runs the default pass pipeline that honours those
+annotations. The Feature loads only in a clang whose major version matches the
+LLVM the plugin was built against (23 today).
+
+## Source layout
+
+```
+Engine/Modules/MowoProtection/          static library: sdk, runtime, binary, pack, license, vm, common
+Engine/Modules/MowoProtectionPackBoot/  static library: the stub that runs before the CRT
+Tools/MowoProtect/            the MowoProtect CLI (watermark, protect, verify, pack, license, postlink-list, re-metrics)
+Tools/MowoProtectionPasses/   the pass plugin sources, built by MBT, no .Build.cs
+Engine/ThirdParty/Capstone/             Capstone 5.0.9 (BSD-3-Clause), x86-64 and AArch64 only, for MowoProtect's disassembly
+Tests/MowoProtectionIntegrationTests/   the doctest port of the SDK's tests, fuzz and benchmark
+Engine/ThirdParty/MowoProtection/Bin/
+  osx-arm64/libMowoStringObfuscation.so         vendored plugin, written blind
+```
+
+`MowoProtect` is a Program: MBT builds it (`ProgramBuilds.EnsureProtectionToolAsync`)
+before the first protected link of a build, so `MowoProtectionRunner` always has
+the CLI for the host and configuration it protects. These four modules carry the
+documented exemption from "OS branching only in Platform" (see
+`.claude/rules/engine-architecture.md`); they stay close to upstream.
+
+## Target rules
+
+`TargetRules` grows four fields; `MowoEditor.Target.cs` and
+`MowoGame.Target.cs` enable protection for every non-Debug configuration.
+
+| Field | Default | Purpose |
+|---|---|---|
+| `bEnableMowoProtection` | `false` | run `watermark` + `protect` on the target's launch binary after a successful link |
+| `MowoWatermark` | `""` | watermark payload; falls back to `$MOWO_WATERMARK` when empty; empty-and-empty skips the watermark step. MowoGame/MowoEditor default it to `<target>/<config>/<platform>/<engine major.minor>` (`TargetRules.EngineVersionTag()`), machine-invariant so no build host's name ships and the stamped exe is identical across machines |
+| `MowoProtectCliPath` | `""` | path override for `MowoProtect(.exe)`; empty uses the MowoProtect program MBT builds for the host |
+| `bEnableMowoPackCode` | `false` | run `pack-code <exe> .mowot` after protect, link the launch module with `/ENTRY:MowoPackedEntry`, and link `mowoprot_pack_boot.lib` (Windows only today) |
+
+### Pack-code on the player
+
+`MowoPackedEntry` (pack_boot) decrypts `.mowot` and then tail-calls
+`mainCRTStartup`, the console CRT bootstrap, which resolves `main` — not
+`WinMain`. The GUI player therefore defines `MOWO_GAME_PACK_CODE` when the flag
+is on (`MowoGame.Build.cs`), and `MowoGame.cpp` then emits a `main` beside
+`WinMain` (the process stays `/SUBSYSTEM:WINDOWS`) and places `GuardedMainImpl`
+in `.mowot` (`#pragma section` + `code_seg` + `noinline`, or ThinLTO folds the
+function and the section disappears). Without a `.mowot` section
+`mowoprotect pack-code` fails "section must exist". The SDK applies no
+relocation fix-ups to the packed section, so a packed function must carry no
+base relocations (x64 RIP-relative code does not; `GuardedMainImpl` has none).
+`pack-code` preserves the PE debug directory: the packed exe and its PDB keep
+one Debug ID, so `sentry-cli debug-files check` pairs them and release crashes
+symbolicate.
+
+`pack-code` draws a fresh random key and nonce per build (deliberate: one
+recovered key never unpacks every copy), so `.mowot`, the `.mowea` key slot and
+the appended `.mowok` nonce+mac differ on every relink. `deterministic-relink`
+blanks exactly those three sections before comparing; every other byte of the
+stamped exe (code, data, headers, watermark, integrity slot) must still match.
+
+The orchestrator captures these onto `BuildOrchestrator._mowoProtect*` fields
+at the moment it instantiates the active target, so `BuildModuleAsync` runs
+the post-link action right after `linkResult.Success`.
+
+On macOS the runner re-signs the image ad hoc (`codesign --force --sign -`)
+after stamping. ld64 signs every arm64 image at link time and the stamps
+rewrite it afterwards, and Apple Silicon kills an image with a stale signature
+at exec, with no output (a dev `MowoProjectLauncher` did exactly that). The
+signature sits in `__LINKEDIT`, outside the `__TEXT,__text` range the integrity
+hash covers, so re-signing leaves the stamp valid; packaging's Developer ID
+signing replaces it later.
+
+## Module rules
+
+`ModuleRules` grows `PerFileCompilerFlags` (keyed on module-relative or
+absolute path, matched case-insensitively) and a helper:
+
+```csharp
+AddMowoProtectionPlugin("Impl/ModuleIntegrity.cpp");   // route one TU through the Feature
+```
+
+The helper resolves the Feature by the **host** platform (the Feature loads into the
+compiler running on this machine, not into what is being built for) and appends
+`-fpass-plugin="<path>"` to that TU's flags only. The unit's fingerprint and its
+shared-cache key carry the Feature's content hash (`PerFileFlagFingerprint`), so a
+rebuilt Feature rebuilds every routed unit. A missing Feature still compiles — the
+`MOWO_PROTECT_*` / `MOWO_VIRTUALIZE` annotations stay as inert clang attributes —
+and MBT says so (see "Feature coverage and the not-applied warning"). Apple clang
+(Xcode, the macOS default) gets the same treatment: it exports no LLVM symbols,
+so no pass plugin can load into it, and `ClangDriver` drops `-fpass-plugin=`
+when the detected compiler is Apple clang. Obfuscated macOS objects need a
+Homebrew/LLVM clang of the plugin's LLVM major (`LLVM_PATH`). The protected
+TUs' `code_seg(".mowot")` tag is also off on Apple, because Mach-O only takes
+`segment,section` names and pack-code reads PE images only.
+
+A key written module-relative with slashes (`"Impl/ModuleIntegrity.cpp"`) matches on
+Windows too; until `ResolvePerFileCompilerFlags` normalised the separator only a
+bare file name ever matched there.
+
+Hot path to the compile step: `BuildOrchestrator.BuildModuleAsync` calls
+`ResolvePerFileCompilerFlags(module, source)` just before building each
+`CompileRequest`, and appends the result to `moduleCompileFlags`.
+
+## Feature coverage and the not-applied warning
+
+Routed through the Feature with `AddMowoProtectionPlugin`:
+
+| Module | Translation units |
+|---|---|
+| `SceneRenderer` | `Impl/SceneRendererGi.cpp` (the stochastic GI seed and pipeline resolve) |
+| `Core` | `Impl/ModuleIntegrity.cpp` (`Parse`, `Enforced`, `CheckBeforeLoad`, `CheckMappedImages`), only where `MOWO_VERIFY_ENGINE_MODULES` is on (modular distribution builds), which is also the only place Core takes the `MowoProtection` dependency |
+| `MowoGame` | `Impl/MowoGame.cpp` (the `.mowot` content-key reassembly) |
+
+`Filesystem` stays free of the protection libraries on purpose (see its
+`.Build.cs`); a `HEAVY` function folds `mowo_integrity_token`, so any module that
+routes a TU must link the runtime library.
+
+Three facts the integration depends on:
+
+- **clang-cl needs `-Xclang -fpass-plugin=`.** A bare `-fpass-plugin=` is only a
+  "unknown argument ignored" warning, so until `ClangClDriver.TranslateAdditionalFlag`
+  every Windows object compiled without the passes.
+- **The Windows Feature is on by default** (`--option MOWO_PROTECTION_PLUGIN=0` turns
+  it off). It was off while `mowo-string-obf` turned every string literal of the
+  TU into a writable global decoded in place by a global constructor
+  (`__mowo_decode_strings`): MS-ABI literals are `linkonce_odr` COMDATs (`??_C@…`)
+  that lld merges with the read-only copies of other objects, so the constructor
+  wrote into `.rdata` or decoded one shared literal twice and `ProgramsTests` died
+  with an access violation. The pass now takes only literals it owns: local,
+  non-COMDAT NUL-terminated strings are encoded in place, a merged `??_C@` literal
+  is replaced by a TU-private encoded copy (its uses are rewritten and the
+  original dropped), and everything else (external, weak, other COMDATs such as RTTI names,
+  non-C-string byte tables like the embedded crypto key block) is left alone. The other passes
+  only create private or internal globals and rewrite function bodies, so the
+  merge cannot reach them.
+- **Unity builds never matched the per-file flag.** A unity chunk is a TU named after
+  no source, so `AddMowoProtectionPlugin` now also adds the file to `UnityExclude`.
+
+When a module requested the Feature and it is not applied (no Feature could be
+built or vendored for the host, or `MOWO_PROTECTION_PLUGIN=0`) MBT reports a `MowoProtection: module '<m>' routes N
+translation unit(s) … ship unprotected` warning on a shipping build — release,
+profile, installed-build, or any target with `bEnableMowoProtection`
+(`MowoProtectionPluginPolicy.Decide`, reported from `BuildModuleAsync`). Internal
+debug/dev builds and macOS (Apple clang cannot load a pass plugin) stay silent.
+
+**Proof rows.** xUnit `MowoProtectionPluginProofTests` compiles fixtures with the
+flag `AddMowoProtectionPlugin` produces and requires: the annotated function to
+gain basic blocks and an unannotated one to stay byte-identical; a literal shared by two
+translation units to link and print the same text from both (it printed garbage with the
+old Feature); a binary constant that is not a C string to keep its bytes; and a
+`MOWO_STRING` to decode with the seed the Feature was built with. They SKIP with a reason when the Feature, clang-cl or
+Windows is absent. `ProtectionPluginResolutionTests` pins host-platform
+resolution, the exact-version refusal, the Feature hash in the fingerprint and the
+slash-key match; `MowoProtectionPluginPolicyTests` pins the warning decision.
+
+## The pass plugin
+
+`ProtectionPlugin.Resolve` picks, for the host platform:
+
+1. **Built** — an LLVM development tree of the exact version of the detected clang
+   exists (`MOWO_LLVM_DEV`, else `[LLVMDev] Path` in `Engine/Config/Toolchains.yaml`,
+   a directory with `lib/cmake/llvm/LLVMConfig.cmake`): `ProtectionPluginBuilder`
+   compiles `Tools/MowoProtectionPasses/Source` with clang-cl and links
+   `Output/Intermediate/win-x64/MowoProtectionPasses/MowoStringObfuscation.dll`
+   against the `LLVM*.lib` closure of `LLVMCore`, `LLVMSupport`, `LLVMPasses`,
+   `LLVMTransformUtils` and `LLVMAnalysis` (read from `LLVMExports.cmake`). It runs
+   before the first routed module compiles and is up to date when a stamp over the
+   sources, seed, clang version and tree matches. The tree is a build-machine tool,
+   never shipped. `CompressionStubs.cpp` satisfies the zlib and zstd symbols
+   `LLVMSupport` references and the Feature never calls.
+2. **Vendored** — `Engine/ThirdParty/MowoProtection/Bin/<host>/` (osx-arm64
+   today; there is no vendored Windows Feature any more).
+3. **None** — the reason is kept (`mbt doctor` prints it and the warning above quotes it).
+
+`mbt package-editor` ships the `MowoProtect` tool in the editor folder and, when the machine
+building the package has the LLVM development tree, the plugin it built at
+`Engine/ThirdParty/MowoProtection/Bin/Win64/` with a `.llvm` sidecar naming the LLVM version.
+An installed build resolves it as the vendored candidate and skips it, with the reason in the
+warning, when the compiler's version differs from the sidecar. Without the tree a Windows package fails
+before it builds anything (`--no-protection-plugin` is the explicit opt-out; macOS packages do not require the plugin): a build shipped without the plugin would leave every
+game's string annotations silently unapplied. `EditorPackageAudit.MissingProtection` then checks the staged tree:
+`MowoProtect` beside every `MowoEditor`, `MowoProtection.lib` and `Monocypher.lib` beside every player folder's
+prebuilt libraries, and, unless opted out, the plugin and its `.llvm` sidecar. A module the pass touches calls into the runtime, so the two static libraries `MowoProtection.lib` and
+`Monocypher.lib` ship beside the prebuilt game libraries (`EditorPackager.ProtectionRuntimeLibraries`, the only static
+libraries the audit allows) and `mowo/protection.h` is a published header; a game module lists `MowoProtection` as a
+dependency like the engine modules do.
+
+The same audit also fails on a staged shared library that traces to an `Engine/ThirdParty` folder the notices catalogue cannot name (`ThirdPartyRuntimeCheck`, fed by the catalogue's runtime origins), so a protection or other runtime can never ship from an uncatalogued folder; the Aftermath runtime stays out of every package until its licence terms are cleared. A project module that `mbt` builds in a terminal is stamped with the editor's own source fingerprint, which folds in the static libraries the module links, so the next editor open loads it instead of building again and editing a linked library no longer leaves the dependent binary marked current.
+
+The same builder runs on every host. On macOS it compiles the sources with the
+selected clang (`-fPIC`, `-fno-rtti`, `-fno-exceptions`, `-isystem` on the tree's headers and the
+`LLVM_DEFINITIONS` of its `LLVMConfig.cmake`) and links a bare `-shared` library with no LLVM
+archive: the LLVM symbols resolve against the host clang when the plugin loads, so only the
+tree's headers and `llvm/Config` of the exact version are needed (`CompressionStubs.cpp`, which
+satisfies archive references, is left out; macOS links with `-Wl,-undefined,dynamic_lookup`).
+Where no `MOWO_LLVM_DEV` or `[LLVMDev] Path` names a tree, a macOS host takes the install
+root of a detected non-Apple LLVM that has `lib/cmake/llvm/LLVMConfig.cmake` (an official release
+archive on `PATH` or `LLVM_PATH`, Homebrew's `llvm`),
+preferring the one whose version equals the compiler's. Apple clang exports no LLVM symbols, so a
+macOS host builds and uses the plugin only with `LLVM_PATH` pointing at an LLVM release.
+A Windows host cannot produce these: the Feature loads into the compiler of the host that runs it.
+`mbt doctor` lists the LLVM development tree with its version, whether it matches the compiler
+exactly, and which Feature is in use.
+
+The two vendored binaries stay as the fallback for a host with no matching tree. The macOS build
+has not been run from Windows: no macOS SDK is present there. Until it is run on a Mac
+(`LLVM_PATH` at a Homebrew LLVM 23.1.3), the macOS path is written blind like the vendored files they replace; the Windows build and
+`ProtectionPluginResolutionTests` cover the argument lists and the resolution.
+
+## The transforms, tiers and the staggered layer
+
+A function's tier (`MOWO_PROTECT_LIGHT|MEDIUM|HEAVY`, lowered to the `mowo-protect` attribute)
+decides the stages the plugin applies at the end of the optimiser pipeline:
+
+| Tier | Stages |
+|---|---|
+| light | MBA substitution (budget 24), constant splitting (8), integrity fold |
+| medium | + opaque predicates, block splitting, mutation, bigger MBA budget (96) |
+| heavy | + control-flow flattening, largest budgets (MBA 384, 64 splits) |
+
+- **MBA** (`Mba.h`) picks four or more basis expressions over two operands, solves the unimodular
+  system mod 2^64 for the target operation, checks it exactly and bounds it with the complexity
+  estimator; if nothing fits the budget the operation is left alone.
+- **Flattening** demotes PHIs and cross-block values to the entry's allocas. A function with
+  exception-handling pads, `invoke`, token values, dynamic allocas outside the entry or more than
+  2000 blocks is skipped with `note: [mowo] fn: ... skipped - reason`. Only `warning: [mowo] ... not
+  applied` gates a release build; notes are listed as warnings by `MowoProtectionReport.ParseNotes`.
+- **Validation.** Every stage runs `verifyFunction` after it (`MOWO_PROTECT_VERIFY=0` disables).
+  `MOWO_PROTECT_PASSES=a,b` runs only those stages and `MOWO_PROTECT_SKIP=a,b` drops some (mba,
+  consts, opaque, split, flatten, mutate, integrity). The test host compiles a corpus per stage
+  and compares the protected result with the unprotected one (`TransformTests.cpp`).
+- **Budget.** `MOWO_PROTECT_REPORT=<file>` collects a `size:` line per function; growth past the
+  tier's ratio is a note.
+- **Per-customer builds.** `mbt package --customer <id>` sets `MOWO_CUSTOMER_WATERMARK` to
+  `CustomerFingerprint.Derive(id, product, seed)`, which `MowoProtect watermark` stamps into the
+  slot; `Matches` identifies a leaked build from its slot.
+
+The staggered integrity layer (`mowo/fold.h`) runs only in a release player with protection
+(`InstallStaggeredIntegrity`): the integrity monitor thread pumps `fold::Advance` every 250 ms and
+each due slice hashes 64 KiB of code, the PE headers, one pak block, the mapped modules or the
+licence probe a game registers. A probe returns a distance, not a flag; distances fold into a residue that
+`DegradeInt` and `DegradeScale` mix into protected computations, so a tampered build degrades
+instead of branching on a compare. A slice over 2 ms (`SetSliceBudget`) backs the schedule off.
+Unverified on a real run: watch for `kStaggeredProbe` on untouched installs.
+
+The protection regression rows (`protection-*` in `mbt test`) judge the release packages left by
+the launch rows: verified binary, absent literals, no dev-only names, a tampered module and a
+tampered pak refused, an invalid licence token refused by `mowoprotect license-verify`.
+
+## The per-build seed
+
+`MOWO_PROTECTION_SEED` keys every `MOWO_STRING` keystream, the VM plan (opcode
+permutation, handler order, dispatcher variant), the transform passes' random source
+and the staggered probe schedule, so every piece must be built with one value. A
+mismatch decodes every `MOWO_STRING` to garbage and leaves a virtualized function the
+interpreter cannot decode — and it links clean, so nothing but a build gate catches it.
+
+The seed is **64 bits**: the first eight bytes, little-endian, of
+`SHA-256("<major.minor>:<Salt>")` (`ProtectionSeed.DeriveSeed`; 2.0 derives
+`0xB710BACF233691A5`). A one-byte seed gave 256 VMs, few enough to precompute every
+one. It is keyed per engine line, not per package: it is a compile-time define of the
+SDK libraries the installed editor ships prebuilt, and a package's build id is only
+known after the compile. `mowo/seed.h` holds it as `mowo::kBuildSeed`; consumers that
+mix in 32 bits (`MOWO_STRING`, the string pass, `FEmbeddedCryptoKeys::BuildMix`) take
+`FoldSeed32` (both halves XORed; MBT's `ProtectionSeed.Fold32` / `Resolve32`), never a
+plain cast, so the high half still moves their output.
+
+The seed has **one source**: `Engine/Config/Protection.yaml` (`Salt`, `VendoredSeed`),
+resolved by `ProtectionSeed` (`MowoBuildTool.Core/Packaging/ProtectionSeed.cs`).
+`MowoProtection.Build.cs` injects `ProtectionSeed.Define(EngineRoot)`
+(`MOWO_PROTECTION_SEED=0x<16 hex>ull`) as the define of every module that depends on
+the SDK, and `ProtectionPluginBuilder` passes the same define when it compiles the pass
+plugin, so the libraries and the Windows plugin agree by construction. The plugin's
+rebuild stamp covers the SDK's `Api/` headers as well as its own sources, so a change to
+`mowo/vm.h` or `mowo/seed.h` rebuilds it.
+
+**The legacy one-byte path.** The vendored osx-arm64 plugin predates the
+64-bit seed: it was built with a one-byte seed and emits the original `mowo_vm_run`
+encoding. The derived seed's low byte is exactly the old derivation (the first digest
+byte), `VendoredSeed` records the byte that plugin baked, and the build fails unless
+the two are equal. The interpreter's legacy entry (`Run`, `mowo_vm_run`) decodes with
+`BuildLegacyPlan(LegacySeed(kBuildSeed))`, and a seed below 256 widened to 64 bits
+builds exactly the plan it built before, so their bytecode keeps decoding. Their string
+obfuscation emits its own decoder and needs nothing from the runtime. Covered by
+`ProtectionSeedTests` and `VmPolymorphismTests` (the legacy encoding of seed 0xA5 is
+pinned byte for byte); the proof row decodes a `MOWO_STRING` through the built plugin.
+
+**Per-release procedure.** Bump `Salt`, compute `seed = DeriveSeed(<new version>, Salt)`;
+the tree's own libraries and plugin take it automatically. Rebuild the two vendored
+LLVM pass plugins with its low byte (`Scripts/build-plugin.sh`, `MOWOPROT_SEED=<low byte>`)
+and set `VendoredSeed=<low byte>`. `MowoProtect`'s own actions (`watermark`, `protect`,
+`pack-code`) do not consume the seed.
+
+## Engine library signing
+
+Code signing for the engine's own libraries: before a distribution build uses
+an engine DLL, it checks that the file is the one Mowo Games shipped. The
+behaviour is plain and visible; nothing is hidden, delayed or corrupted, and no
+user data is touched.
+
+**What is signed.** At the end of every build of a distribution folder (release
+and profile linked modular, and the installed editor `dev-installed`;
+`ModuleSigningKey.IsDistributionFolder`) and of every `mbt package` /
+`mbt package-editor`, mbt records the SHA-256 of each engine image in
+`MowoEngine.modules` and writes `MowoEngine.modules.sig` beside it: a
+statement (`MowoEngine.modules.sig 1`, then one `file<TAB>sha256` line per
+engine module library) and its hybrid signature (`ModuleManifestSignature`: Ed25519, ML-DSA-65 and SLH-DSA-192s, checked against the pinned fingerprint).
+Executables are not in it (a package renames and stamps its host); the running
+executable is MowoProtection's integrity slot.
+
+**What is checked** (`Core/ModuleIntegrity.h`, compiled in when Core is built
+with `MOWO_VERIFY_ENGINE_MODULES` — the same rule, set in `Core.Build.cs`; debug
+and dev builds have no check at all, and monolithic players have no libraries
+to check):
+
+| When | What | On failure |
+|---|---|---|
+| Core's static initialisation (`RunBuildManifestGate`, before the build-id gate) | every engine library of the executable's folder that is already mapped — the executable's imports, which it cannot run without | `ShowStartupError("Mowo Engine", …)` (stderr, plus a message box when there is no console) and exit code `FModuleIntegrity::kDamagedExitCode` (65); no crash dialog |
+| `FModuleManager::LoadModuleFromPath`, before the image is mapped | the engine library and the engine libraries it imports that are not mapped yet, through the held handle | the module is not loaded; `[ModuleManager] refusing …` on stderr, the reinstall message as an error in the log from `Engine::LoadFeatureModules` / `FFeatureManager`, and once per process a notice that features are turned off; everything else keeps running |
+
+An "engine library" is one the statement lists or `MowoEngine.modules` marks as
+an engine module (`"Engine"`, else a `MowoEngine` run-time name). Game modules,
+project and third-party Features and anything outside the executable's folder
+are never checked or blocked. A missing or invalid signature fails every engine
+library, Core first, so a folder without one does not start.
+
+The message is always `Mowo Engine file '<name>' is damaged or was modified.
+Please reinstall or repair Mowo Engine.` (`FEngineIntegrity::DamagedFileMessage`),
+followed in the log by what did not match (both hashes, or why the signature
+did not verify). Each failure also sets a bit of `FEngineIntegrity::Status()`
+(`kModuleSignature`, `kModuleImage`); a release game reads it as the session-integrity
+signal (`IsSessionModified`).
+
+**Cost.** The startup check hashes the mapped engine libraries (about 60 MB for
+a release player) with FSha256, which uses the CPU's SHA extensions where it has
+them; the release player logs `[ModuleIntegrity] N engine libraries verified (X
+MB) in Y ms`. Libraries loaded later are hashed when they load.
+
+**Keys.**
+
+- Fingerprint: `Engine/Config/ModuleSigning.yaml` holds `Suite=1` and
+  `SigningKeyFingerprint=`, the BLAKE2b-256 of the engine's hybrid public key
+  (Ed25519, ML-DSA-65 and SLH-DSA-192s). The full public key is not committed,
+  and a legacy `PublicKey=` line is refused. Core compiles the fingerprint in
+  through `ModuleSigningKey.gen.h`
+  (`Output/Intermediate/Generated/<Config>/MowoEngine.Core/ModuleSigning/`).
+- Private key: the machine's signing key store
+  (`%LOCALAPPDATA%\MowoEngine\SigningKeys\<fingerprint>.key`) or the
+  `MOWO_MODULE_SIGNING_PRIVATE_KEY` secret (a `mowo-sk1` key line). It never
+  enters the repository.
+- `mbt crypto module-key generate` makes a pair (writes the fingerprint to the
+  config file, the private key to the store), `show` prints the fingerprint and where the
+  private key was found, `import --file <key>` puts a private key into the store.
+- Without the private key, `mbt package` of a distribution build fails;
+  `--unsigned-modules` packages anyway for local testing, and that player does
+  not start (it reports `MowoEngine.modules.sig` as damaged). A game packaged
+  from an installed build ships the statement the installed folder came with.
+
+**Tests.** CoreTests `module-integrity-test` (signed statement accepted, edited
+statement and bad signature refused, a flipped byte refused unmapped with the
+status bit and the message, an unlisted module loaded untouched, nothing checked
+without the policy; SHA-256 vectors through the SHA-extension path). The test
+points the policy at its own folder and key with `FModuleIntegrity::SetTestPolicy`,
+which a build that verifies its own files ignores. xUnit
+`ModuleManifestSignatureTests` covers the mbt half. End to end: the
+`release-launch-modular` package with one byte of an engine DLL changed.
+
+## Vendor-side license signing (not in-engine)
+
+Vendor keys are held offline on the signing machine, never shipped. Issue
+a token with the MowoProtect CLI:
+
+```bash
+./Output/Win64/Dev/MowoProtect license-keygen
+# → prints a 32-byte Ed25519 public key (embed in the game that verifies it) + 64-byte secret (store offline)
+
+./Output/Win64/Dev/MowoProtect license-sign \
+    <secret-hex> <productId> <customerId> <expiryUnix>
+# → prints a hex-encoded token
+```
+
+## Smoke tests
+
+Two layers:
+
+1. **In-process doctest** —
+   `Tests/MowoProtectionIntegrationTests/`, 32 rows tagged `mowoprotection`
+   (`smoke` on runtime, license and the sentinel row; `bench` on `vm/overhead`): the SDK's runtime,
+   license, Sha256, signing, code-section, pack, import, string and VM tests, a fuzz row for the
+   code-section parser and VM verifier, the `MowoProtect` tool rows (watermark, integrity, pack CLI,
+   Capstone `postlink-list` and `re-metrics`) and the sentinel row
+   (`string/sentinel-absent-from-image`: a `MOWO_STRING` literal is absent from the test image in
+   plaintext and UTF-16, also in `-c dev`). Rows that rewrite a binary run on a copy of the test exe
+   named `mowoprot_<name>` beside it (so its DLLs resolve; `MOWO_IGNORE_BUILD_ID=1`), removed at exit,
+   never on the running image. The two `llvm` rows compile fixtures through the built plugin and `ReportSkipped` with a reason when no clang-cl or plugin is present. `mbt test --filter mowoprotection/` runs it.
+2. **Build-side smoke** —
+   `Tools/MowoProtect/Scripts/smoke.ps1` (and `.sh`).
+   Drives a built target through the three deterministic checks the
+   integration contract calls out:
+   - stamp + verify round-trip, flip a byte, confirm MISMATCH
+   - sentinel `MOWO_STRING` literal is absent from the stripped binary
+   - watermark readback via `mowoprotect watermark --get`
+
+Run against a built target:
+
+```powershell
+./Tools/MowoProtect/Scripts/smoke.ps1 -Target MowoGame -Config dev
+```
+
+## Known blocker: ScrubHeaders
+
+`ScrubHeaders()` (called at startup of MowoEditor and MowoGame) zeroes the main
+image's `MZ` and `PE` magic in memory. Windows reads the main image's PE header
+for every later `CreateThread` (default stack reserve/commit), so after the
+scrub every thread creation fails with `ERROR_BAD_EXE_FORMAT` (193) and
+`std::thread` throws `resource_unavailable_try_again` — scrubbing either magic
+alone does the same. The editor dies on its splash thread and the player's
+cook / run on its first worker. Until the SDK ships a variant that leaves the
+loader-read fields intact (or the call moves behind every thread the process
+will ever create), the call cannot stay in a host that starts threads.
+
+`ScrubHeaders()` now also implements the POSIX scrubs: the four `e_ident` magic
+bytes on ELF and the 4-byte `mach_header` magic on Mach-O
+(macOS). Only the format magic is zeroed — program headers, load commands
+and section tables are left intact, since `dl_iterate_phdr`, TLS setup and
+unwinding reach them through loader-cached pointers, not by re-finding the
+magic — so the dynamic loader and dladdr symbolication keep working. The ELF
+path reads the page's original protection from `/proc/self/maps` and restores it
+exactly. On Mach-O the magic sits in the code-signed `__TEXT` segment, whose
+pages the kernel re-validates against the signature on fault; a signed image's
+pages may not be modified, so `ScrubHeaders()` queries `csops(CS_OPS_STATUS)`
+and refuses (returns `false`) when the image is signed — which every shipped
+Apple binary is, so in practice the Mach-O scrub runs only on an ad-hoc unsigned
+dev build. Which bytes each format scrubs is pure logic in `mowo/scrubheaders.h`,
+unit-tested on hand-built headers (`CodeSectionTests.cpp`); the live memory
+mutation still needs a macOS run to confirm. The Windows thread-safety
+blocker above is unchanged, so the hosts still keep the call off there.
+
+## Upstream asks
+
+Things the engine needs from the SDK, carried here so a vendoring pass picks
+them up.
+
+- **A non-foldable `MOWO_STRING` decode (patched locally, carried on the
+  copy of the header).** Upstream `DecodedString` (in `mowo/string.h`) has a
+  `constexpr` constructor that XORs a `constexpr` obfuscated source. At `-O2`
+  the whole decode constant-folds, so the optimiser evaluates the XOR at
+  compile time and stores the *decoded* plaintext in `.rodata` — the
+  obfuscation is defeated in exactly the optimised builds that ship. It was
+  confirmed with a one-TU repro (`clang-cl -O2`: a path literal appeared
+  contiguously in the object; `-O0`: it did not) and it is why string literals leaked
+  from an optimised build despite the TU going through the Feature.
+  The fix on the imported copy drops `constexpr` from the constructor and reads
+  the obfuscated bytes through a `const volatile` pointer, which the compiler
+  may not fold or assume the value of, so the keystream XOR runs at load/use
+  and only the obfuscated bytes reach the binary (per-site salt and
+  wipe-on-destruction unchanged). The SDK repo needs the same change; until it
+  ships, a vendoring refresh must re-apply it (also noted in the ThirdParty
+  README).
+
+- **A thread-safe `ScrubHeaders`.** Windows `CreateThread` reads
+  `IMAGE_OPTIONAL_HEADER.SizeOfStackReserve` / `SizeOfStackCommit` from the
+  in-memory PE header on *every* call, so zeroing `MZ` / `PE\0\0` is
+  unrecoverable: the next thread creation fails with `ERROR_BAD_EXE_FORMAT`
+  (193). The engine keeps the call **off** (7eba89fb7). Any SDK "safe scrub"
+  that leaves the loader-read fields intact needs tests for thread creation,
+  exception unwinding (the function/unwind tables), resource loading, Control
+  Flow Guard, minidump capture (the dump needs a valid header too) and the PE
+  debug directory (symbolication) before the engine turns it back on.
+
+
+## Periodic integrity re-check
+
+Startup verifies the engine libraries (`FModuleIntegrity::CheckMappedImages`)
+and the exe's own code section (`mowo::runtime::VerifyIntegrity`, primed into the
+cached `IntegrityToken`) exactly once. A tamper that lands *after* startup — an
+engine DLL swapped on disk once it was already mapped, or the running code
+section patched — would otherwise go unseen until the next launch, because the
+integrity token is computed once and cached.
+
+`FIntegrityMonitor` (`Core/IntegrityMonitor.h`) closes that window in the
+**release game host** only; the editor and Project Launcher do not run it.
+A low-priority background thread, every ~4 minutes with ±90 s of jitter, re-runs
+both checks and records any failure in `FEngineIntegrity`:
+
+- `CheckMappedImages()` re-hashes each already-mapped engine library against the
+  signed manifest with the same 1 MB streaming reads the startup check uses, and
+  already marks `kModuleImage` itself.
+- `VerifyIntegrity()` re-hashes the running image's own on-disk code section; a
+  definite mismatch is recorded as the `FEngineIntegrity::kRuntimeCodeSection`
+  bit (the cached token never moves after startup, so the monitor is what
+  surfaces a mid-session code-section tamper). Core cannot link the protection
+  runtime, so `MowoGame` installs this check with `SetCodeSectionCheck`.
+
+It takes no action of its own and changes no user data or results: it only feeds
+`FEngineIntegrity`, which a game reads as `IsSessionModified()` and the join
+report carries. The thread runs below normal priority and waits on a condition
+variable, so it costs nothing between checks and never hitches a frame.
+Scheduling and the failure feed are decoupled from the thread through
+`Tick(now)` and swappable clock/random/check/report hooks; ProgramsTests
+`integrity-monitor-test` drives them with an injected clock and verifies the
+jitter band, that a clean check reports nothing, and that a failing check feeds
+its bits to the sink.
+
+## Protection for games built with the engine (Layers 2–4)
+
+Everything above protects the editor and the engine's own binaries. The layers
+below protect a game a user makes, its multiplayer, and give the user a control
+to opt in. Protection is a release/profile concern throughout; nothing here
+changes a debug/dev build, and no check ever alters gameplay or user data.
+
+### Layer 2.1 — the content key in a release game exe
+
+`mbt package` writes the project's content key into the host as two random
+shares XORed with a fixed per-byte mask (`FEmbeddedCryptoKeys::Mask`) **and** a
+per-build mix (`FEmbeddedCryptoKeys::BuildMix`, derived from
+`MOWO_PROTECTION_SEED` folded to 32 bits, `BuildSeed32`), so two builds of the same project obfuscate the same
+key to different bytes and the fixed mask alone no longer reconstructs it. The
+seed is the single-sourced `ProtectionSeed` value; `EmbeddedCryptoBlock` (MBT)
+and `FEmbeddedCryptoKeys` (Filesystem, which now takes the seed as a private
+define) compute the identical `BuildMix`, pinned on both sides by
+`project-crypto-settings-test` and `TheEmbeddedBlockRoundTripsAndPinsItsMask`.
+
+The player reassembles the key in `MowoGame.cpp`'s
+`RegisterEmbeddedCryptoKeysProtected` — `MOWO_PROTECT_HEAVY`, `noinline`, and in
+the `.mowot` section under pack-code — reading the block, XORing the shares with
+`Mask ^ BuildMix`, handing the key to `FMpfKeyRing`, and `mowo::runtime::SecureWipe`-ing
+every decoded copy and the block scratch. The XOR runs in the packed crown jewel
+(decrypted only at load), and the decoded key never outlives the registration.
+x64 RIP-relative code keeps `.mowot` free of base relocations, which pack-code
+requires. Evidence: `embedded-crypto-reassembly-test` proves the key and every
+16-byte window of it are absent from the block and that the reassembled copy is
+wiped; `packaged-encrypted-boot-test` proves the full absence end to end on a
+real package and that encrypted paks still mount.
+
+### Layer 2.2 — game-exe integrity: periodic monitor + a game-readable status
+
+`FIntegrityMonitor` lives in **Core** (`Core/IntegrityMonitor.h`) so a release
+game host can run it. `MowoGame` installs the code-section check
+(`VerifyIntegrity`) that Core cannot link and starts the monitor for a real game
+run in release/profile, below normal priority, stopping it before shutdown. It
+only records into `FEngineIntegrity`; it never acts.
+
+The status is game-readable: `FEngineIntegrity::IsSessionModified()` (Core, so
+all game code reaches it) is true once any integrity reason is recorded, and the
+host folds the startup `IntegrityToken` into it. A title reads it to flag a
+session to its own server or telemetry; it changes no gameplay. Clean on any
+build without the protection runtime.
+
+### Layer 3 — multiplayer: integrity in the join report (cold path only)
+
+The client appends `FEngineIntegrity::Status()` as a trailing `u32` on the
+`kJoinRequest` packet (`ClientSendJoinRequest`), backward-compatible with an
+older server that ignores the tail. The authoritative server reads it, stores it
+on `FNetPlayer::integrityBits`, and `ServerNotePlayerIntegrity` logs a non-zero
+value and fires the game-facing `SetOnPlayerIntegrity` hook (default: log only).
+It is set before `OnPlayerJoined` so an existing join handler sees it, and it is
+**never** folded into rollback checksums or any gameplay value, so a false
+positive cannot desync an honest player. Only the cold join/rejoin/held-admit
+sites touch it. `net-rejoin-test` drives a client reporting a modified engine and
+asserts the server records the bits and fires the hook once.
+
+### Layer 4 — opt-in protection for users' games
+
+- **Project settings.** `FProjectProtectionSettings`
+  (`Config/DefaultProtection.yaml`, off by default) is the model the editor's
+  **Project Settings › Protection** page writes and MBT reads. The page is a real
+  control (`FProtectionSettingsPage`, auto-applying,
+  warning that a protected build is harder to debug); `settings-test` covers its
+  persistence. The engine C++ model and MBT's `ProtectionSettings` mirror the
+  same section and keys.
+- **MBT reads it.** `BuildOrchestrator` calls
+  `ProtectionSettings.ApplyToProjectTarget` right after instantiating a project's
+  Game target and before module rules, so the project's
+  `Config/DefaultProtection.yaml` drives `bEnableMowoProtection`, the watermark and
+  `bEnableMowoPackCode` — the last of which `MowoGame.Build.cs` reads at link time
+  for `/ENTRY:MowoPackedEntry`. The project's file is authoritative: a project
+  that did not opt in ships unprotected. `ConfigStager.IsProtectionLayer`
+  keeps `DefaultProtection.yaml` out of the staged package, and
+  `ProtectionSettings.AnnotatedSourcesFor` gives a game module's rules the sources
+  to pass to `AddMowoProtectionPlugin`.
+
+### Layer 2.3 — online tokens in the game runtime
+
+The game-runtime online path carries no plaintext endpoint or client secret to
+wrap: Steam and Discord app and client ids come from project settings
+(`platform.steamAppId`, `params.discordApplicationId`). Nothing in the shipped game exposes a client secret in
+the clear, so Layer 2.3 adds no new wrapping.
+
+## Future work
+
+- **MOWO_INTEGRITY_FOLD placements.** Candidate sites (one line each, from a
+  crown-jewel sweep):
+  - `Game/Impl/Rollback/RollbackWorld.cpp:60` — `ChecksumWith` (uint64 — net desync surface)
+  - `ECS/Impl/World.cpp:54` — `CreateSlotLocked`
+  - `Game/Impl/Actor_skel.cpp:729` — `MWorld::GetFrameNumber`
+  - `Game/Impl/Gameplay/StatusEffects.cpp:10,44,52` — Apply/Remove/StackCount
+  - `Game/Impl/AbilitySystemComponent.cpp:207` — `ApplyEffect`
+  - `Game/Impl/AnimationSystem.cpp:1773` — `HydrateAssets`
+  - `Networking/Impl/NetSession.cpp:669` — `MintRejoinToken`
+  - `D3D12RHI/Impl/D3D12RHIModule.cpp:294,298` — pipeline library hit/miss counters
+  Pick 20–30 across unrelated modules so a single-site patch cannot
+  neutralise them.
+- **Crown-jewel section tagging.** The player packs `GuardedMainImpl` and the
+  content-key reassembly only. Widen the set with more reloc-free functions — any
+  addition must keep `.mowot` free of base relocations
+  (`llvm-readobj --coff-basereloc`).
+- **macOS Feature + libs.** Build on a Mac, drop into `Lib/Mac/` and
+  `Binaries/ThirdParty/MowoProtection/osx-arm64/`.
+- **Signing + notarization.** Out of scope here; wire into `CodeSigner.cs`
+  so the order is watermark → protect → pack-code → sign.

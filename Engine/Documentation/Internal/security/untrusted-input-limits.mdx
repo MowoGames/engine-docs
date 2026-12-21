@@ -1,0 +1,60 @@
+---
+title: Untrusted input limits
+description: Where the engine confines data-driven paths, bounds container tables, keeps HTTP transfers on https, and what operators provision.
+verifiedAt: d6595b8426
+sources:
+  - Tools/MowoBuildTool/src/MowoBuildTool/Commands/FuzzCommand.cs
+  - Engine/Modules/Filesystem/Include/NativeFileSystem.h
+  - Engine/Modules/Filesystem/Source/NativeFileSystem.cpp
+  - Engine/Modules/Filesystem/Source/IoStoreReader.cpp
+  - Engine/Modules/Filesystem/Include/IoStoreFormat.h
+  - Engine/Modules/Http/Include/HttpClient.h
+  - Engine/Modules/Core/Source/IConsoleManager.cpp
+  - Engine/Modules/AssetSystem/Source/ProjectManager.cpp
+---
+
+Data reaches the engine from places the player did not write: scenes, sidecars, mods, packs, a host's replicated strings. These are the limits that stand between that data and the machine.
+
+## Absolute paths in the VFS
+
+A scene, sidecar or mod can name an absolute path, and the virtual file system used to hand any of them to the disk in every build, UNC shares and write modes included. A UNC path leaks the player's NTLM credentials to a share the attacker runs, and a write mode turns a crafted string into a file overwrite. `NativeFileSystem` now enforces three rules:
+
+- In every build a UNC or device path (`\host\share`, `\?\`, `//host`) and an absolute path containing `..` are refused.
+- In a release player (the build where cheats are off) an absolute path must lie under the mount root that owns the file system, or under an allowed root. The per-product app-data tree is always allowed; a game adds more with `NativeFileSystem::AddAllowedAbsoluteRoot(path, writable)`. Writes need a writable root, or the owning mount root when the mount is not read-only. Paths are compared after symlink resolution, case-insensitively on Windows.
+- Editor and dev builds keep the old behaviour. `NativeFileSystem::SetAbsolutePathRestriction` flips it for tests.
+
+The rows are in `hostile-vfs-absolute-path-test`.
+
+## Container tables
+
+`FIoStoreReader` reads a table of contents whose counts and sizes are 64-bit fields. Every sum is now bounded by the body size before it is formed, a block offset is compared as `Offset > CasSize - StoredSize` so a value near 2^64 cannot wrap under the check, a chunk may declare at most `IOSTORE_MAX_CHUNK_SIZE` (4 GiB) and no more bytes than its blocks hold, and `ReadChunkAll` returns false instead of throwing when the allocation fails. `hostile-iostore-toc-test` covers each.
+
+## Image, FBX and fuzz limits
+
+`FImageLimits` (`AssetFormats/ImageLimits.h`) refuses an image whose header declares more than 16384 pixels on a side or 128 megapixels, or whose file is over 2 GiB (stb_image takes an `int` size), by reading the header with `stbi_info_from_memory` before any decode allocates; the texture cooker and `FImageDecode` both call it. The FBX importer passes ufbx allocator limits (2 GiB and 64 M allocations each for the result and temporary arenas). `parser-fuzz-corpus-test` feeds mutations of seeds through the YAML and `.mbd` document readers, the ini config reader, image decode, the IoStore table of contents and MPF archives and passes when the process survives; `ParserFuzzTargets.cpp` is the libFuzzer entry point for the same readers (built by hand with `MOWO_LIBFUZZER`, there is no `mbt fuzz` target yet). glTF and the audio decoders have no limits set here.
+
+## Fuzzing the readers
+
+`mbt fuzz` runs every corpus fuzz row (the ones whose name contains `fuzz-corpus`): each takes a small seed generated in the test, mutates it (bit flips, byte overwrites, truncation, runs of `0xFF` and `0x00`, duplicated spans) and feeds the result to the real reader. The verdict is that the process survives and, for the importers, the audio decoders and the save loader, that no single call runs past five seconds, which is how a hang or an allocation the size of a lie shows up without a sanitizer. The rows are `parser-fuzz-corpus-test` (YAML and `.mbd` documents, ini, image import, IoStore table of contents, MPF), `import-fuzz-corpus-test` (glTF, GLB, OBJ, FBX, WAV, OGG, MP3, FLAC) and `savegame-fuzz-corpus-test` (a real slot file, mutated and loaded). They run inside `mbt test` with a fixed generator, so a run is reproducible.
+
+```
+mbt fuzz                           # the corpus rows, fixed seed
+mbt fuzz --iterations 200000 --seed 7   # a soak run that explores new inputs
+mbt fuzz --asan                    # the same rows under AddressSanitizer
+```
+
+`structured-fuzz-corpus-test` adds structure-aware rows: a valid minimal binary FBX, Ogawa archive and Opus payload are built in the test, and the fields a parser trusts (record end offsets, property counts and lengths, group and data offsets, the Opus table and packet offsets) are overwritten with boundary values (`FuzzMutateFields`), while USDA is mutated one number or bracket at a time (`FuzzMutateText`). A 60000-iteration soak of these rows found nothing.
+
+`--iterations` and `--seed` reach the rows as `MOWO_FUZZ_ITERATIONS` and `MOWO_FUZZ_SEED` (`TestKit/FuzzMutator.h`). A crashing input is minimised by hand into a seed of the matching row, together with a row that asserts the reader refuses it. The libFuzzer entry point in `ParserFuzzTargets.cpp` shares the mutator's seeds for the readers it covers; it is built by hand with `-fsanitize=fuzzer,address`. `mbt fuzz` does not build it: libFuzzer needs coverage instrumentation in the code under test, and the engine modules are not built with `-fsanitize-coverage`, so a harness linked against them would guide itself only by the harness code. The corpus rows plus `--asan` are what `mbt fuzz` runs.
+
+## HTTP traffic
+
+`HttpTransferOptions::httpsOnly` makes a transfer refuse any first URL that is not `https` (loopback `http` excepted) and any redirect that is not `https`; `HttpClient::IsSecureOrLoopbackUrl` is the shared check. `HttpClient::Request` (the JSON calls) never follows a redirect from `https` to plain `http`, and the client shares curl connections, DNS and TLS sessions across requests.
+
+## User ids
+
+`FServerAuthSubjectToId` derives the persistent user id from the provider and subject with BLAKE2b (first 8 bytes of a hash over provider, a NUL and subject), not FNV-1a. The old form was unkeyed and read `a:b` + `c` the same as `a` + `b:c`. Nothing outside the session's own bookkeeping stored the old values, so there is no migration; any game that persisted these ids itself must re-key them.
+
+## Security cvars
+
+`EConsoleVariableFlags::SecurityPolicy` marks cvars that decide who a session trusts or what content runs (`mods.RequireSigned`, `mods.TrustedOnly`, `mods.TrustedKeys`, `mpf.Verify`, `liveops.ConfigUrl`). Wherever cheats are off a release player refuses them from the console, the command line and the MCP bridge. Code and the project config still set them. The user's `Engine.yaml` is held to the same lock: `IConsoleManager::ApplyConfig` skips a `ReadOnly`, `Cheat` or `SecurityPolicy` cvar from an untrusted config, and `ProjectManager::ApplyConfigTierFrom` first applies the shipped project files (the config hierarchy and the project `Engine` config) as trusted, so a project can still set a locked cvar while a pasted line in the user file cannot. A locked cvar not yet registered when the config applies is remembered and replayed at registration without that check. A session-only write (such as a governor lowering a scalability value) is kept out of that replay table, so it is never replayed when the owning module registers later.

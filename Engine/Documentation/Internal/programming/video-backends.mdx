@@ -1,0 +1,46 @@
+---
+title: Video backends
+description: How FPlatformVideo decodes and encodes through Media Foundation and AVFoundation, and how FMediaPlayer picks it or pl_mpeg.
+order: 10
+sources:
+  - Engine/Modules/Platform/Include/PlatformVideo.h
+  - Engine/Modules/Platform/Source/Posix/PosixVideo.cpp
+  - Engine/Modules/Platform/Source/Posix/PosixVideoBackends.h
+  - Engine/Modules/Platform/Source/Posix/PosixVideoSpool.h
+  - Engine/Modules/Platform/Source/Apple/AppleVideo.mm
+  - Engine/Modules/Platform/Platform.Build.cs
+  - Engine/Modules/AssetSystem/Source/MediaPlayer.cpp
+  - Engine/Modules/SequencerEditor/Source/SequencerMovieRender.cpp
+verifiedAt: d6595b8426
+---
+
+`FMediaPlayer` opens a clip two ways. The engine's own decoder, pl_mpeg, reads MPEG-1 program streams on every platform. Everything else (MP4 with H.264, HEVC, VP9, AV1) goes through `FPlatformVideo`, the PAL seam that borrows the OS media stack instead of shipping a codec library.
+
+| Host | Backend | File |
+| --- | --- | --- |
+| Windows | Media Foundation | `Impl/Windows/WindowsVideo.cpp` |
+| macOS | AVFoundation + VideoToolbox | `Impl/Apple/AppleVideo.mm` |
+
+`FPlatformVideo::GetBackendName()` says which one is live (`none` when the host has no backend or the library is not installed).
+
+## Selection
+
+Capability decides first: a backend that cannot load reports `IsAvailable() == false` and `CreateDecoder()` returns null, so `FMediaPlayer` stays on pl_mpeg. The console variable `media.Backend` then overrides it: `auto` (default) tries the OS stack for anything that is not MPEG-1 and falls back to pl_mpeg; `software` never calls the OS stack; `native` fails the open instead of falling back. `media.HardwareDecode` (default 1) feeds `SetHardwareDecodeAllowed`. Both apply to clips opened afterwards.
+
+## How each decoder meets the seam
+
+The interface takes bytes (`OpenMemory`) and hands back top-down RGBA8 frames and interleaved float PCM. AVFoundation opens by URL, so `FPosixVideoSpool` writes the bytes to a temp file with a sniffed extension (AVFoundation picks its container reader partly from it) and deletes it with the decoder.
+
+**AVFoundation.** One `AVAssetReader` per stream so an unread audio output never stalls video. Video asks for 32BGRA pixel buffers (the reader does not offer RGBA) and swizzles on the CPU; audio asks for 32-bit float interleaved PCM, mixed down to two channels at most. A seek cancels both readers and restarts them at a `timeRange`; frames before the target (the reader may start at the previous keyframe) are dropped, as in the Windows decoder. The first frame is decoded during `OpenMemory` so `GetInfo().Width/Height` are the real pixel size. Hardware decode is VideoToolbox's decision: `HardwareDecode` reports `VTIsHardwareDecodeSupported` for the codec, and `media.HardwareDecode 0` has no effect. The path is CPU texture upload; a Metal-texture path (`AVPlayerItemVideoOutput` with an IOSurface-backed pixel buffer) would save the BGRA swizzle and one copy but needs a way for the seam to hand out GPU textures, which it does not have. Rotated clips (a non-identity `preferredTransform`) are not corrected.
+
+**Encoding.** macOS encodes through `AVAssetWriter`: an H.264 video input fed 32BGRA pixel buffers from the adaptor's pool (RGBA swizzled on the CPU), and, when audio is asked for, an AAC input fed 32-bit float interleaved PCM (192 kbps stereo, 128 kbps mono). Frames are stamped from their index as a rational of the frame rate, audio from the samples written before. The inputs are non-realtime, so the writer interleaves the tracks and holds one input back while the other is behind; each append waits for its input to be ready (up to 10 s, or until the writer fails). `Finish` pads the audio track with silence to the video's length, marks both inputs finished and blocks on `finishWritingWithCompletionHandler`. A feature that writes MP4 asks `IsEncoderAvailable()`, never `IsAvailable()`, which only promises decode. The Sequencer's movie render (`SequencerMovieRender.cpp`) is that feature: its `Images + MP4` format opens the encoder at the render's rational frame rate with the mixed audio, fails the job with a message when the OS H.264 encoder refuses the size or a frame, and is refused up front with "choose AVI or an image sequence" on a host without an encoder.
+
+## Build wiring
+
+`Impl/` folders are selected per platform by MBT: `Apple/` and `Mac/` compile on macOS only. `Posix/PosixVideo.cpp` holds the shared switch and calls `AppleVideoCreateDecoder` / `AppleVideoCreateEncoder` (declared in `PosixVideoBackends.h`, which defines `MOWO_POSIX_VIDEO_AVFOUNDATION`). `.mm` files compile with ARC. The macOS link line gains AVFoundation, CoreMedia, CoreVideo and VideoToolbox.
+
+## Testing
+
+`platform-video-backend-test` (RuntimeTests) checks the backend name, that garbage and empty buffers are refused and that the hardware switch sticks; it skips where no backend loads. `platform-video-fixture-test` decodes the clip named by `MOWO_PLATFORM_VIDEO_FIXTURE` (320x240, 30 fps, about one second, optional AAC): size, rate, duration, frame count, rising timestamps, RGBA packing, seek to 0.5 s, seek back to 0, audio rate, length and non-silence, and no audio when it is not requested. It skips without the variable.
+
+On macOS `platform-video-test` (RendererTests) and `media-player-test` encode their own clip and decode it back, so the round trip needs no fixture; `platform-video-fixture-test` still takes any 320x240 30 fps MP4 through `MOWO_PLATFORM_VIDEO_FIXTURE`.

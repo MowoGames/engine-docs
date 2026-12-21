@@ -1,0 +1,126 @@
+---
+title: Replication internals
+sidebarTitle: Replication internals
+description: How ReplicationManager builds spawns, snapshots and state streams, spends the byte budget, polices client RPCs and hands movement to FCharacterNetDriver.
+order: 31
+sources:
+  - Engine/Modules/Networking/Include/ReplicationManager.h
+  - Engine/Modules/Networking/Source/ReplicationManager.cpp
+  - Engine/Modules/Networking/Include/CharacterNetDriver.h
+  - Engine/Modules/Networking/Source/CharacterNetDriver.cpp
+  - Engine/Modules/Networking/Include/FNetSession.h
+  - Engine/Modules/Networking/Include/NetSessionTypes.h
+  - Engine/Modules/Networking/Source/NetSession.cpp
+  - Engine/Modules/Networking/Source/NetSessionLobby.cpp
+  - Engine/Modules/Networking/Include/ReplicatedComponentRegistry.h
+  - Engine/Modules/Networking/Source/ReplicatedComponentRegistry.cpp
+  - Engine/Modules/Networking/Include/NetPawnHost.h
+  - Engine/Modules/Game/Source/ComponentReplication.cpp
+  - Engine/Modules/Game/Source/NetSessionPawnHost.cpp
+  - Engine/Modules/Game/Source/Actor_skel.cpp
+verifiedAt: 5885006903
+---
+
+This page is for engine developers changing the Networking module. The user-facing view is in the multiplayer guides ([Bandwidth and relevancy](/docs/multiplayer/bandwidth-and-relevancy/), [Network debugging](/docs/multiplayer/network-debugging/)); this one explains why the code is shaped as it is.
+
+## Who owns what
+
+| Piece | Job |
+|---|---|
+| `ReplicationManager` (an ECS `System`, owned by the World) | Everything per object: network ids, spawn and destroy, the two snapshot streams, relevancy, the byte budget, RPC policing, ack-driven baselines |
+| `FNetSession` | The session state machine above it: lobby, join handshake, player pawns, the numbers that size the budgets |
+| `FCharacterNetDriver` | Character movement over the wire: client prediction, the server's per-move queue, correction |
+| `FNetBlobChannel`, `FSpatialStreamServer`, `FNetFastArray` | Large RPC payloads, keyed delta streams, per-item lists; the manager owns one of each and routes to them |
+
+The manager sits below Game, so it cannot reach a Scene or an actor. Everything it needs from above is a hook the higher layer installs: ghost spawn, destroy and release (`SetGhostProvider`), the session pump (`SetSessionPump`), the RPC receiver, the peer-auth predicate. The session pump ticks the session before replication so a pawn spawned for a joining player has its NetworkId before this tick builds spawns and snapshots.
+
+### Hook slots cross a DLL boundary
+
+A slot is `TReplicationSlot`: a plain function pointer, an opaque context and a release hook, all addresses in the installer's image. A `std::function` member used to be created by the installer and destroyed by the manager in another image, with another allocator. With addresses on record, `FModuleManager` can say which module owns a slot, so a module unload drops only that module's slots (`OwnedBy`, `Abandon`) rather than wiping every slot on every manager. Session teardown calls `ClearGameCallbacks`, which does run the release hooks. The RPC policy is data, not code, and is cleared separately (`ClearClientRpcPolicy`). Use `MakeSlotContext` so the holder is allocated in the caller's image.
+
+The RPC receiver slot has one owner. `SetRpcReceiver` refuses to displace an occupied slot and names the owner; `TakeRpcReceiver` is the engine-level claim `FNetSession` uses, because the session owns RPC routing once it runs. A second subscriber uses `AddRpcObserver`.
+
+## Two streams, two reliabilities
+
+Replication is reflection-driven. `PropertyReplicator` diffs the `MREPLICATED` fields of each component and ships only what changed; `FReplicatedComponentRegistry` lists every reflected component with such fields.
+
+### Actor components ride the same slots
+
+`MCLASS(Replicated)` actor components are object types in the same registry, appended after the ECS types and ordered by class hash, so both peers agree on the slot index. Each gets a synthesized `TypeDescriptor` over its `MPROPERTY(Replicated)` rows (component id `0x80000000 | index`, no default constructor), so the delta, condition and stream-split code is the ECS code. The registry rebuilds when `MClassRegistry::Revision` moves and only logs when the schema hash changed; the class hash is part of the schema hash.
+
+The manager cannot see an actor, so Game installs `SetReplicatedObjectProvider`: given an entity (and the actor when the caller has it) it visits the actor's components. On the host `CollectComponents` asks it after the ECS loop; the first component of each class is the one sent. On a client an object delta is written into the live component found the same way, and each `ReplicatedUsing` notify whose field changed runs once after the whole delta landed (it compares before and after per wire field). A client never creates an actor component from the wire.
+
+State that arrives before the client's actor is bound stays in the entity's shadow with a per-property `received` mask; `RegisterReplicatedActor` replays only the received fields (`ApplyReplicatedObjectState`), so an owner-only or not-yet-sent field keeps its prefab value instead of being zeroed.
+
+Component `Server` functions travel inside the owning actor's RPC: the blob is `[0xC0][class hash][occurrence][codec args]` on the actor's owner-only named RPC, and Game's receiver (`ComponentReplication::TryInvoke`) finds the component by class and occurrence before the Visual Scripting decoder sees the blob. A Visual Scripting class hosted by `MVisualScriptHostComponent` (a component class, or a class on a native actor parent) has no backing class with `MulticastVisualScriptVars`, so its Replicated variables ride the same head with marker `0xC1` and an `FVisualScriptVarSync` blob; the receiver checks by hand that it came from the server, the check the codec makes for a Multicast.
+
+`Actor_skel.cpp` also holds the actor-side hooks a replicated actor meets around a restart. `MWorld::DispatchBeginPlay` records the level as loaded for `MLevelResetSubsystem::CaptureLoadedState` on the transition into play only (a repeated call must not re-record a level that has been played) and calls `NoteBeginPlayFinished` afterwards; an actor's destruction tells the subsystem while its entity is still whole, because a level actor's tree is what a Restart rebuilds it from. `AActor::OnLevelReset` forwards to every component over a copy of the list, since a hook may add or remove a component. `SetActorHiddenInGame` goes through `FActorRenderVisibility`, which also reaches components other modules own (the 2D sprite components register a hook). A scene component saved on a component its actor builds in `BeginPlay` (a weapon on a character's hand) stays attachment-pending until `ResolveSavedAttachment` runs after `BeginPlay`, and logs why when the parent is missing.
+
+Notifies of an object component's first state run with `IsApplyingInitialObjectState()` true: the replay on `RegisterReplicatedActor`, and the first live delta into a component the shadow had not fed before (`FComponentShadow::appliedTo`). Event counters (Health's hit serial, the Damage Dealer's attack serial, Game Rules' restart serial) skip it. They used to prime on their first notify, which swallowed a client's first real event when it joined before any: an unchanged zero never notifies.
+
+`EnsureNetworkObject` gives an actor with a replicated component (or a Visual Scripting class with a Replicated variable) a `NetworkObjectComponent` from `MWorld::DispatchBeginPlay`, and `INetPawnHost::PrepareReplicatedActors` sweeps the bound world when a session starts, joins or completes travel. The side comes from the world's own manager (`SideOf`): a playback manager is a client, the session's manager is what the session is, anything else is not networked. A client adds one only to level-placed actors (`Scene::IsEntityPlacedInLevel`), with `placedGuid` set to the entity id the scene's uuid restores, so the server's spawn adopts it; a runtime-spawned actor on a client is never networked by the client.
+
+`AActor::GetNetMode`, `GetLocalRole` and `GetRemoteRole` read the actor's world manager first: a playback world is a client whose ghosts are simulated proxies, and a world whose manager is not the session's is standalone. They used to read only `FNetSession`, so in a hosting process every ghost in a replay world answered `HasAuthority`. The Visual Scripting net mode follows the same answer.
+
+### Player pawns from prefabs
+
+`FGameplayFramework::SpawnPrefab` records the prefab on the actor (`AActor::SetSpawnPrefabPath`). The Game pawn host writes it into the pawn's `NetworkObjectComponent::prefabPath`, and `ServerSpawnPawnFor` only fills in `playerPawnPrefab` when that is empty; it used to overwrite it, so a prefab pawn reached clients as a bare entity. The client ghost provider resolves the path through `FGameplayFramework::ResolvePrefab` before the asset manager, the same way the host resolved it. On a client, `FNetSession::Tick` asks `INetPawnHost::PossessLocalPawn` every tick until the local player's pawn NetworkId maps to a ghost whose actor exists; the host hands it to the local player controller and destroys the controller's previous, un-networked pawn. `HostSession(MWorld*)` binds the actor world before the host's own pawn spawns, so that pawn goes through the game mode as well.
+
+- **Continuous fields** ride the unreliable Snapshot (`BuildSnapshotInto`). Each entry is network id, component slot, delta length and the delta, against a per-object baseline; the first send includes every field. A dropped snapshot self-heals because the next one carries the newer value.
+- **Discrete fields** (health, ammo, state enums, `netState`) ride the reliable StateSnapshot (`BuildStateSnapshotInto`), so a dropped packet never strands a client on a stale value. A component with both kinds appears in both.
+
+The server ticks at a fixed rate (`kDefaultServerTickHz` 30) that is independent of the snapshot rate (`kDefaultSnapshotHz` 20). The tick number keys the lag-compensation history: history is counted in ticks so it means the same wall time whatever the snapshot rate.
+
+### What is skipped without diffing
+
+`ScheduleNetUpdates` runs once per snapshot tick before any peer's snapshot is built. An object that is dormant, or not due at its `netUpdateFrequency`, is skipped by every continuous path that tick. Its Spawn still reaches a client that becomes interested and its discrete state still ships on change. `FlushNetDormancy` sends one update without waking the object. The push model (`netPushModel`, `MarkNetDirty`) skips an object whose change serial equals the one at which each path last saw it converge. `FNetStatePoller` encodes an object once however many peers read it. The counters (`GetNetUpdateSkips`, `GetNetPushSkips`, `GetContinuousDiffCount`, `GetSharedEncodeCount`) exist so a benchmark can prove a clean object costs nothing.
+
+## Relevancy, priority and the byte budget
+
+With `net.relevancy` on (the default), the server keeps one state per peer and a client receives only the objects relevant to it: its own pawn, always-relevant objects, and distance-culled objects inside `netCullDistance` of its viewer. Entering relevancy sends a Spawn with the full pose and clears that client's baseline so its first snapshot entry is a full field set; leaving sends a Destroy and drops the baseline. Distance-culled objects live in an XZ grid (`net.relevancy_cell_size`, 0 follows the cull distance) so a viewer tests its own cell plus an always-tested list instead of every object. The cull distance resolves as: the object's own field, the per-prefab table (`SetClassCullDistance`), then `net.cull_distance` (100).
+
+Per tick a client gets at most `net.max_updates_per_tick` entries (64) and `net.max_snapshot_bytes` bytes (1200), ordered by `netPriority` times staleness, with an owner boost (`net.OwnerPriorityBoost`, 4) and a view-cone boost (`net.ViewConePriorityBoost`, 2 inside `net.ViewConeDegrees`, 60). Priority times staleness alone can still starve a low-priority object behind a 100x neighbour, so anything older than `net.starvation_ticks` (32) jumps ahead of the priority order altogether.
+
+On top of that, a per-peer one-second token bucket (`net.peer_byte_budget`, default 6000 B/s) is charged for every byte the server sends: spawns, destroys, reliable state and snapshots. Reliable traffic is charged but never dropped; it crowds the unreliable sweep out for that tick, which is the right behaviour for a burst of spawns. Voice relayed to a peer shares the bucket, up to `net.voice_budget_share` (0.5).
+
+`FNetSession` sizes the bucket from the lobby: `peerByteBudgetPerSecond` is 6000 and `hostUplinkBytesPerSecond` is 30000 in `FNetSessionSettings`, and `ResolvePeerByteBudget` takes the lower of the per-client figure and the uplink divided by `maxPlayers - 1` (at least 1 byte), then `NetSession.cpp` hands the result to `SetPeerByteBudgetPerSecond`. Keep the formula in that one function and test it in `NetBudgetTests`.
+
+The stream tap (`kStreamTapPeerId`, `StartStreamTap`) is a virtual peer that gets what a connected client would without a connection: a recorder installs one on the host. It sees every object, is exempt from the per-tick caps so a checkpoint arrives whole, and receives multicast RPCs but not unicast ones, because those are often private to one player.
+
+### Ack-driven baselines and the stalled peer
+
+A peer's per-object baseline advances only when the packet carrying the new state is acknowledged, so a dropped snapshot is re-sent next tick. The ack is per packet, not cumulative: `ReplicationAckBody` carries the newest applied id and a 64-bit window (`FNetPacketNotify`, the counterpart of UE's `FNetPacketNotify`), and `ServerApplyAck` promotes a pending state only when its packet's bit is set. A pending state whose packet the window leaves out was lost; it is cleared (`GetPeerNakedStates` counts them) and the push-model clean serial reset, so the next sweep diffs the live value against the acked baseline and sends the latest value, the way `FRepChangedHistory` does for a nak. The client drops a snapshot older than one it applied (`staleSnapshots`) and leaves it out of the window; an id the server never sent is ignored. `NetAckNakTests` drives all of it over a seeded lossy, reordering channel. That resend is unbounded for a peer that has gone away, so after `net.max_unacked_sends` (64) silent packets the peer is marked ack-stalled and the sweep stops for it; one empty-header probe goes out every `net.ack_probe_interval` (16) ticks. Recovery forces a full resync rather than promoting pending baselines, because acks are cumulative: an ack for the probe would otherwise confirm every packet lost during the stall and leave the server diffing against state the peer never received.
+
+## Policing client input and RPCs
+
+Client to server is default-deny. `ServerHandleClientRpc` runs the checks in order: the peer is registered, the method may travel client to server at all (a `Client` or `Multicast` method never can, even under a widened grant), the policy is not `Denied`, the peer has a token in its rate bucket, and for `OwnerOnly` the object exists and the peer owns it. The policy is per `(componentId, methodIndex)` pair (`AllowClientRpc` with `Denied`, `OwnerOnly` or `AnyClient`); the old component-wide grant is kept as an explicit, logged convenience and a per-method entry beats it. `InstallAnnotatedRpcPolicies` runs from `Initialize`: a `Server` method is allowed as `OwnerOnly`, and `Client` and `Multicast` methods stay client-denied. Server to client is not policed, because the server is the trust root.
+
+Three buckets bound a peer: `net.rpc_rate_limit` (32 per second, packets), `net.rpc_rate_limit_high` (200, for methods registered `HighRate`, which also default to the unreliable channel) and `net.input_rate_limit` (120). Packet counts say nothing about packet size, so `net.peer_in_byte_budget` (8192 B/s) is charged on the server before a packet is decoded, because decoding is the cost. `FProtocolStats` and `FRpcSecurityStats` count each rejection reason.
+
+Every packet header carries the protocol version and a schema id; `HandleIncomingPacket` refuses a mismatch and counts it. A spectator is a real connection with a read-only role: its acks and spatial-interest traffic are honoured and everything else is dropped and counted.
+
+## Large payloads
+
+An RPC above `GetRpcBlobThreshold` goes through `FNetBlobChannel`: chunked (`net.BlobChunkBytes`, 1024), windowed (`net.BlobWindowChunks`, 32), compressed with zstd (`net.BlobZstdLevel`, 3; kept only when it shrinks by 5 percent) and rate limited (`net.BlobBytesPerSecond`, 32768). The limits that bound memory are `net.MaxBlobBytes` (4 MiB host to client), `net.MaxClientBlobBytes` (256 KiB client to host, refused before any memory is reserved) and `net.BlobMaxQueuedBytes` (16 MiB queued per peer). The chunk plus 40 bytes of header must fit under the transport MTU: a fragmented chunk resends whole when one fragment is lost.
+
+## Character movement
+
+`FCharacterNetDriver` follows the UE character-movement shape. The client records a move per send, predicts it, and sends it with the moves the server has not acknowledged. The server queues each player's moves and steps the pawn once per move, in order, with that move's own time, through the same code the frame runs (`CharacterMovementSystem::StepMovement` and `PhysicsSystem::StepCharacter`). A move longer than the time budget the server's clock has covered waits, so a client cannot run its pawn faster than the server's time passes. After each step the server keeps the pose in `poseAfter`; a client pose that matches is retired with a good-move ack, one that does not triggers a correction. The client rewinds to the server's pose with its movement state (velocity, mode, timers), replays the unacknowledged moves and hides the jump with a decaying `m_smoothOffset`.
+
+Details that cost bugs:
+
+- **Moves combine** (`CanCombineMoves`, `ClientSubmitMove`) to save bandwidth, and axes are quantized (`QuantizeMove`) on both sides so the replay equals the server's step.
+- **Moving bases.** A pawn standing on a platform is compared in the base's frame (`FBaseOfFn`, `FBaseWorldFn`), so a turning platform keeps the offset constant.
+- **Rebased origins.** Predicted positions are local-frame values; `TrackWorldOrigin` moves them with a scene rebase, or a reconcile would compare against a position a whole grid cell away and correct the pawn across the world.
+- **Root motion** rides as a montage id and playhead on the move; the server samples the span from where its own sampling stands, so no stretch is sampled twice or skipped.
+- **Remote characters** coast along their replicated velocity for at most `net.ExtrapolationSeconds` (0.2) when snapshots stall.
+
+## Testing
+
+The manager is built to be driven headlessly: `BuildSnapshotInto`, `ServerRelevancyStep`, `ServerBroadcastSnapshot`, `ServerApplyAck` and `SetPacketSink` need no socket or clock. NetTests holds the cases (`NetBudgetTests`, `NetSessionTests`, `NetComponentReplicationTests` for actor components, `NetPrefabPawnTests` for prefab pawns); add a headless case before a live one.
+
+## Related
+
+- [Client prediction review](/docs/programming/client-prediction-review/)
+- [Net spatial stream](/docs/programming/net-spatial-stream/)
+- [Transport and encryption](/docs/multiplayer/transport-and-encryption/)

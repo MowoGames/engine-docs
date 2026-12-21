@@ -1,0 +1,58 @@
+---
+title: File format policy
+description: How a game file format is versioned, migrated, merged and verified, and the checklist for changing one.
+order: 20
+sources:
+  - Engine/Modules/Core/Include/AssetFormatVersions.h
+  - Engine/Modules/Core/Include/AssetVerify.h
+  - Engine/Modules/Serialization/Include/FArchive.h
+  - Engine/Modules/AssetSystem/Include/ExternalActorFiles.h
+  - Engine/Modules/AssetSystem/Include/AssetResave.h
+  - Engine/Modules/Project/Include/GitDriverConfig.h
+  - Engine/Modules/Game/Include/ActorSerializer.h
+  - Engine/Modules/Game/Include/MDataAsset.h
+  - Engine/Features/Replay/Include/ReplayFormat.h
+  - Tools/MowoBuildTool/src/MowoBuildTool.Tests/Utils/AssetFormatVersionsParityTests.cs
+  - Tools/MowoBuildTool/src/MowoBuildTool.Tests/Utils/GitDriverSetupTests.cs
+verifiedAt: 0ff6884be0
+---
+
+This page is the checklist behind the user-facing [Asset formats](/docs/content-pipeline/asset-formats/) guide. It exists so a format change is the same few steps wherever it happens.
+
+## One list of versions
+
+`Core/AssetFormatVersions.h` names, for every text asset type and for the binary formats with a header version, the version the engine writes and the source file and constant that own it. `AssetFormatVersionsParityTests` (xUnit) reads the table, opens each named source and fails when the number differs, when a type is not a row of the file-type table, and when a `k...SchemaVersion` constant exists in the engine without a row. Bumping a format is therefore: change the loader, change the row.
+
+`mbt asset verify` and `mbt asset resave` judge a file by this table alone; they never need a loader to know a file is out of date. A text package mirrors its payload `schema_version` into the summary `Versions["schema"]` (`FAssetPackageTypes::WrapDocument`, `FExternalActorFiles::Split`), so a registry read sees it without a payload parse.
+
+## Policies per kind of file
+
+| Kind | Policy |
+|---|---|
+| Text asset | Additive. The loader migrates older documents in place and refuses to save over a newer one (`CheckDataSchemaVersion`, `FContentVersionStamp`). |
+| Actor class | `FActorSerializer::RegisterClassVersion(class, version, migrate)` stamps `_version` on the Actor node above 1. Register a version only when the shape changes incompatibly (a rename, a split, a changed unit): registering one stamps every actor of the class and an older build then refuses to save the level. A new field needs no version. |
+| Object data asset | `FDataAssetStore::RegisterClassVersion`, the same contract on the `Object` node. |
+| Binary container | A magic, then a version; a reader accepts 1 up to its ceiling and gates newer blocks on `version >= N`. `.replay` follows it: `FReplayCodec::IsReadableVersion`, `VersionRefusal`. |
+| Built data (`.gi`, `.navmesh`, `.lightmap`, `.sectors`) | Category `BuiltData`: derived, regenerated, never locked, never merged. |
+| Level thumbnail (`.thumb`) | Committed beside the level as binary in Git LFS (not lockable, since the editor rewrites it when the level changes); never cooked. Its header carries a hash of the level's text and actor files, so a checkout never makes it look stale. |
+
+A migration test follows the pattern in `ActorEnumSerializationTests`: register a version and a migration for a probe class, load a node stamped one version lower and assert the migrated field, then load one stamped one higher and assert the newer-content refusal. `DataAssetPackageTests` does the same for data assets.
+
+## Corruption is not silent
+
+`FArchive` has a sticky error flag. A read past the end, a string length or vector count larger than the bytes left, or a subclass that cannot satisfy a read sets it, and the destination is zeroed. A loader checks `IsError()` once at the end instead of after every field. `FDataPackage::Read` verifies the CRC32 stored for each bulk chunk, and `mbt asset verify` reports a truncated or damaged file with its path.
+
+## One file per actor
+
+- `sort` is a fractional base-36 key (`AssignSortKeys`). A new actor takes a key between its neighbours' existing keys; an existing key is kept. Eight-digit decimal keys are the old layout: they are read as written, and a save replaces them.
+- The `.scene` carries the world settings, their references and the `Versions` mirror only. The registry adds the actors' imports while it indexes a World package (`AppendActorImports`), so edges are derived data and two authors never edit one list.
+- An actor summary holds `name`, `class`, `origin`, `datalayers`, `sort` and its own imports. `FExternalActorFiles::GetActorDescriptors` reads them; `AssembleDataLayer` returns each member's layers from the same pass.
+- `Save(..., report, dryRun)` reports the files it would write or remove, which is what `mbt asset resave --report-only` prints for a level.
+
+## Cooked levels
+
+Levels, actor files and the streaming manifest cook to `.mbd` like the other text types. `FDataPackage::Read` and the streaming manifest parse sniff the encoding, and `FAssetPackageIndex::IsPackageContent` tells a cooked World package from a cooked plain scene by parsing far enough to see the summary. Cooked cell packages (per-cell streaming payloads) stay out of scope. The cook packs a level's actor files (and so its data layers') into one actor pack, `<map dir>/__ExternalActors__/<map stem>` plus the actor-pack extension (`FExternalActorFiles::ActorPackPath`): an `ACTP` header, a version, a count, then per file its name relative to the actor folder and its byte size, and the bytes in the same order, little-endian. A packaged level reads it with one read instead of one per actor, and where it exists the loose files are not consulted. The MBT cook writes the same layout (`ActorPackBuilder.cs`); `BuildActorPack` is the engine-side writer tests and tools use.
+
+## Source control
+
+`FGitDriverConfig` and `GitDriverSetup` (MBT) write the same six keys; `GitDriverSetupTests` compares them. The editor calls `FGitDriverConfig::EnsureForProject` from `ProjectManager::RefreshGitAttributes`, only for a project whose repository carries the generated attributes block, only into the repository's local config, and not at all while a registered `mbt` still exists on disk (worktrees of one repository share the config, and rewriting the path would make them undo each other).

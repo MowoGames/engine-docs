@@ -1,0 +1,72 @@
+---
+title: Startup pipeline internals
+sidebarTitle: Startup pipeline
+description: The order of Engine::Initialize and StartGame, where FStartupTrace phases and milestones are recorded, and the asynchronous join points.
+order: 11
+sources:
+  - Engine/Modules/Logging/Include/StartupTrace.h
+  - Engine/Modules/RHI/Include/GpuProbeCache.h
+  - Engine/Modules/Logging/Source/StartupTrace.cpp
+  - Engine/Modules/EngineLoop/Source/Engine.cpp
+  - Engine/Modules/GameHost/Source/MGameEngine.cpp
+  - Engine/Modules/RHI/Source/GpuProbeCache.cpp
+  - Engine/Modules/GameHost/Source/FSplashLayout.cpp
+  - Engine/Modules/Core/Include/FModuleManager.h
+  - Engine/Modules/Core/Source/FModuleManager.cpp
+  - Engine/Modules/Project/Source/FeatureManager.cpp
+  - Engine/Modules/Core/Source/IConsoleManager.cpp
+verifiedAt: 1ce1188f20
+---
+
+## Order in Engine::Initialize
+
+1. Logging, command line, cvars, config. Before the config is applied, `ApplyProjectStartupSwitches` reads the `startup.*` lines of the project's `Config/Engine.yaml` tier (`FConfigHierarchy::LoadProjectEngineConfig`, `IConsoleManager::ApplyConfigWithPrefix`), because that tier joins GlobalConfig only in `LoadProject` and the switches decide the order below.
+2. Memory manager, then the job system (`Starting job system`) for every host, headless too: the workers exist before the window and the device.
+3. SDL video, window creation (`Creating window`, `Window created`). The host's progress callback reads the OS queue from here (`MGameEngine::PumpStartupFrame`).
+4. Physics (Jolt) in line; audio and networking are deferred (`startup.DeferSubsystems`); audio asserts the main thread, so it cannot run on a worker.
+5. VFS and the shader archives, on the main thread: the device reads `Shaders/`, and `OnRendererBackendAttempt` swaps the per-backend shader pak (`MountShaderPakFor`) before each fallback attempt `Renderer::Init` makes.
+6. With `startup.ParallelBoot` (needs `startup.EarlyDevice` and a job system that is not inline) two `FBootTrack`s start on workers: `Engine paks` (`MountEnginePaks`, the `EngineContent.mpf` fallback, the native `Content` overlay) and `Feature DLLs (mapped ahead)` (below). Otherwise the content mounts run here on the main thread.
+7. `bringUpDevice` on the main thread (span `Graphics device`): the upscaler search path, `Renderer::Init`, crash tags, telemetry. It runs here when `startup.EarlyDevice` is 1, otherwise after the world is initialized.
+8. `Join: engine paks`, then the window icon retry through the VFS. The join comes before the next `report`, which presents the first frame, because the loading screen's pictures are engine-pak boot files.
+9. `initDeferredSubsystems`: the first `report` after the device pumps the splash frame, then audio and networking initialize.
+10. `Join: feature DLLs`, then feature modules and engine Features (`LoadFeatureModules`, `LoadModulesForPhase(PreDefault)`, `LoadEngineFeatures`); `DiscardPreMappedModules` unmaps what no load took. Then the project manager, input, scene manager, world.
+11. Input devices, `OnPostEngineInit`, `FStartupTrace::EngineInitialized`, which logs the boot timeline.
+
+`MGameEngine::StartGame` then mounts the game, loads the project (from the cooked archive in a package, with no folder scan) and the start level, and prewarms pipelines per `startup.PsoPrewarmMode`. Mode 2 starts `FPsoCache::Prewarm` on a worker and `JoinPsoPrewarm` waits for it after `WarmLazyPipelines`.
+
+## Parallel boot
+
+`FBootTrack` (Engine.cpp) submits one job with its own counter; the job wraps a `MOWO_PROFILE_SCOPE` of the track's name (a Trace marker on the worker), logs an exception instead of losing it, and records an `FStartupTrace` span with thread `worker`. `Join` waits on the counter under a `Join: <track>` profiler scope and records a `main` span for the wait, so a join that blocks shows its length; the destructor joins, so an early return cannot leave a job writing into a dead stack.
+
+The feature track maps DLL images only. `PlanBootModuleBinaries` (main thread, before the job starts) lists what the loads will take: every engine feature module when `FFeatureModules::LoadsAllFeatureModules`, and `FFeatureManager::PlanModuleBinaries(Default)`, the not yet loaded, built modules of live features up to that phase. `PreMapBootModules` skips any image that imports a device-tier module (RHI, a backend, Renderer, SceneRenderer, DebugDraw), followed through its imports up to eight levels, or whose imports cannot be read: such a DLL's static initializers may reach the device, so its own load maps it after the device exists. The rest go to `FModuleManager::PreMapModule`, which runs the load gates (manifest, integrity, signature, API version) and maps the image without calling `InitializeModule` and without registering it as loaded. `LoadModuleFromPath` on the main thread finds the pre-mapped entry for the same binary and only initializes it and applies the active config, so initialization keeps the load order. A shadow-copied (hot-reloadable) game module is never pre-mapped.
+
+Where a module binary is found: `FModuleManager::ProjectBinaryDirFor` names the project's folder under `Build/Binaries/<platform>/<host folder>` (where `mbt` links game modules; the lookup used to read the pre-`Build` `Binaries` and never found them), and a modular macOS package, which keeps its modules in the `.app`'s `Contents/Frameworks` rather than beside the executable, is searched through `FPlatform::Paths().BundleFrameworksDir()` after the executable's own folder. Platforms with no bundle return an empty string there.
+
+## Splash layout
+
+`FSplashLayout` (GameHost) turns a `.ui` Game Splash into CPU rectangles in design space. `MGameEngine::BuildLayoutSplash` rasterizes the static ones into one image of at most 1280 pixels wide, and each ProgressBar fill is a scaled 1x1 blit at `m_startupProgress` (set from the init-progress callback). Text uses a built-in 5x7 bitmap font (`FSplashLayout::DrawText`); `{Game}` is substituted at build time and `{Phase}` (from `FStartupTrace::CurrentPhase`) re-rasterizes only that text box when the phase changes. Pictures and buttons are skipped and logged. `FGameHostBootstrap::SplashIsLayout` picks the path by extension; MBT stages `GameSplash.ui`.
+
+## Loading screen
+
+`MGameEngine::PumpStartupFrame` draws the configurable default (`FLoadingScreen.h`: `FLoadingScreenSettings` from `LoadingScreen`, `BuildDefaultLoadingLayout`) through the same `FSplashLayout` blit path as a .ui splash, or calls the registered `ILoadingScreenDrawer`. The engine's init-progress label becomes the phase line; the pipeline prewarm reports "Compiling shaders N / M" (and "Compiling shaders" while total is 0). `SetStartupProgress` clamps every update monotonic within one presentation, so a prewarm whose total grows as another scope registers never moves the bar backwards; `FormatShaderPhase` never prints `0 / 0`. A phase change bypasses the 100 ms present throttle so a report followed by a long blocking step still paints its label and logs one `LoadingScreen` phase line. `LoadingScreen` log lines (shown, phase changes, closed) are what `packaged-early-loading-screen`, judged from the monolithic release launch, reads. The settings are read straight from the project's `Config/Engine.yaml` hierarchy (`FLoadingScreenSettings::FromProjectConfigDir`) at the first device frame, because the project config tier joins GlobalConfig only in `LoadProject`, later; a package's `Config.mpf` is extracted before that read and its two pictures ride in the engine pak as `LoadingBackground.<ext>` / `LoadingLogo.<ext>` (`LoadingScreenImages`), or are read from the project folder loose. The layout adds `FSplashPicture` entries (background, logo) that `FillLoadingPictures` decodes; tips rotate through a `{Tip}` text by `LoadingTipAt`; the fade-out (`FadeOutLoadingScreen`) re-rasterizes at eight brightness steps because the blit path cannot blend. The editor's Loading Screen page previews with the same `BuildDefaultLoadingLayout` and `ComposeLoadingFrame`.
+
+`StartPsoPrewarm`/`PrewarmAsync`/`WaitForPrewarm` report the total at the start of each prewarm callback and count completions by delta (`PsoCache.cpp`); the prewarm aggregate resets when a batch starts from idle. `FStartupTrace::ReportProgress` lets `FeatureManager` and `Engine::LoadFeatureModules` report each module load to the host's loading screen without closing the trace phase. `CreateSceneRenderer` installs `ISceneRenderer::SetInitProgressCallback`; `SceneRenderer::ReportInitStage` names each build stage and `CreateInitPipeline`/`CreateInitComputePipeline` repaint after every synchronous pipeline creation, so `SceneRenderer::Initialize` and `WarmLazyPipelines` pump the loading screen at 0.96-0.98 before `DrainStartSceneMaterialPipelines` fills 0.985-0.995. The asset manager and registry are built by `CreateRuntimeAssetManager` before `LoadStartScene`, which reads and parses the start scene on a worker through `RunOffThreadPresenting` and pumps loading frames; `PreloadMeshAssets` moves the startup bar through its 0.70-0.76 slot and a post-startup level load through the whole bar. The editor splash clamps `SetProgress`/`Step` monotonic in both platform implementations; its cold-registry and source-import progress callbacks get separate 0.66-0.90 and 0.90-0.96 ranges so the import does not reset the percentage.
+
+## Play-in-Editor start
+
+Each phase of a Play start is a `PIE.Start.*` profiler zone, and the first runtime tick logs one `[pie] start breakdown` line (duplicate, swap-in with its world-replaced, hydrate, BeginPlay, game mode and view parts, first tick) so a first-PIE hitch has a number to compare.
+
+## Trace API
+
+- `Enter(phase)` closes the previous phase; a closed phase longer than `startup.PhaseBudgetMs` counts as a breach and logs a `WARNING` line.
+- `Milestone(name)` stamps a named point once (`window shown`, `first pixel`, `interactive`). `first pixel` and `interactive` are checked against their own budgets. The host records `window shown` and `first pixel` in `PumpStartupFrame`; `Engine::Run` records `interactive` through `MarkFirstFrame`.
+- `RecordSpan(name, thread, startMs, endMs)` records work that ran beside the phases (thread-safe; ignored once the trace has finished), with `NowMs()` as the clock. `EngineInitialized` logs `FormatBootTimeline(Spans())`: `boot timeline: 'Graphics device' a-b ms [main], 'Engine paks' a-b ms [worker], ...` in start order.
+- `FormatTimeline` builds the one-line summary logged at the end (`EngineInitialized` for hosts that stop there, `MarkFirstFrame` for the player). `Timeline()` returns the same for the current run.
+
+## GPU probe cache
+
+`FGpuProbeCache` is a tab-separated file in `AppDataPath::GetCacheDir()`. The key is `vendor:device:api|driver`; `Store` removes every entry with the same part before the bar, so only the newest driver's answer survives. Only successes are stored. The D3D12 adapter loop uses it to skip the throwaway `D3D12CreateDevice`.
+
+## Tests
+
+`splash-layout-test` (RuntimeTests) covers the layout, raster and bar regions. `startup-budget-test` (CoreTests) covers the timeline text, the phase and first-pixel budgets, milestone stamping and the probe cache invalidation. `boot-timeline-test` (CoreTests) covers spans from another thread, the boot timeline line and the prefix pass that reads `startup.*` alone. `module-premap-test` (RuntimeTests) pre-maps a feature DLL on a worker, checks it is neither loaded nor initialized, discards it, then pre-maps it again and lets the load finish it.

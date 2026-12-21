@@ -1,0 +1,49 @@
+---
+title: DLSS Frame Generation bring-up
+sidebarTitle: DLSS-G bring-up
+description: DLSS Frame Generation through Streamline on D3D12 and Vulkan, the foreground-window trap that hid it, and how to confirm it on another GPU.
+order: 33
+sources:
+  - Engine/Modules/D3D12RHI/Source/D3D12Streamline.cpp
+  - Engine/Modules/VulkanRHI/Source/VulkanStreamline.cpp
+  - Engine/Modules/RHI/Source/FrameGeneration.cpp
+  - Engine/Modules/RHI/Include/StreamlineLogFilter.h
+verifiedAt: d6595b8426
+---
+
+DLSS-G needs an RTX 40-series (Ada) or newer GPU. It was first observed producing generated frames on an RTX 5070 (driver 621.40, Streamline 2.14.16, NGX 310.9.16, up to 6x on this GPU): the row `upscaler-gpu-resolve` presented 59 frames for 30 rendered on Vulkan and 50 for 30 on D3D12 with the 2x request. Before that every run presented one frame per rendered frame with no error.
+
+## The trap
+
+Streamline's present hook declines to interpolate unless the window it resolved from the swapchain is the operating system's foreground window (`DLSS-G disabled: window not focused` at verbose log level). SDL's focus flag is not that test, so a window the engine believed focused was still refused, and another application taking the foreground mid-run (one frame in thirty was lost to a stray process) halves the measurement. The row now takes the foreground with `FPlatformWindowTracking::TakeForeground` and again on any frame that lost it, and skips only when it measured fewer than 1.5x presents and the foreground was not ours at the end.
+
+## What reports why generation is off
+
+- `DLSSGState::status` is polled with the present count; a nonzero status while DLSS-G is requested logs `[Streamline] DLSS-G is not generating frames, status 0x..: <reason>` once per change (resolution too low, Reflex not active, unsupported HDR format, invalid common constants, `GetCurrentBackBufferIndex` never called).
+- Streamline's log level used to be off, which hid every message it printed. Its warnings and errors now reach the engine log; `MOWO_STREAMLINE_VERBOSE=1` adds the info stream, including the `shouldInterpolate` verdict. Two warnings the SDK prints whatever the engine does are forwarded at info instead (`RHI/StreamlineLogFilter.h`): the reminder that `slDLSSGGetState` must be synchronised with the present thread, printed on every run, and `createKernel` reporting the motion-vector kernel DLSS and DLSS-G both create as already created. On Vulkan three more are info: `sl.common` asking for the `BeginCommandBuffer`, `CmdBindPipeline` and `CmdBindDescriptorSets` hooks it tracks bind state with (the engine turns that tracking off and rebinds after every evaluate). Streamline also relays the validation layer: a report naming one of its own `nv.sl.*` objects, such as the DLSS-G pacer's `fake-swapchain-buffer` layout error on every Vulkan run with the present hooks live, is logged at info, while the engine's messenger already keeps it out of the validation error count. A relayed report about an engine object stays an error. `streamline-log-filter-test` covers the split.
+- `FrameGeneration` logs `presenting through DLSS-G, 2x requested, 6x max on this GPU` when the path comes up and `present path down` when it goes.
+- Streamline is only brought up for an NVIDIA adapter: the vendor runtimes are queried from device creation and the editor holds its reveal for the answer, so on another vendor's GPU the Streamline probe is skipped and `frame-gen backends:` reports `DLSS-G=0`.
+- FSR and DLSS get a GPU-written exposure texture, so their history no longer pumps with eye adaptation.
+- Cinematic bars: the interpolator gets the valid part of the depth and motion vectors (`FrameGenRenderActiveRegion`), so it does not warp the picture into the bars. A frame with no reactive mask tags null rather than keeping last frame's mask.
+
+## Confirm on another GPU
+
+Run from the repository root with the window not covered by another application and nothing else taking the foreground:
+
+```bash
+./mbt.cmd build -t RendererTests -c debug
+./mbt.cmd test --target RendererTests --filter upscaler-gpu-resolve
+```
+
+The D3D12, Vulkan and D3D11 rows run; on a GPU older than Ada `frame-gen backends:` reports `DLSS-G=0` and the block runs through FSR3 instead. For a hand run with Streamline's full log:
+
+```bash
+cd Output/Win64/Debug
+MOWO_STREAMLINE_VERBOSE=1 ./RendererTests.exe -tc=upscaler-gpu-resolve --rhi=d3d12
+```
+
+Pass means `frame-gen: 30 rendered frames -> N presents` with N at least 45 and both frame-generation checks PASS. If the row skips for the foreground, read `the foreground left this window on K of 30 frames (last taken by process P)` to find what stole it.
+
+## Still unverified
+
+Multi-frame generation above 2x and Dynamic MFG (the row requests 2x), DLSS-G under scRGB HDR, and the Vulkan path with a second window are written but not measured.

@@ -1,0 +1,68 @@
+---
+title: Spatial stream and rebase-aware replication
+description: "How FSpatialStream, the compressed blob lane and absolute-position replication work, their wire formats, accounting rules, NetTests rows and what is not done."
+order: 7
+sources:
+  - Engine/Modules/Networking/Include/SpatialStream.h
+  - Engine/Modules/Networking/Include/NetBlobChannel.h
+  - Engine/Modules/Networking/Include/ReplicationPackets.h
+  - Engine/Modules/Networking/Source/SpatialStream.cpp
+  - Engine/Modules/Networking/Source/NetBlobChannel.cpp
+  - Engine/Modules/Networking/Source/ReplicationManager.cpp
+  - Engine/Modules/Networking/Source/CharacterNetDriver.cpp
+  - Engine/Modules/Filesystem/Source/ZstdCodec.cpp
+verifiedAt: d6595b8426
+---
+
+The user-facing page is [Spatial streams and large worlds](/docs/multiplayer/spatial-streams/). This one records the decisions behind it.
+
+## Why a stream and not entities
+
+A voxel sandbox regenerates terrain from a seed, so the only state that must replicate is the edit log of each chunk. Making a chunk an entity pays for a NetworkId, relevancy, a component delta and a baseline per chunk, none of which fits a log. `FSpatialStreamServer` keeps, per key, an append-only vector of `(version, snapshot flag, payload)` and, per client and key, `acked`, `sentVersion`, `highestSent` and the bytes in flight.
+
+## Data flow
+
+`Publish` appends and marks every client dirty. `TickClient` runs, per client:
+
+1. Radius-mode interest is re-evaluated every `interestRefreshSeconds` (and at once when a new key appears). Membership uses enter/leave radii; the distance is also the send priority.
+2. Entries unacknowledged for `resendSeconds` are released from the in-flight window and `sentVersion` is reset to `acked`, which is the whole resend mechanism.
+3. The send queue (keys with `latest > max(acked, sentVersion)`, sorted by priority then key) is rebuilt only when something changed.
+4. Credit is `bytesPerSecond * dt`, capped at a quarter second or two packets. `GatherWork` collects entries nearest first until their raw size covers the credit times the running compression ratio, then packets are cut to `maxPacketBytes` on the wire. A packet that compresses to more than the cap loses trailing entries and is compressed again.
+
+An entry on the wire is `key(24) prev(4) version(4) flags(1) len(4) payload`. `prev` is the version of the preceding history entry; the client applies an entry only if `version > current` and (`snapshot` or `prev <= current`). A gap (lost earlier packet) is dropped unacknowledged, never buffered, so per key the applied versions are gap-free and increasing; the server resends from the last ack.
+
+## Accounting
+
+- The in-flight window counts **wire** bytes. Each packet's size is split over its entries by raw share and kept per key as `(version, bytes)`, so an ack releases exactly what it covers. Counting raw bytes let a well-compressed packet eat the whole window.
+- The credit may go negative by up to one packet, which guarantees an entry larger than the burst still leaves.
+- A single entry larger than `maxPacketBytes` is sent alone and flagged `bulk`; `PumpSpatial` puts those on `BulkReliable` (the transport fragments them) and everything else on `Unreliable`.
+
+## Blob lane changes
+
+`FNetBlobChunkHeader` grew to 24 bytes (compression flag and raw size, per-blob chunk size). `Queue` compresses the whole payload once with zstd and keeps the result only if it shrinks by 5%. Scheduling picks the lowest-priority-number blob that still has chunks and window room; a partly sent blob resumes later. The window and the byte cap are per peer, summed over its blobs; `SetMaxBytesPerPump` caps one `Pump` across peers and the peer order rotates so the cap does not always starve the same peer. The receiver validates the chunk size (256 to 16384), the raw size against `m_maxIncomingBytes` before reserving anything, and decodes with the declared size, so a header cannot make it allocate more than the limit.
+
+## One zstd context per thread
+
+`FZstdCodec` used `ZSTD_compress`, which creates and frees a context per call. It now keeps a thread-local `ZSTD_CCtx`/`ZSTD_DCtx`. `net-blob-compress-test` prices it: a 480-byte edit log at level 3 takes about 3.4 us with the reused context and 4.5 us with a context per call in a debug build.
+
+## Absolute positions
+
+`World` carries the accumulated origin offset (doubles). `Scene::RebaseWorldOrigin` updates it. Replication converts at three seams only:
+
+- send: `Transform.position` is `MNET_WORLD_POSITION`, which the packed codec writes as absolute int64 millimetres. `MakeWireScope()` holds the world's whole-metre origin while a transform delta is built, baselined or applied, so the origin is added on send and subtracted on receive in integers, and spawn bodies carry `positionMm` the same way;
+- receive: the ghost shadow and the interpolation buffer stay in the wire frame and `ApplyInterpolatedPoses` converts when it writes the live transform, so a rebase between ingest and apply cannot misplace a ghost;
+- `TryGetAuthoritativeTransform` converts, which is what reconciliation reads.
+
+The sum is done in integers, so a rebase that moves local and offset together leaves the wire value identical and the ack-baseline diff empty. `TrackWorldOrigin` in the replication manager and in `FCharacterNetDriver` shifts the caches that hold local positions (lag-compensation history, peer viewer positions, predicted steps, the last shown position). The driver tracks inside every entry point that stores or compares a position, so a position captured after a rebase is never shifted twice.
+
+Not covered: world-space particles and audio emitters that cache absolute positions are shifted by the scene only through their transforms; an emitter holding its own world-space cache still needs its own shift.
+
+## Rows
+
+| Row | Checks |
+|---|---|
+| `net-spatial-stream-test` | 1 server, 4 clients, 10k deltas over a link dropping 10%; interest sets, hysteresis, nearest-first late join under a budget, cache rejoin, compaction, interest change |
+| `net-blob-compress-test` | zstd ratio on voxel data, byte-exact round trips, incompressible data, MTU-sized chunks, corrupt and lying headers, context-reuse timing |
+| `net-backpressure-test` | silent peer held to its window, queue byte cap, per-tick cap with rotation, priority preemption, a silent spatial client stalling only itself |
+| `net-rebase-test` | one actor moved 20 to 80 km with the client, the host or both rebasing; spawns after a rebase; zero snapshots for a rebase alone |
+| `net-rebase-prediction-test` | an ack for a pre-rebase step does not correct the pawn |

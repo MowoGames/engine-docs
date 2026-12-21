@@ -1,0 +1,91 @@
+---
+title: Platform abstraction
+description: The Platform module is the only place OS-specific code lives. Reach processes, files, paths, threads, time and windows through FPlatform.
+order: 9
+sources:
+  - Engine/Modules/Platform/Include/PlatformAbstraction.h
+  - Engine/Modules/Platform/Include/IPlatformProcess.h
+  - Engine/Modules/Platform/Include/IPlatformPaths.h
+  - Engine/Modules/Platform/Include/IPlatformThread.h
+  - Engine/Modules/Platform/Include/IPlatformLibrary.h
+  - Engine/Modules/Platform/Include/IPlatformCrypto.h
+  - Engine/Modules/Platform/Include/IPlatformDialog.h
+  - Engine/Modules/Platform/Platform.Build.cs
+  - Engine/Modules/Platform/Include/PlatformModalLoop.h
+  - Engine/Modules/Platform/Source/PlatformModalLoop.cpp
+  - Engine/Modules/Platform/Source/PlatformModalLoopInternal.h
+  - Engine/Modules/Platform/Source/Mac/MacModalLoop.mm
+  - Engine/Modules/Platform/Source/Windows/WindowsModalLoop.cpp
+verifiedAt: d6595b8426
+---
+
+The **Platform** module (`MowoEngine.Platform`) holds every call into the operating system the engine makes: processes, dynamic libraries, well-known folders, environment variables, threads, the clock, files, sockets, dialogs and native window state. Everything above it calls these services through interfaces and never includes `windows.h` or `dlfcn.h`. Platform sits at the bottom of the module order, below Core.
+
+## FPlatform
+
+One accessor reaches every interface: <Source symbol="FPlatform" path="Engine/Modules/Platform/Include/PlatformAbstraction.h" />
+
+| Accessor | Interface | Covers |
+| --- | --- | --- |
+| `FPlatform::Process()` | `IPlatformProcess` | The executable's path, spawning and waiting on processes, opening URLs and files in the shell |
+| `FPlatform::Library()` | `IPlatformLibrary` | Loading libraries and resolving symbols; the platform's library extension |
+| `FPlatform::Paths()` | `IPlatformPaths` | Per-user config, state and cache folders, the home folder, and `BundleFrameworksDir()`: the `Contents/Frameworks` of the `.app` a packaged macOS game runs from (empty everywhere else) |
+| `FPlatform::Env()` | `IPlatformEnv` | Environment variables |
+| `FPlatform::Thread()` | `IPlatformThread` | Thread names, affinity and priority |
+| `FPlatform::Time()` | `IPlatformTime` | The monotonic clock, sleeping, calendar time |
+| `FPlatform::File()` | `IPlatformFile` | Positioned reads, memory mapping, shared streams, directory watching |
+| `FPlatform::Event()` | `IPlatformEvent` | An auto-reset wait event |
+| `FPlatform::Memory()` | `IPlatformMemory` | Physical memory and the process working set as the OS reports them |
+| `FPlatform::Crypto()` | `IPlatformCrypto` | Random bytes from the OS entropy source |
+| `FPlatform::Dialog()` | `IPlatformDialog` | Native open, save and folder dialogs |
+| `FPlatform::Socket()` | `IPlatformSocket` | Small loopback TCP and UDP sockets for tools (not game traffic) |
+| `FPlatform::Console()` | `IPlatformConsole` | Console colours and debugger output |
+| `FPlatform::Locale()` | `IPlatformLocale` | The user's preferred UI languages |
+| `FPlatform::Window()` | `IPlatformWindow` | Native window state and monitor geometry |
+| `FPlatform::AppMenu()` | `IPlatformAppMenu` | The application menu where the OS has one |
+
+```cpp wrap
+#include "PlatformAbstraction.h"
+#include "IPlatformProcess.h"
+#include "IPlatformPaths.h"
+
+#include <string>
+
+const std::string exeDir = Mowo::FPlatform::Process().ExecutableDir();
+const std::string configDir = Mowo::FPlatform::Paths().UserConfigDir();
+const std::string gameExe = Mowo::FPlatform::Process().ExecutableFileName("MowoGame");
+```
+
+`ExecutableFileName("MowoGame")` returns `MowoGame.exe` on Windows and the name unchanged elsewhere.
+
+Other headers in `Platform/` cover services that are not singletons: video decoding and encoding (`PlatformVideo.h`), asynchronous file reads (`PlatformAsyncIO.h`), shared memory between processes (`PlatformSharedMemory.h`), and the desktop services in [Platform services](/docs/programming/platform-services/). The full list is on the [Platform API page](/docs/api/platform/).
+
+## Differences the interfaces expose
+
+Where platforms genuinely differ, the interface reports it instead of pretending:
+
+- **Thread names.** `MaxThreadNameLength()` reports the platform's limit including the terminating null (64 on macOS, none on Windows), and `CanNameForeignThreads()` is false where only the calling thread can be named (macOS).
+- **Thread priority.** `SetCurrentThreadPriority` returns false when the OS refuses a raise, as POSIX does without privileges.
+- **Child processes.** `SpawnChildTiedToParent` starts a process that dies with its parent. `GetChildLifetimeCapability()` says how strong that tie is: enforced by the kernel on Windows, best effort on macOS, where a parent killed by `SIGKILL` still orphans its children. <Source path="Engine/Modules/Platform/Include/IPlatformProcess.h" />
+- **Randomness.** `GenerateRandomBytes` returns false rather than falling back to a predictable generator.
+- **Dialogs.** A cancel and an unimplemented backend both return false, so a caller's cancel path covers both.
+
+## Modal loops
+
+`FPlatformModalLoop` is a static class beside the accessors, not one of them. It reports how long the OS held the event thread in a loop of its own: an open menu, a window being resized or moved, a modal file or message dialog. <Source path="Engine/Modules/Platform/Include/PlatformModalLoop.h" />
+
+- `TotalMilliseconds()` is a running total, the loop in progress included. `Engine::Run` reads it at the start and end of each frame and takes the difference off the frame's work before it compares the frame with `t.HitchLogMs` and `t.StallLogMs`.
+- `Begin()` and `End()` mark a loop the PAL enters itself, such as a dialog. They nest, and only the outermost pair counts.
+- The first query installs the OS observers, so make it from the event thread. A Windows message hook has to sit on that thread.
+
+macOS observes the menu-tracking and live-resize notifications. A title-bar drag runs in the window server and does not block the app, so it is not counted. Windows hooks the move/size and menu-loop messages. Each dialog backend brackets its blocking call.
+
+- `SetTickCallback()` lets a host draw from inside a size or move loop that holds its event pump. Windows ticks it from a timer and from every `WM_SIZE` of the window being dragged; macOS ticks it from a run-loop timer during a live resize (not yet run on a Mac). `RunTick()` refuses a tick inside a tick, and `IsInLiveResize()` reports the loop (the Metal swapchain presents with the window's transaction while it is true). `Engine` installs the callback and forwards it to `OnModalLoopTick()`, which applies the pending swapchain resize.
+
+## The rule
+
+Code outside Platform contains no `_WIN32` or `__APPLE__` branches. Platform's own backends live in `Impl/Windows/`, `Impl/Apple/` (Darwin code), `Impl/Mac/` (AppKit and IOKit) and shared POSIX folders, and the build tool compiles only the folders for the target platform, so the backends themselves need no `#ifdef` either. <Source path="Engine/Modules/Platform/Platform.Build.cs" />
+
+The exceptions are things a function call cannot do: the export macros (`MOWO_API` in `Core/Platform.h`, and the per-module ones the build tool defines), debugger break intrinsics, and the per-OS entry point (`WinMain` or `main`). The RHI backends are the platform layer for their graphics APIs.
+
+When you need something the interfaces do not offer, add it to Platform with a backend per OS rather than branching at the call site.

@@ -1,0 +1,33 @@
+---
+title: Compiler warnings
+description: The one warning set every platform compiles with, how vendored and generated code stays out of the count, and how a build reports warnings.
+order: 12
+sources:
+  - Tools/MowoBuildTool/src/MowoBuildTool.Core/Build/ClangWarnings.cs
+  - Tools/MowoBuildTool/src/MowoBuildTool.Core/Build/BuildOrchestrator.cs
+  - Tools/MowoHeaderTool/Emit/ReflSourceEmitter.cs
+  - Engine/ThirdParty/WarningSuppressions.txt
+verifiedAt: 110ab6c8ad
+---
+
+Every platform compiles with clang's `-Wall -Wextra` (clang-cl spells it `/W4`), minus three checks the code breaks on purpose: `unused-parameter`, `missing-field-initializers` and `unused-command-line-argument`. `ClangWarnings` owns the list. Warnings are not errors yet. The aim is a debug build with `--tests` that reports none, so that `-Werror` can be switched on.
+
+## What a build reports
+
+Every compile, failed or not, has its diagnostics parsed. Each warning is printed, counted in the summary line and written to the `diagnostics` array of `--result-json`. An object that comes back from the compile cache was not compiled, so its warnings do not show. To see every warning, build cold with `MOWO_COMPILE_CACHE=0` on a clean intermediate folder.
+
+## The MSVC CRT
+
+The MSVC CRT marks standard C functions such as `getenv`, `fopen`, `sscanf` and `strncpy` deprecated in favour of its `_s` variants, which the other platforms do not have. Every Windows compile defines `_CRT_SECURE_NO_WARNINGS`, so those calls do not warn. It is a define rather than `-Wno-deprecated-declarations`, so a real deprecation, such as `std::filesystem::u8path` in C++20 or an SDK entry point, still warns.
+
+## Vendored code
+
+Code under `Engine/ThirdParty` is never edited here, and it warns by the hundred: VMA's nullability annotations, Capstone's unused tables, stb. `Engine/ThirdParty/WarningSuppressions.txt` is a clang `--warning-suppression-mappings` file. Each section is a warning group, and the `src:` glob limits it to files reported under `Engine/ThirdParty`. The glob is `*Engine?ThirdParty?*` because clang-cl reports some paths with a backslash and some with a forward slash. Warnings in our own files still print, including warnings in our code that includes a vendored header.
+
+The include paths stay ordinary `/I` paths. Making them system paths would also silence the warnings, but clang's `-MMD` leaves system headers out of the dependency file, so updating a vendored library would stop rebuilding the code that includes it.
+
+MBT passes the flag on Windows always (the pinned LLVM is 20 or newer), and elsewhere only from clang 21, the first Xcode clang that knows it; an older one rejects it as an unknown argument. It passes the flag only when the file exists. The flag changes which diagnostics print, not the object, so it is left out of the compile fingerprint, and editing the file rebuilds nothing.
+
+## Generated reflection
+
+MHT's property tables take `offsetof` of members of classes that are not standard-layout, such as an MObject with its vtable. C++ makes that conditionally supported, and clang supports it for every type MHT reflects. Every `.refl.cpp` therefore turns off `-Winvalid-offsetof` after its includes. Before that it was 801 warnings in a debug build.

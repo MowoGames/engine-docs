@@ -1,0 +1,69 @@
+---
+title: Engine install
+sidebarTitle: Engine install
+description: How the engine setup installs from its own payload - the offline EngineInstall module, chunked staging, verification, the state file and the layout.
+order: 13
+sources:
+  - Engine/Modules/EngineInstall/EngineInstall.Build.cs
+  - Engine/Modules/EngineInstall/Include/EngineRelease.h
+  - Engine/Modules/EngineInstall/Source/EngineRelease.cpp
+  - Engine/Modules/EngineInstall/Include/EngineInstallSource.h
+  - Engine/Modules/EngineInstall/Source/EngineFolderSource.cpp
+  - Engine/Modules/EngineInstall/Source/EnginePackSource.cpp
+  - Engine/Modules/EngineInstall/Include/EngineInstaller.h
+  - Engine/Modules/EngineInstall/Source/EngineInstaller.cpp
+  - Engine/Modules/EngineInstall/Include/EngineInstallVerify.h
+  - Engine/Modules/EngineInstall/Source/EngineInstallVerify.cpp
+  - Engine/Modules/EngineInstall/Include/EngineInstallUsage.h
+  - Engine/Modules/EngineInstall/Source/EngineInstallUsage.cpp
+  - Engine/Modules/EngineInstall/Include/EngineInstallLayout.h
+  - Engine/Modules/EngineInstall/Source/EngineInstallLayout.cpp
+  - Engine/Modules/MowoProjectLauncher/Source/MLauncherEngine.cpp
+  - Engine/Modules/MowoProjectLauncher/Source/LauncherEngineInstalls.cpp
+verifiedAt: 74d38eb20d
+---
+
+The user's side is [Update the engine](/docs/getting-started/updating-the-engine/). This page is how the code works. The chunk format is the one in [Chunk store](/docs/shipping/chunk-store/).
+
+## Shape
+
+Everything is in the `EngineInstall` module (Network tier, `Engine/Source/Network/EngineInstall`, namespace `Mowo`, `ENGINEINSTALL_API`), which Mowo Engine Setup installs through and the Project Launcher links for its Installs page; `ProgramsTests` links it, so the rows run the shipped code. It is offline: the engine has no download server, so there is no HTTP check, no update service and no server address to trust. A new engine is a newer setup the user runs.
+
+| Piece | Job |
+|---|---|
+| `FEngineRelease`, `FEngineManifest` | the release record read beside the payload and the chunk manifest: parse and validate |
+| `IEngineInstallSource` | `Get` and `Download` by URL; answers like a request (a status, a body), so a missing file is a 404 |
+| `FFolderEngineInstallSource` | the store read from a folder (the folder setup's `Payload/`); a URL resolving outside the root answers 404 |
+| `FPackEngineInstallSource` | the same store packed into one file (`MOWOPAYL`), read in place at the offset the setup bootstrap names or from a pack handed to `--payload` |
+| `FEngineInstaller` | resumable chunk install, staging, `Commit`, disk preflight, `FetchManifest`, `DescribeError` |
+| `FEngineInstallVerify` | the signed module statement and, on macOS, `codesign`, Gatekeeper and the staple |
+| `FEngineInstallUsage` | is a version running, may it be removed, removal of a chunk install |
+| `FEngineInstallLayout` | the names an installed line registers, shared with the Windows Installer package |
+
+`FEngineRelease` carries `Version`, `BuildId`, `Platform`, `Notes`, `ContentUrl`, `ManifestUrl`, `ManifestSha256`, `PublishedAt`, `InstallSize`, `DownloadSize` and `Notarized`; `Valid()` needs a version, both URLs and a 64-character manifest hash. `mbt package-editor` writes it as `release.yaml` beside the payload (`EngineSetupPackager`).
+
+## Trust
+
+The payload is data from a file that may have been edited, so nothing in it is believed on its own:
+
+1. **The manifest is pinned to the release.** `FEngineInstaller::FetchManifest` reads the manifest from the source and refuses it unless its bytes hash to `ManifestSha256`.
+2. **The tree is verified.** Every chunk must hash to its manifest entry, every assembled file to the manifest. Before the staged folder is renamed, `FEngineInstallVerify::VerifyStaged` loads each `MowoEngine.modules.sig` with the key embedded in Core (`FModuleIntegrity::EmbeddedPublicKey`) and hashes every library it names. A game package's signed `Manifest.yaml` is not checked here.
+3. **Unsigned payloads are a development choice.** A payload whose modules carry no signature is refused unless `MOWO_INSTALL_ALLOW_UNSIGNED=1` (`FEngineInstallVerify::UnsignedAllowed`), which is how a local, unsigned build is tried.
+
+`DescribeError` turns an `EEngineInstallError` (`Network`, `Corrupt`, `NoSpace`, `DiskWrite`, `TargetExists`, `NotTrusted`, `RegisterFailed`, plus the interruptions `Paused` and `Cancelled`) into the sentence the setup shows.
+
+## Side by side
+
+A new version is never installed over anything. `FEngineInstaller::Install` refuses a target folder that exists (`TargetExists`). The folder is `Mowo Engine <version>` beside the other lines (`FEngineInstallLayout::DefaultParent`). Chunks of changed files are reused by hash from the previous install (`options.Previous`); everything else is read from the payload. The MSI keeps one folder per minor line; a chunk install registers through `FEngineRegistry::Register` like any installed build, so the version selector and the project association keep working. `MLauncherEngine::InstallForProject` launches the engine a project's `engineAssociation` names before falling back to its version, which is what makes **Upgrade projects...** (a `WriteProjectAssociation`) take effect.
+
+## Install sequence
+
+1. The manifest fetched and hash-checked, the optional previous manifest, the space preflight (`NeededSpace`: install size + chunks not cached + 256 MiB).
+2. The staging folder `.Mowo Engine <v>.staging` and chunk cache `.Mowo Engine <v>.chunks` beside the final folder, so the last step is a same-volume rename. `.mowo-stage-done` lists finished files so a resume skips them; the cache keeps finished chunks, so a pause or a crash continues where it stopped. `RemoveStale` sweeps both.
+3. `StageOnly` stops after the install state file is written and leaves a verified stage. `Commit` re-verifies, renames, then registers; a registration failure deletes the new folder, so there is no half state. Cancel deletes stage and cache; a pause keeps them.
+
+Every chunk install writes `.mowo-update.yaml` (`version`, `build_id`, `manifest_sha256`, `installed_at`). `FEngineInstaller::IsUpdaterInstall` and `FLauncherInstall::UpdaterInstalled` key on it, so the Installs page offers **Remove...** for a chunk install that still has it. The setup deletes it after the commit (`EngineSetupBackend.cpp`), so a setup install is removed through its `Uninstall.ini` like an MSI one.
+
+## Tests
+
+`ProgramsTests` rows `engine-install-pack-source-test` (a hand-laid payload pack behind other bytes; truncated, traversing, duplicate and future-version packs are refused), `engine-install-release-test`, `engine-install-install-test` and `engine-install-usage-test` run against an in-memory source with real zstd chunks and a real Ed25519 test key. They cover the signature tamper cases, a pause and resume with no chunk read twice, reuse from a previous install, corrupt and missing chunks, rollback, stage-only and commit. The macOS tool calls and the process-in-use probe are not exercised by a row.

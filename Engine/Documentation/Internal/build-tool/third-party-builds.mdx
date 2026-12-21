@@ -1,0 +1,109 @@
+---
+title: Building the third-party libraries from source
+description: What `mbt thirdparty` builds, where the files land, and the commands for Opus and the image decoders on Windows and macOS.
+order: 5
+sources:
+  - Tools/MowoBuildTool/src/MowoBuildTool.Core/ThirdParty/ThirdPartyBuilder.cs
+  - Tools/MowoBuildTool/src/MowoBuildTool/Commands/ThirdPartyCommand.cs
+  - Tools/MowoBuildTool/src/MowoBuildTool.Core/ThirdParty/ThirdPartyTools.cs
+  - Tools/MowoBuildTool/src/MowoBuildTool.Tests/ThirdParty/ThirdPartyToolsTests.cs
+  - Engine/ThirdParty/Opus/Opus.Build.cs
+  - Engine/Modules/VoiceChat/VoiceChat.Build.cs
+  - Engine/ThirdParty/FidelityFX/FidelityFX.Build.cs
+  - Engine/Modules/VulkanRHI/VulkanRHI.Build.cs
+  - Engine/ThirdParty/OpenEXR/OpenEXR.Build.cs
+  - Engine/ThirdParty/libspng/libspng.Build.cs
+  - Engine/ThirdParty/JpegTurbo/JpegTurbo.Build.cs
+  - Engine/ThirdParty/libtiff/libtiff.Build.cs
+  - Engine/Modules/AssetFormats/AssetFormats.Build.cs
+  - Tools/MowoBuildTool/src/MowoBuildTool.Core/ThirdParty/ThirdPartyCatalog.cs
+  - Engine/ThirdParty/rapidyaml/rapidyaml.Build.cs
+verifiedAt: 110ab6c8ad
+---
+
+`mbt thirdparty` compiles the vendored libraries from pinned source archives (SHA-256 checked) into `Engine/ThirdParty/<Lib>/Lib/<Platform>/` for static and import libraries and `Engine/ThirdParty/<Lib>/Bin/<platform>/` for anything a process loads. It builds only the host platform. `--dry-run` prints the build order and every file a dep would write, and touches nothing.
+
+## No build paths in the archives
+
+Every clang-built archive (all platforms but Windows) compiles with `-fmacro-prefix-map=<checkout>/=`, merged into the recipe's own `CMAKE_<LANG>_FLAGS` or, failing that, `CMAKE_<LANG>_FLAGS_INIT` (`ThirdPartyBuilder.AppendMacroPrefixMap`) <Source path="Tools/MowoBuildTool/src/MowoBuildTool.Core/ThirdParty/ThirdPartyBuilder.cs" />. Opus, protobuf, GameNetworkingSockets and mbedTLS (the middle two since removed with the non-Steam transports) put `__FILE__` in their asserts, so before this the macOS release player carried 143 copies of `<checkout>/Output/Downloads/thirdparty-src/…` and failed `deterministic-relink`. `__FILE__` now reads `Output/Downloads/thirdparty-src/…`; DWARF keeps absolute paths, as the engine's own objects do, so a debugger still finds the sources. The osx-arm64 archives were rebuilt with it.
+
+## Image decoders, OpenVDB and oneTBB
+
+| Dep | Pin | Lands in | Form |
+| --- | --- | --- | --- |
+| oneTBB | v2023.2.0 (uxlfoundation) | `oneTBB/` | shared (`tbb12.dll`, `libtbb.so.12`, `libtbb.12.dylib`) |
+| Imath | v3.2.3 | `Imath/` | static (`Imath-3_2`) |
+| OpenEXR | 3.5.5 | `OpenEXR/` | static `OpenEXRCore-3_5` (the C core, no C++ API); bundles zstd 1.5.7 and OpenJPH 0.33.0 (HTJ2K) |
+| libdeflate | 1.27 | `OpenEXR/` | static; inflate and deflate for the EXR ZIP-family codecs |
+| zlib-ng | 2.3.3 | `zlibng/` | static, zlib-compatible API; libspng, libjpeg-turbo and libtiff link it |
+| libspng | 0.7.4 | `libspng/` | static PNG decode and encode |
+| libjpeg-turbo | 3.2.1 | `JpegTurbo/` | static, TurboJPEG 3 API; built against the system libspng and zlib-ng so the PNG loader it carries is not duplicated |
+| libtiff | 4.7.2 | `libtiff/` | static; LZW, Deflate, PackBits, JPEG and Zstd; no JBIG, LERC, WebP or lzma codecs; build `zstd` first (its header and archive are passed to the configure), and the GeoTIFF heightmap reader (`GeoTiffReader.cpp`) reads through it |
+| lunasvg | 3.5.0 | `lunasvg/` | static, every platform; builds its plutovg 1.3.1 submodule as a second archive (`lunasvg` + `plutovg`); Miri's SVG icons, player included; system-font loading compiled out |
+| OpenImageDenoise | 2.3.3 | `OpenImageDenoise/` | shared (main library, core and CPU device module), Windows/macOS, editor only; CPU device, no SYCL/CUDA/HIP/Metal; needs `ispc` (MBT downloads it) and Python 3 (found on the host) and links `oneTBB` (build it first); nothing links it, `ImageDenoise` loads it by path; the source archive is hash-pinned |
+| OpenVDB | 14.0.0 | `OpenVDB/` | static core library, Windows/macOS, editor and cook only (never linked into a player); links the shared oneTBB (`oneTBB` through `TBB_DIR`) and the engine's zlib-ng and zstd (seeded as cache variables by `OpenVdbInteropArgs`), so build `oneTBB`, `zlib-ng` and `zstd` first; Blosc and LZ4 are inside it; `Include/openvdb/version.h` is configured by hand for the recipe's options and changes with them |
+
+oneTBB and Imath each have a folder holding their artifacts and licence texts (`LICENSE-oneTBB.txt`, `LICENSE-Imath.md`). Requesting `OpenVDB` or `OpenImageDenoise` adds oneTBB when it was not built before; the provider always builds first. The headers (`Include/tbb`, `Include/oneapi`, `Include/Imath`) are vendored once and are identical on every platform, so the builder never writes them.
+
+oneTBB is shared on every platform: `tbb12.lib` and `tbb12.dll` on win-x64 (import library in `Lib/Win64`, DLL in `Bin/Win64`) and `libtbb.12.dylib` on osx-arm64 (install id rewritten to `@rpath/<name>`). The `.so`, `.dylib`, `.dll`, `.a` and `.lib` files are LFS-tracked by `.gitattributes`. Both users of oneTBB are editor and cook tools, so its runtime is `ShipCondition.EditorOnly` (as OpenImageDenoise's files are) and a game package never stages it.
+
+## Image decoders
+
+The source-image libraries above feed `FImageCodec` in AssetFormats. Each is linked into `AssetFormats.dll` through `RequireThirdPartyArchive` in `AssetFormats.Build.cs`: a missing archive stops the build with the library's name and the `mbt thirdparty -p <platform> --libs <lib>` command that makes it, on every platform, so no format silently disappears. PNG and JPEG have no stb_image fallback (stb decodes TGA, BMP, PSD and Radiance HDR only). Two build-order facts matter:
+
+- **zstd appears twice.** OpenEXR bundles its own zstd next to the engine's `zstd` module. Check that the final image has one definition with a link of the editor after the first build of the archives.
+
+DDS never goes through a third-party library: AssetSystem's own reader parses the header and `bcdec` decodes the block-compressed formats, on every platform. `.tif` stays with the landscape heightmap importer: FImageCodec reads TIFF (8, 16 and 32-bit float, LZW, Deflate, PackBits, JPEG) but the texture importer does not offer it yet.
+
+## Build tools
+
+A recipe that needs a program on the build machine names it in `ThirdPartyDep.Tools` (a key of `ThirdPartyTools.Catalog`); MBT resolves each one and passes `-D<variable>=<path>` to configure, so a clean Windows machine needs no manual install. `ispc` (OpenImageDenoise's kernels, `ISPC_EXECUTABLE`) is a pinned download of the official release for the host (Windows zip, macOS universal), cached under `Output/Downloads/thirdparty-tools/` and SHA-256-verified through the same helper the source archives use (`ThirdPartyDownload.EnsureFileAsync`); an empty `Sha256` still builds and logs the computed hash. `python3` (`Python_EXECUTABLE`) is not downloaded: MBT probes `py -3`, `python`, `python3` on Windows and `python3`, `python` elsewhere, and rejects anything that is not Python 3 (the Store stub) with an error naming what it tried.
+
+## Windows
+
+Every recipe is compiled with clang-cl and lld-link, all with `/MD` and Release, so the archives link into every engine configuration.
+
+```bash
+./mbt.cmd thirdparty --libs OpenVDB --dry-run
+./mbt.cmd thirdparty --libs OpenVDB
+```
+
+## macOS (on a Mac)
+
+Run on an Apple Silicon Mac with Xcode, cmake and ninja:
+
+```bash
+./mbt.sh thirdparty --platform osx-arm64 --libs OpenVDB
+```
+
+The build targets arm64 with the deployment target `CrossToolchain.MacOSDefaultMinVersion`; a universal binary is not built.
+
+## Checking a build
+
+`mbt thirdparty --libs OpenVDB --dry-run --platform <id>` lists oneTBB, then OpenVDB, with their outputs.
+
+`mbt thirdparty cve --feed <file>` matches the SBOM (`Engine/ThirdParty/sbom.cdx.json`, or `--sbom <file>`) against an offline vulnerability feed you supply; it never touches the network, prints a table or, with `--json`, JSON, and exits 1 when a component matches an advisory, 0 when clean and 2 on a usage or I/O error.
+
+## Libraries mbt does not build
+
+Header-only drops (cgltf, nlohmann/json, stb, rapidyaml) and mbt's own NuGet packages have no recipe; each is still a `ThirdPartyCatalog` row, so it appears in the SBOM and, unless it is build-tool only, in the notices <Source path="Tools/MowoBuildTool/src/MowoBuildTool.Core/ThirdParty/ThirdPartyCatalog.cs" />. A drop that bundles other libraries gets one row per library in the same folder, each naming its own licence file.
+
+| Dep | Pin | Notes |
+| --- | --- | --- |
+| rapidyaml | 0.16.0 | The release's amalgamated header, unmodified, as `rapidyaml/Include/rapidyaml/rapidyaml.hpp`; pinned by its SHA-256 (`0d0b8076…`). It carries c4core 0.6.0, fast_float 8.2.10 and debugbreak, whose notices are cut out of it into `LICENSE-fast_float.txt` and `LICENSE-debugbreak.txt`. Private to the module that parses YAML: exactly one `.cpp` there defines `RYML_SINGLE_HDR_DEFINE_NOW` before including it <Source path="Engine/ThirdParty/rapidyaml/rapidyaml.Build.cs" /> |
+| YamlDotNet | 18.1.1 | NuGet package of `MowoBuildTool.Core`, mbt's reader for the same YAML formats; a build-tool row with no `Engine/ThirdParty` folder |
+
+After adding a row, `mbt thirdparty sbom` rewrites `Engine/ThirdParty/sbom.cdx.json` and the editor's licence list (`EditorFramework/Content/Legal/ThirdPartyLicenses`) must match `ThirdPartyCatalog.BuildLicenseData`; `ThirdPartyCatalogTests` fails on either drift.
+
+## mbedTLS and curl
+
+| Dep | Pin | Notes |
+| --- | --- | --- |
+| mbedTLS | 4.1.2 | Crypto is TF-PSA-Crypto: `libmbedcrypto.a` became `libtfpsacrypto.a`. Installed so curl finds it as a CMake package (`MbedTLS_DIR`) |
+| curl | 8.24.0 | macOS uses `CURL_USE_CMAKECONFIG=ON`, `CURL_USE_PKGCONFIG=OFF` to resolve mbedTLS 4 |
+
+A `Packages` provider that does not build for a platform (mbedTLS on Windows) is skipped instead of being added to the plan.
+
+## Opus
+
+Opus 1.6.1 (the release tarball, which carries the DNN weights) builds as a static library with DRED, deep PLC and OSCE on, the same options on every platform: `mbt thirdparty -p <platform> --libs Opus` writes `opus.lib` on Windows and `libopus.a` on macOS into `Engine/ThirdParty/Opus/Lib/<platform>/`. Only Windows adds a flag (`/clang:-msse4.1`, explained in `Engine/ThirdParty/Opus/BUILD.md`). Identical options matter because voice packets cross between players on different operating systems: `NetTests -tc=voice-wire-format` pins the packet header and the Opus framing, and decodes packets that an osx-arm64 build encoded. A platform without an archive still builds; `VoiceChat.Build.cs` then leaves `MOWO_WITH_OPUS` undefined and voice runs on ADPCM.

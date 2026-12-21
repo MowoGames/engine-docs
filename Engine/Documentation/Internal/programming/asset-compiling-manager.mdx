@@ -1,0 +1,57 @@
+---
+title: Asset compiling manager
+description: How FAssetCompilingManager counts, orders and waits on background asset work, and what the compile queue admits by memory and thread budget.
+order: 46
+sources:
+  - Engine/Modules/AssetSystem/Include/AssetCompilingManager.h
+  - Engine/Modules/AssetSystem/Source/AssetCompilingManager.cpp
+  - Engine/Modules/AssetSystem/Include/AssetLoadPriority.h
+  - Engine/Modules/AssetSystem/Source/EditorAssetManager.cpp
+  - Engine/Modules/AssetSystem/Source/ModelResource.cpp
+  - Engine/Modules/EditorAssetFramework/Source/MaterialShaderCompiler.cpp
+  - Engine/Modules/MowoEditor/Source/EditorStatusBar.cpp
+  - Engine/Modules/AssetFormats/Source/BuildThreadBudget.cpp
+verifiedAt: 25481b7bcb
+---
+
+This page is for engine developers. The user-facing behaviour is in [Importing assets](/docs/content-pipeline/importing/).
+
+## What it is
+
+Background asset work used to live in four places that did not know about each other: a model's texture streams (placeholder first, then swapped in), the single bake thread for mesh distance fields and Global Illumination cards, the editor's loader queue (parse on a loader thread, upload on the main thread) and the build tool batch that compiles material shaders. `FAssetCompilingManager` is the one registry over them, after UE's asset compiling manager and its per-type compilers.
+
+It does not replace those queues and does not change what they produce. Each keeps its own order and results; the manager adds three things on top:
+
+- **One status.** `GetStatus()` sums `IAssetCompiler::GetRemaining()` over the registered kinds, and `Describe()` names the parts ("3 textures, 2 shaders"). The editor's status bar shows a single **Compiling assets (N)** chip from it. The loader queue is left out of that chip (`GetStatus(mask)`) because the import chip already counts it.
+- **One wait.** `FinishCompilation(span<UUID>)` blocks until the work for those assets is done, on every kind; `FinishAllCompilation()` does the same for everything. Models finish first, since their textures and bakes only exist once the model is loaded. Play In Editor start and the cook are the callers this exists for; neither is wired to it yet, so nothing blocks today.
+- **One priority.** `SetPriority(ids, score)` takes the same score `FAssetLoadPriority::ScoreBounds` gives a mesh in view. The editor's `SetLoadPriorityScores` hands the same scores to the bake thread, which now takes the highest-scored queued bake next (equal scores keep arrival order, so with no scores nothing changes).
+
+## Kinds and who registers them
+
+| Kind | Fronts | Registered by |
+|---|---|---|
+| `Texture` | `ModelResource::CompilingTextureCount()`; finishing waits through `FinishTextureStream` | the manager itself |
+| `ModelDerived` | the bake queue (`PendingDerivedDataCount`, `FinishDerivedData`, `FlushDerivedData`) | the manager itself |
+| `Model` | the editor's loader queue; finishing lifts the path's score past the RAM gate and drives `DrainPendingGPUAssets` until the import lands | `EditorAssetManager::StartLoaderThread`, dropped in `StopLoaderThread` |
+| `MaterialShader` | `FMaterialShaderCompiler::PendingCount()`; a graph shader is named by hash, so finishing any asset finishes the batch | `FMaterialShaderCompiler::Start` / `Shutdown` |
+
+A kind that needs only a few callbacks uses `FFunctionAssetCompiler`. Compilers are held by `shared_ptr` and called outside the registry lock: their callbacks take the locks of the systems they front, and those systems register from under their own.
+
+## The compile queue
+
+`FAssetCompileQueue` is a compiler that owns its work, for new background compiles that do not have a queue of their own. A task carries an id, a score and a memory estimate.
+
+- **Order.** `FAssetLoadPriority::PickHighest`: highest score, arrival order among equals; a task a caller is waiting on outranks every score.
+- **Memory admission.** `FAssetLoadPriority::AdmitsCompile`: a task starts while the running estimates plus its own fit `asset.CompileMemoryBudgetMB`. A task someone waits on, and the first task of an idle queue, always start, so one larger than the whole cap runs alone instead of never. The pick skips a task that does not fit, so a smaller one behind it may start first.
+- **Threads.** `Pump()` takes one helper token from `FBuildThreadBudget` per started task and gives it back when the task ends, so compiles share the cap with model derivation, SDF bakes and block compression. No token means the task waits for the next `Pump()`. Helpers run below normal priority.
+- **Finishing.** `FinishCompilation(ids)` runs a still-queued task of the set on the calling thread, past the memory gate, instead of waiting behind unrelated work, then waits for any task of the set a helper already runs. Work outside the set is left alone.
+
+Nothing in the editor submits to a queue yet: the four existing queues keep their own scheduling, and the queue is the path a new compiler takes.
+
+## Placeholders
+
+Models already drew placeholder textures while their compile ran. The same idea now covers a material whose texture import is still in flight: `EditorAssetManager::ResolveMaterialSlots` binds a shared 1x1 neutral texel in the flat slots that have one (albedo, normal, metallic-roughness, ambient occlusion, emissive, opacity) after a non-blocking resolve leaves them empty, and takes it off before the next resolve, since `MaterialAsset::ResolveTextures` reads a bound slot as resolved. A material that is an instance of a parent is skipped: its empty slots are inherited. Texture slots inside a material graph are not covered; they stay empty until their texture lands.
+
+## Shared texture cache
+
+`asset.SharedTextureCache` (on by default; `0` turns it off) makes `UploadMaterialTexture` look a model's texture up by content hash before uploading it. The key folds in the source hash, size, format, colour space, normal-map and cutout flags and the wrap modes, so two models share a texture only when the upload would have been identical. Entries are weak: a texture lives while a model uses it. This does not make textures assets of their own.

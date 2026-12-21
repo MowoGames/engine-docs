@@ -1,0 +1,94 @@
+---
+title: ECS internals
+description: How the ECS stores components in archetype columns, resolves entities to slots, schedules systems into conflict-free batches, and orders structural changes.
+order: 5
+sources:
+  - Engine/Modules/Core/Include/EntityId.h
+  - Engine/Modules/ECS/Include/Types.h
+  - Engine/Modules/ECS/Include/Archetype.h
+  - Engine/Modules/ECS/Include/Entity.h
+  - Engine/Modules/ECS/Include/EntitySlotMap.h
+  - Engine/Modules/ECS/Include/EntityHandleMap.h
+  - Engine/Modules/ECS/Include/EntityCommandBuffer.h
+  - Engine/Modules/ECS/Include/ComponentRequirements.h
+  - Engine/Modules/ECS/Include/SceneSystemRegistry.h
+  - Engine/Modules/ECS/Include/System.h
+  - Engine/Modules/ECS/Include/World.h
+  - Engine/Modules/ECS/Source/World.cpp
+  - Engine/Modules/ECS/Source/System.cpp
+verifiedAt: 8a645e89cc
+---
+
+The ECS module sits in the Simulation tier, under Game, and holds the data model every gameplay actor is bridged onto. User-facing use is in the Gameplay guides and [Simulation modules](/docs/programming/simulation-modules/); this page is the storage and scheduling model you need before changing `World`.
+
+## Identity: three names for one entity
+
+| Name | Type | Lifetime | Used for |
+| --- | --- | --- | --- |
+| `EntityID` | `uint64_t`, random UUID, 0 = invalid; declared in `Core/EntityId.h` (with `INVALID_ENTITY`), which `ECS/Types.h` includes, so lower tiers name it without an ECS include | Survives save, load and the network | Identity that is saved, sent and compared |
+| `FEntityHandle` | slot index plus generation | One world, until the entity dies | A fast runtime reference that never comes back to life; never serialized |
+| `Entity` | id, `World*`, optional slot hint | As long as you hold it | The wrapper gameplay code uses (`AddComponent`, `GetComponent`, `Destroy`) |
+
+`Entity::IsValid` means only "set": a non-zero id and a world. `IsAlive` asks the world. An `Entity` follows the id, so an entity an undo recreates under the same id is alive again; code that must not see a reincarnation keeps an `FEntityHandle`, whose generation never repeats.
+
+The world finds an entity's slot through `FEntitySlotMap`: open addressing with linear probing over a power-of-two table kept at most half full. Ids are random, so a lookup is almost always one probe into a flat array. Erase shifts the rest of the probe run back instead of leaving a tombstone, so a world that churns entities for hours never probes over dead buckets. The zero id gets a side cell so the table can keep zero as its empty marker. Concurrent `Find` calls are safe; every write is a structural operation under the world's mutex.
+
+`Entity` passes a **slot hint** when `ForEach` hands it out, so `GetComponent` on it skips the id-to-slot hash. The hint is checked against the id on every use and falls back to the hash when stale. Per-entity state in a system should key on the slot, not hash the 64-bit id: [Per-entity state keyed by world slot](/docs/programming/entity-handle-map/).
+
+## Components and ids
+
+`FComponentRegistry::GetComponentID<T>()` assigns each type a dense `ComponentID` on first use. Registration lives in the ECS DLL so ids agree across DLL boundaries. `MAX_COMPONENTS` is 512 and is the size of every signature bitset and every archetype's column index. The engine registers about 120 reflected types plus unreflected ones before a game or Feature adds any, so 256 left too little room. Crossing the cap is a fatal error at the type that crosses it, not a later `out_of_range`. Two static asserts guard it: it stays a whole number of 64-bit words (`BitsetHash` reads the bitset as words) and below `0x1000`, the start of the RPC wire-id range.
+
+`FComponentRequirements::Require<Owner, Required...>()` declares components an owner cannot work without. `AddComponent` adds any the entity lacks, default-constructed, right after the owner; values the entity already has are kept, and requirements chain without looping on a cycle. Only the single adds apply them; bulk adds and a snapshot restore write exactly the set they were given.
+
+## Archetypes
+
+An entity's **signature** is the bitset of its component ids. Every entity with signature S lives in exactly one `Archetype` keyed by S. An archetype holds:
+
+- `columns`: one `IComponentColumn` per component, a `ComponentColumn<T>` that stores `std::vector<T>` plus two parallel vectors of per-row ticks (added, changed). Rows line up 1:1 with the archetype's `entities` vector, so iteration is structure-of-arrays.
+- `columnIndex`: a dense array indexed by `ComponentID`, so the read hot path is one array index, not a hash. Columns are only ever added to an archetype, never removed, so it never needs invalidating.
+- `slots`: the world slot of each row's entity, parallel to `entities`. A swap-remove fixes the moved entity's row through it with an index, replacing a reverse id-to-row hash map.
+- `addEdges`: where a one-component structural change from this archetype lands, filled the first time the move is made. Archetypes live until the world resets, which drops every edge with them, so an edge never dangles. A repeated spawn skips the signature copy, the hash and the map lookup.
+
+`AddComponent` and `RemoveComponent` **migrate** the entity: its row moves to another archetype (`MoveAssignFromOther` per shared column) and the old row is swap-removed (`MoveAssignInternal`, then `PopBack`). Ticks travel with the data, so a component that only moved archetypes does not look new or changed. A migration invalidates every component pointer held across it.
+
+`FChangeTick` is a frame counter `World::Update` advances once a frame. A reader keeps the tick it last saw and asks `Query::EachChanged` or `EachAdded` for rows stamped at or after it, then sets its marker to `Advance()`, so nothing written after it is missed and nothing it saw comes back.
+
+## Iteration
+
+`ForEach` and `ForEachWith` look up the matching archetypes in a cache keyed on the packed `ComponentID` list. The cache is dropped wholesale when a new archetype appears, which is safe because archetype creation is structural and structural operations are checked against `IsIterating`.
+
+The rule that follows: **a structural change inside a `ForEach` lambda aborts.** The loop has cached a raw column pointer, and a swap-remove would move the very row it is on. The mutators `MOWO_CHECK` that no iteration is running. To change structure from a lambda, record into an `FEntityCommandBuffer` or call `World::SubmitDeferred`.
+
+`ParallelForEachWith` splits the rows of every matching archetype across the job system. It runs serially when the pool is down, when called on a worker (a system already inside a parallel batch), or when everything fits one job. The lambda must write only the row it was given.
+
+## Structural locking
+
+`m_componentMutex` guards **structural mutation only**: create, destroy, add and remove take it exclusively. The read paths (`ForEach`, `GetComponent`, `HasComponent`) take no lock at all, not even a shared one. The contract is: structural changes run on the main thread or through the deferred queue; reads run on workers only inside the scheduler's conflict-free batches; `MOWO_ASSERT_MAIN_THREAD` guards debug builds. Do not add a shared lock to the read path to make a race go away; find the system that touches a component it did not declare.
+
+## Command buffers and the deferred queue
+
+`FEntityCommandBuffer` records add, remove and destroy now and applies them later on the main thread. Consecutive records of the same kind and component type share one typed batch, so there is no `std::function` allocation per change. Playback runs the batches in recording order with `AddComponent` semantics (adding a component the entity already carries keeps the existing value). A run of destroys goes through `DestroyEntities`, which takes the lock once and orders the run with `SortForStructuralBatch`. A buffer is not thread-safe: one per recording thread. `SubmitTo` moves it onto the world's deferred queue, which `World::Update` flushes after every system and outside any `ForEach`.
+
+**Determinism.** The layout a world ends up with depends on the order structural changes ran. A set gathered from a hash container, or recorded by workers in a racing order, would make the layout, and so every later `ForEach`, a function of thread timing. `SortForStructuralBatch` runs a batch in archetype creation order, highest row first, then component-less entities in creation order. Leaving an archetype swap-removes the row, so which survivor lands where depends on the order the batch runs; sorting makes the layout a function of the set alone. Unknown or dead ids go last. `ForEachEntity` has a defined order too: archetype creation order, then row order, then component-less entities in creation order.
+
+## Systems and the phase plan
+
+`World::Update` runs systems phase by phase: `PrePhysics`, `Physics`, `PostPhysics`, `PostUpdate`, mirroring `AActor`'s tick groups. Within a phase it keeps registration order unless a system states an ordering with `RunsAfter<T>()` or `RunsBefore<T>()`.
+
+A system may declare the components it **reads** and **writes** and the shared `FSystemResources` it uses (`Physics`, `Navigation`, `Audio`, `Render`, `MainThread`). Two systems conflict when either declares nothing, or their accesses race: write/write on a component, or one's write against the other's read. Read/read never conflicts. Declaring nothing means conflicting with everything, so parallelism is opt-in.
+
+The plan is built per phase when `m_systemsDirty` is set (adding or removing a system sets it; call `InvalidateSystemPlan` after changing a system's edges later):
+
+1. `OrderSystems` sorts the phase so every declared edge points forward, keeping registration order where no edge decides. An edge to a system the world does not hold is ignored; one into another phase is satisfied by phase order and logged if it contradicts it; a cycle is logged and the systems on it fall back to registration order.
+2. `ComputeParallelBatches` assigns each system a level: one more than the highest level among earlier systems it conflicts with, or is ordered after. Systems at the same level are provably non-conflicting, so a batch can run concurrently, and batches run in order.
+
+With `SetParallelSystems(true)` (the default) a batch fans out to the job system; a `MainThread` system runs inline on the updating thread while the rest run on workers. Fan-out is skipped when `Update` itself runs on a job worker. `System::IsReady` lets a system that starts asynchronous work (a geometry build, an asset load) be skipped until what it needs is in, instead of blocking the first frame.
+
+`ecs.AccessValidation` (debug builds) catches an undeclared component: while a system that declares access runs, every query and lookup is checked against the union of its masks. 0 is off, 1 logs each miss once per system and component (the default), 2 also asserts, for CI runs that must stay clean. A miss is a data race the scheduler cannot see, so treat it as a bug.
+
+## Observers and the scene's systems
+
+Observers (`AddObserver<T>(EComponentEvent, fn)`, events `Added` and `Removed`) are told once, on the thread doing the structural change (the main thread, or the deferred flush replaying a command buffer). `Added` fires after the component and its required components landed, so the callback can read it; `Removed` fires while the component is still there. `RestoreSnapshot` replaces the world wholesale and fires nothing. A callback may make structural changes of its own, since no `ForEach` is running. One bit per observed component and event keeps the structural hot paths from paying for observers nobody installed.
+
+`SceneSystemRegistry` is the scene-system slice of the engine's modular registry, placed in ECS so a module below Game (Networking was the first) can contribute world systems without an upward edge. Its descriptor is built by a Feature with its own compiled layout and crosses the DLL boundary, so it must stay trivially copyable with plain function pointers; read the ABI warning in the header before adding a field.

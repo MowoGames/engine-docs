@@ -1,0 +1,47 @@
+---
+title: World origin and rebasing
+description: How a rebased scene keeps streaming, sector spawns, saves, the cell save state and replication in one absolute coordinate frame, and why the offset is a double.
+order: 20
+sources:
+  - Engine/Modules/ECS/Include/World.h
+  - Engine/Modules/Game/Include/Scene.h
+  - Engine/Modules/Game/Source/Scene.cpp
+  - Engine/Modules/Game/Source/StreamingManager.cpp
+  - Engine/Modules/Game/Source/SectorEntityStreamer.cpp
+  - Engine/Modules/Game/Source/CellSaveState.cpp
+  - Engine/Modules/Particles/Source/ParticleSystem.cpp
+verifiedAt: d6595b8426
+---
+
+When the main camera's view drifts past `wp.RebaseDistance` (8192 m by default, snapped to `wp.RebaseGrid`, which is rounded up to whole 256 m cells), `Scene::RebaseWorldOrigin` shifts every root transform and the physics mirror by the same amount and adds it to the world's **origin offset**. Local float positions stay small, so rendering and physics keep their precision; the offset records where the local origin sits in absolute space: `absolute = local + offset`.
+
+The camera is read through `CameraSystem::FindWorldView`, the one accessor for the view that streaming, LOD, terrain, water, weather and the rebase follow: the first enabled main camera of the world, taken from its composed view and never from the camera entity's own origin, because a camera on a car's hood or at a character's eye is an offset from its actor. With no main camera, neither the simulation LOD focus nor the rebase runs.
+
+## One frame for everything that is stored
+
+The offset is three doubles owned by the ECS `World` (`World::GetOriginOffset`). Float positions are only exact to about 2^24 m; the double offset is exact over any distance a game can cover, so the pair (float local, double offset) is the double-precision world coordinate. Nothing keeps a second copy: `Scene::GetWorldOriginOffsetD` reads the world's.
+
+Anything that outlives a rebase, or is compared against data authored in absolute space, works in absolute space and converts at the boundary:
+
+| Consumer | Rule |
+|---|---|
+| Sector streaming | Sectors are absolute. `StreamingManager::FSource` carries the world's offset and the distance is measured in doubles; the host fills it from `World::GetOriginOffset`. |
+| Sector entity spawns | A cooked fragment is absolute. `RestoreEntityTreeFromNode(tree, saveState, true)` moves each restored root by `-offset` before actors are created, so the actor layer never sees the absolute position. |
+| Sector collision proxy | Vertices are absolute; the proxy entity sits at `-offset`, and rebases keep it there. |
+| HLOD proxies | `FSectorProxyRenderer::Render` turns the camera absolute for its distance tests and draws proxies translated by `-offset`. |
+| Scene files | `Scene` carries `origin_x/y/z` (doubles, only when non-zero) and `DeserializeFromDocument` restores the offset before any entity, so a save made after rebases reloads at the same absolute positions. |
+| Entity trees and entity-state records | Written with the offset they were taken under; restoring (or applying) one moves its root by `stamp - current`, so undo and the saved state survive a rebase between capture and apply. A node with no stamp is taken as already local. |
+| Cell save state | Always stamps (`StampOriginOffset(node, true)`) because a record taken at offset 0 must still follow a later rebase; sector cells are classified from absolute positions. |
+| Live particles | CPU particles hold world positions of their own, so `ParticleSystem::ShiftOrigin` moves them with every rebase. GPU particles ride the shift in `GPUParticleSimParams::originShift`: the next simulate pass subtracts it from every particle born before that frame (a particle born in the frame is already staged in the new frame), so nothing blinks. |
+| Cell ownership | `FWorldPosition` (`Math/WorldPosition.h`): an `int64` cell of 256 m and a float offset inside it. Because every rebase moves the origin by whole cells, `FWorldPosition::FromLocal(local, offset)` is exact, and `ResolveOwnerCell` decides an entity's owner cell in integers, the same answer through any origin. `Scene::LocalToWorldPosition` / `WorldPositionToLocal` convert. |
+| Replication | Already absolute (`ReplicationManager` converts through `World::GetOriginOffset`). |
+
+## Navigation meshes
+
+A nav mesh is baked in the coordinates the scene had when it was baked, under the world origin offset R at that moment, and `NavMeshAsset` stores R in its file (format version 4; older files load with R zero). A rebase moves the world's offset W and every local position, never the tiles, so everything that talks to Detour converts through `NavMeshAsset::LocalToNav` and `NavToLocal`: nav = local + (W - R), summed in doubles. The systems that own the world push W into the asset every tick (`SyncWorldOrigin`); `NavAgentSystem` also moves what it keeps in local space (destinations, cached paths, queued requests) when W changes, so a rebase mid-path does not restart the agent. The crowd, the single-agent follower, path requests, `ProjectPoint`, the director's spawn probe, wandering crowd members, obstacles, invoker tile selection and the debug draw all go through the pair; `FNavQuerySession` captures the delta at construction, so create a new one after a rebase.
+
+Everything that bakes carries its frame. `NavMeshBuilder::Snapshot::originOffset` is the offset its vertices were gathered under and a bake stamps it on the asset; `Snapshot::ReOrigin` moves a snapshot into a mesh's frame before a tile rebuild. `FNavGeometryPiece::Origin` stamps each cached piece, and `FNavGeometryCache::Assemble` shifts it into the snapshot's frame, so a piece built before a rebase is still where it was. `NavMeshRebuildSystem` shifts its tracked footprints and dirty areas on a rebase and for the next few passes adopts an entity whose bounds merely moved with the origin instead of rebuilding the level. Sector streaming compares a tile's absolute centre (its centre plus R) against the absolute sectors.
+
+## Known gaps
+
+- A headless host does not run level streaming at all.

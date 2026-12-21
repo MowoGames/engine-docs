@@ -1,0 +1,173 @@
+---
+title: Renderer architecture
+description: How the scene renderer is split across modules and files, how a frame travels from the game thread to the GPU, and where to look when you add or change a pass.
+order: 20
+sources:
+  - Engine/Modules/SceneRenderer/Include/ISceneRenderer.h
+  - Engine/Modules/SceneRenderer/Source/SceneRendererPrivate.h
+  - Engine/Modules/SceneRenderer/Include/FramePhaseSchedule.h
+  - Engine/Modules/SceneRenderer/Include/RenderPassExtension.h
+  - Engine/Modules/SceneRenderer/Source/SceneRenderer.cpp
+  - Engine/Modules/SceneRenderer/Source/SceneRendererFrameGraph.cpp
+  - Engine/Modules/SceneRenderer/Source/SceneRendererPipelines.cpp
+  - Engine/Modules/SceneRenderer/Source/SceneRendererGeometry.cpp
+  - Engine/Modules/SceneRenderer/Source/SceneRendererCulling.cpp
+  - Engine/Modules/SceneRenderer/Source/SceneRendererShadows.cpp
+  - Engine/Modules/SceneRenderer/Source/SceneRendererShadowsCsm.cpp
+  - Engine/Modules/SceneRenderer/Source/SceneRendererShadowsVsm.cpp
+  - Engine/Modules/SceneRenderer/Source/SceneRendererShadowsLocal.cpp
+  - Engine/Modules/SceneRenderer/Source/SceneRendererShadowsLocalVsm.cpp
+  - Engine/Modules/SceneRenderer/Source/SceneRendererShadowsRayTraced.cpp
+  - Engine/Modules/SceneRenderer/Source/SceneRendererSkinCache.cpp
+  - Engine/Modules/SceneRenderer/Source/SceneRendererGi.cpp
+  - Engine/Modules/SceneRenderer/Source/SceneRendererGiSdf.cpp
+  - Engine/Modules/SceneRenderer/Source/SceneRendererGiProbes.cpp
+  - Engine/Modules/SceneRenderer/Source/SceneRendererGiScreenProbes.cpp
+  - Engine/Modules/SceneRenderer/Source/SceneRendererGiDenoise.cpp
+  - Engine/Modules/SceneRenderer/Source/SceneRendererGiSdfReflect.cpp
+  - Engine/Modules/SceneRenderer/Source/GiPipeline.cpp
+  - Engine/Modules/SceneRenderer/Source/SceneRendererRayScene.cpp
+  - Engine/Modules/SceneRenderer/Source/SceneRendererPost.cpp
+  - Engine/Modules/SceneRenderer/Source/SceneRendererPostGraph.cpp
+  - Engine/Modules/SceneRenderer/Source/SceneRendererPostTemporalResolve.cpp
+  - Engine/Modules/SceneRenderer/Source/SceneRendererPostExposure.cpp
+  - Engine/Modules/SceneRenderer/Source/SceneRendererPostTonemap.cpp
+  - Engine/Modules/SceneRenderer/Source/SceneRendererPostBloom.cpp
+  - Engine/Modules/SceneRenderer/Source/SceneRendererPostDepthOfField.cpp
+  - Engine/Modules/SceneRenderer/Source/SceneRendererPostMotionBlur.cpp
+  - Engine/Modules/SceneRenderer/Source/SceneRendererPostAmbientOcclusion.cpp
+  - Engine/Modules/SceneRenderer/Source/SceneRendererPostReflections.cpp
+  - Engine/Modules/SceneRenderer/Source/SceneRendererPostTranslucency.cpp
+  - Engine/Modules/SceneRenderer/Source/SceneRendererPostLighting.cpp
+  - Engine/Modules/SceneRenderer/Source/SceneRendererPostLensFlare.cpp
+  - Engine/Modules/SceneRenderer/Source/SceneRendererPostMaterial.cpp
+  - Engine/Modules/SceneRenderer/Source/SceneRendererPostDebugViews.cpp
+  - Engine/Modules/SceneRenderer/Source/SceneRendererExtensions.cpp
+  - Engine/Modules/SceneRenderer/Source/SceneRenderBridge.cpp
+  - Engine/Modules/SceneRenderer/Source/ScalabilityTiers.cpp
+  - Engine/Modules/SceneRenderer/Source/SceneRendererView.cpp
+  - Engine/Modules/SceneRenderer/Source/SceneRendererPostTechniques.cpp
+  - Engine/Modules/SceneRenderer/Source/SceneRendererGiAsync.cpp
+  - Engine/Modules/SceneRenderer/Source/SceneRendererSurfaceCache.cpp
+  - Engine/Modules/SceneRenderer/Source/SceneRendererProbes.cpp
+  - Engine/Modules/SceneRenderer/Source/SceneRendererShadowOcclusion.cpp
+  - Engine/Modules/SceneRenderer/Source/QualityAutoTier.cpp
+  - Engine/Modules/SceneRenderer/Source/DeviceProfiles.cpp
+  - Engine/Modules/SceneRenderer/Include/ShadowAtlasAllocator.h
+  - Engine/Modules/SceneRenderer/Include/LocalVsmPagePool.h
+  - Engine/Modules/SceneRenderer/Include/RenderScene.h
+  - Engine/Modules/SceneRenderer/Source/RenderScene.cpp
+  - Engine/Modules/Game/Include/MeshRenderProxyCache.h
+  - Engine/Shaders/Shared/PrimitiveData.hlsli
+  - Engine/Shaders/Public/PrimitiveData.hlsli
+  - Engine/Modules/RHI/Include/RenderGraph.h
+  - Engine/Modules/RHI/Include/RenderGraphExecutor.h
+verifiedAt: 74ffc4b08c
+---
+
+This page is the map of the scene renderer for people who change it. The user-facing description of a frame is [Frame pipeline](/docs/rendering/frame-pipeline/); the render graph itself is on [Render graph and passes](/docs/rendering/render-graph-and-passes/). Read this page first to learn which file owns what.
+
+## Where the code lives
+
+| Piece | Module | What it owns |
+|---|---|---|
+| `ISceneRenderer` | SceneRenderer, `Api/Renderer/ISceneRenderer.h` | The public face hosts, the editor and tests outside the module use: `Create`, the per-frame calls, `Options`, view management and the read-backs a host needs. Small on purpose, so a pass gaining a member never recompiles a host. |
+| `SceneRenderer` | SceneRenderer, `Impl/SceneRendererPrivate.h` (private) | The deferred pipeline: every pass, its resources, the per-frame options and the quality tiers. The one `final` implementation of `ISceneRenderer`; only the module and RendererTests (which compiles the module's `Tests/`) include it. |
+| `FSceneRenderBridge` | SceneRenderer | The renderer's end of the Scene's render hook. It walks the world and submits meshes, lights, decals and particles to a `SceneRenderer`. |
+| Frame data and materials | Renderer (Render tier) | `RenderFrameData`, `Material`, light structs, `FMaterialShaderCompileService`. No scene knowledge. |
+| `RenderGraph`, `RenderGraphExecutor` | RHI | Scheduling, barriers, aliasing, async compute. Backend-neutral. |
+| Backends | D3D12RHI, VulkanRHI, MetalRHI, D3D11RHI | The device behind the RHI interfaces. |
+
+SceneRenderer sits above Game in the module DAG and a headless host never links it. The bridge is installed as the Scene's render hook when the library loads: a host that links the renderer draws scenes, and a host that does not has no hook and simply never draws. Calls up from lower tiers go through hooks like this one, never through an include.
+
+## One class, many files
+
+The split follows UE's `IRendererModule` / `FSceneRenderer`: code outside the module holds an `ISceneRenderer` (`ISceneRenderer::Create()`), and the module's own entry points that take one (the scene render hook, scene captures, the parity dump, the particle and sector-proxy submitters) turn it back into the private class with `ToSceneRenderer`. Calls inside the module go straight to the `final` class, so nothing on the hot path is virtual. A call a host needs is added to the interface as a pure virtual and marked `override` on the private class; a static helper is declared on the interface and forwards to the private one in `ISceneRenderer.cpp`.
+
+The private class's per-feature data sits in base structs, one Impl header each: `SceneRendererGiState.h`, `SceneRendererShadowState.h`, `SceneRendererVsmState.h`, `SceneRendererMeshletState.h`, `SceneRendererMegaLightsState.h`, `SceneRendererPostState.h`, `SceneRendererDecalState.h` and `SceneRendererSkyState.h`. They hold data only and keep the `m_` names, so the member functions read them exactly as before. `SceneRendererPrivate.h` includes them right before the class because they name its namespace-scope types. A member whose type or initializer names something declared inside `SceneRenderer` (a nested type, a static constant, another member) stays on the class; so does anything with a non-trivial lifetime (a job, a thread, a `Scope`), because the bases are destroyed after the class's own members.
+
+`SceneRenderer` is a single large class whose member functions are spread over files named for the feature they implement. The split is by feature, not by layer, so a pass's resources, its cvars and its recording code live together.
+
+| File | Owns |
+|---|---|
+| `SceneRenderer.cpp` | The frame itself (`RenderFrame`, `BeginScene`, `EndScene`, `RenderPreparedFrame`), lighting, the sky and the translucent pass |
+| `SceneRendererFrameGraph.cpp` | Registering the frame phases in the graph and rebinding their imports |
+| `SceneRendererGeometry.cpp` | The G-Buffer draw plan, meshlet and Virtualized Geometry paths, decals |
+| `SceneRendererCulling.cpp` | The CPU and GPU cull, the Hi-Z pyramid, clustered lighting, instancing plans, GPU foliage |
+| `SceneRendererShadows.cpp` (the caster rules and the console variables several techniques read, declared in `SceneRendererShadowsShared.h`), `SceneRendererShadowsCsm.cpp`, `SceneRendererShadowsVsm.cpp`, `SceneRendererShadowsLocal.cpp`, `SceneRendererShadowsLocalVsm.cpp`, `SceneRendererShadowsRayTraced.cpp`, plus `SceneRendererShadowOcclusion*.cpp` | Shadows by technique: the sun's cascades with their static cache and the GI shadow map, the sun's virtual shadow map clipmap, the local shadow atlas, paged local virtual shadow maps, ray-traced sun shadows, and shadow-view occlusion |
+| `SceneRendererSkinCache.cpp` | The skin cache: each animated mesh skinned once per frame into a vertex buffer the shadow, depth and G-Buffer passes draw from |
+| `SceneRendererGi.cpp` (shared cvars, light records, the pipeline resolve), `SceneRendererGiSdf.cpp`, `SceneRendererGiProbes.cpp`, `SceneRendererGiScreenProbes.cpp`, `SceneRendererGiDenoise.cpp`, `SceneRendererGiSdfReflect.cpp`, `SceneRendererGiAsync.cpp`, `SceneRendererSurfaceCache.cpp`, `SceneRendererProbes.cpp`, `GiPipeline.cpp` | Global Illumination: the SDF, probes, surface cache, gather and denoise |
+| `SceneRendererRayScene.cpp` | The ray-tracing scene every ray-traced pass reads: instance records, pre-skinning, terrain tiles, the TLAS build |
+| `SceneRendererPost.cpp` (the chain's orchestration), `SceneRendererPostGraph.cpp` (the post graph's passes, imports and slices), one file per technique (`SceneRendererPostTemporalResolve.cpp`, `SceneRendererPostExposure.cpp`, `SceneRendererPostTonemap.cpp`, `SceneRendererPostBloom.cpp`, `SceneRendererPostDepthOfField.cpp`, `SceneRendererPostMotionBlur.cpp`, `SceneRendererPostAmbientOcclusion.cpp`, `SceneRendererPostReflections.cpp`, `SceneRendererPostTranslucency.cpp`, `SceneRendererPostLighting.cpp`, `SceneRendererPostLensFlare.cpp`, `SceneRendererPostMaterial.cpp`, `SceneRendererPostDebugViews.cpp`), plus `SceneRendererPostTechniques.cpp` and `SceneRendererPostBudget.cpp`; a console variable two of them read is declared in `SceneRendererPostShared.h` | The post chain: TAA, upscaler hand-off, bloom, exposure, tonemap. Its passes declare their image usage to the graph; a transition still written by hand carries a comment naming what the graph cannot see there (a cross-slice guard for a skipped slice, a raw image an SDK or a per-view framebuffer takes, the `r.RDG.PostChain 0` path) |
+| `SceneRendererLocalExposure.cpp`, `SceneRendererSssBlur.cpp` | Local exposure and the screen-space subsurface blur |
+| `SceneRendererPipelines.cpp` | Shader and pipeline creation for every pass, with the capability probes |
+| `SceneRendererExtensions.cpp` | The registered extension passes, see [Extend the renderer](/docs/rendering/extending-the-renderer/) |
+| `ScalabilityTiers.cpp`, `QualityAutoTier.cpp`, `DeviceProfiles.cpp` | Quality tiers, the auto-tier and device profiles |
+
+A feature that is large enough to have its own state gets its own file and a class in `Api/Renderer/` (`ShadowAtlasAllocator`, `LocalVsmPagePool`, `FGaussianSplatRenderer`, `FAudioOcclusionTracer`). The class holds the CPU half that a test can exercise without a device; the `SceneRenderer` member function records it.
+
+## The frame, from the game thread to the GPU
+
+A frame has a produce half and a consume half.
+
+1. **Produce (game thread).** `BeginScene` resolves every `r.*` quality variable into the renderer's produce-owned options (`ApplyOptionsFromCVars`), decides which authority resolves anti-aliasing (`ResolveAntiAliasingAuthority`), and starts a frame packet. The bridge then submits what the world contains: `SubmitStaticMesh`, `SubmitSkinnedMesh`, lights, decals, fog volumes and the rest. `EndScene` finishes the packet (`FinalizeSceneData`).
+2. **Hand-off.** The packet lands in one of the produce slots, and the consume side points at it with `PrepareConsume`. Options are snapshotted at that moment into the consume-owned copy, so a cvar that changes mid-frame cannot change a pass that has already read it. The produce side never writes what the consume side reads.
+3. **Consume (render recording).** `RenderPreparedFrame` calls `BeginSceneGpu`, which realizes resources from the snapshot (a resize, a tier change that needs different targets), then `RenderFrame`, which records the passes into the frame's main command buffer.
+
+The engine records scene rendering inside `Engine::Tick`, between `Renderer::BeginFrame` and the UI. Nothing renders after the swapchain pass; overlays draw last onto the presentable target so they never enter the temporal history, the upscaler or the exposure histogram.
+
+## Inside `RenderFrame`
+
+`RenderFrame` is one long function, and its shape is what you edit most. It follows three rules.
+
+- **Gates stay in `RenderFrame`.** Whether a phase runs this frame (a tier switch, a cvar, a capability, the view kind) is decided in the function; the phase body is the existing member function. The graph schedules the body but never decides whether to run it.
+- **Every phase is a graph pass.** The part of the frame that used to record between the graph's slices is now registered as one pass per `EFramePhase`, in frame order (`FFramePhaseSchedule`). `RunFramePhase(phase, body)` runs the pass for that phase with the body as its callback; if the graph or the phase is not built, the body runs inline.
+- **Slices run in frame order.** One graph spans the frame. It is resolved once (`PrepareFrameGraphPrologue`), and `RunPasses(graph, begin, end)` runs a slice of it where the frame reaches that point. Between slices the frame records code the graph does not see; that is why imported resources are rebound (`BindFramePhaseImports`) right before the pass that uses them.
+
+Extension passes registered through `FRenderPassExtensions` run at six fixed points of this order (`ERenderPassPoint`); each point has its own graph that the renderer rebuilds when the registry's generation moves.
+
+## Views
+
+The primary view is view 0. Every view (a scene capture, a reflection probe face, an editor viewport) owns one `SceneRenderer::FSceneViewState`, after UE's `FSceneViewState`: its targets, temporal histories, exposure, previous view-projection, upscaler context, the clustered light list, froxel fog, clouds, contact shadows, the world light grid, the translucency volume, the terrain node records, and the per-frame-in-flight constant buffers and descriptor sets its passes write. `BindView` points the renderer at a view's state (`m_view`); nothing is copied. Those `[FRAMES_IN_FLIGHT]` buffers are the view's transient ring, so a later view in the same frame never rewrites a constant or set an earlier view's commands still read.
+
+A member of `SceneRenderer` itself is shared by every view. Anything a pass writes from the bound camera or binds to the view's targets belongs in `FSceneViewState`; leaving it on the renderer makes Vulkan report a set updated while still in use, or makes one pane draw with another pane's camera. State that feeds frame-wide work (the instance cull's compacted slots, virtual shadow map pages, ray-traced local-shadow history, contact shadows) runs for the primary view only, and a secondary view skips it rather than touching the primary's history. `Shutdown` drops the secondary states first, while the device still exists.
+
+## The retained render scene
+
+`r.RenderScene.Retained` (default 1; 0 is the gather path, kept for A/B) keeps every mesh render proxy in an `FRenderScene` (`Api/Renderer/RenderScene.h`) between frames, after UE's `FScene`, GPUScene and CacheMeshDrawCommands. The scene belongs to the Scene (`GetRetainedRenderScene`), so every view and renderer drawing it shares one copy, and the renderer holds a reference while a frame reads it.
+
+- **Feeding it.** The bridge enqueues `Add`, `Remove`, `UpdateTransform` and `UpdateState` from the dirty sources `FMeshRenderProxyCache::RefreshDirty` already has: a proxy whose matrix moved sends the matrix, one whose mesh, material, draw flags, draw distance, emissive scale or custom primitive data changed sends its state. The scene applies the queue in enqueue order (`ApplyPending`), stamping the frame a primitive last moved.
+- **Drawing from it.** A simple proxy (one enabled mesh, no per-view behaviour) carries its draw in the scene: mesh, material, surface type, draw distance, emissive scale and its physics-body and Movable flags. `SubmitRetainedPrimitives` submits every live one through a cached mesh draw command kept per primitive and rebuilt only when its state version changes; `GetRetainedCommandsBuilt` and `GetRetainedCommandsReused` count both. The bridge gathers only the proxies that are not simple.
+- **Structural changes.** A create, destroy or component add still re-collects the proxies' component pointers, but `FMeshRenderProxyCache::Sync` now carries every surviving entity's refresh state across and reports `GetLastSyncAdded` and `GetLastSyncRemoved`. The bridge carries the retained draws the same way, so a spawn builds one entry. The lists accumulate until the bridge calls `AcknowledgeStructure`, so a rebuild a different caller triggered is not lost.
+- **What it keeps.** Packed per-primitive arrays (entity, flags, mesh and material ids, GPU-scene slot, world matrix, local and world bounds), a stable index per primitive (a freed index is reused by the next Add), and per-pass command lists (depth prepass, G-Buffer, shadow, custom depth) built when the primitive is added or its state changes.
+- **The primitive buffer.** One 128-byte `MowoPrimitiveData` record per primitive, declared once in `Shaders/Shared/PrimitiveData.hlsli`: local bounds, flags, material, lightmap and previous-transform indices, the GPU-scene slot, the world bounding sphere and eight custom floats. A MeshRenderer's `customPrimitiveData` (up to 32 floats) lands in the record, and the floats past eight in a second buffer at `index * PRIMITIVE_CUSTOM_EXTRA_STRIDE`. The renderer uploads both in `UploadRetainedScene` through `FGpuSceneBufferSync`, which replays the scene's update log since that buffer copy last synced, so a frame that moved one primitive writes one record. The instance-slot lists and the per-draw previous models use the same log and sync. Custom data never enters a `DrawCommand`, so it cannot split an instanced run. A shader reads it with `GetPrimitiveCustomData(primitiveIndex, i)` (`Shaders/Public/PrimitiveData.hlsli`) after declaring the two buffers under its own bindings. Nothing binds the buffers yet; the PerInstanceCustomData material node is the first reader.
+- **Views.** `CullView` tests the packed world bounds against a view's planes, a whole 64-bit word per task on the job system, into a bitset (unbounded primitives are visible to every view); `GatherCommands` picks a pass's cached commands by that bitset; `SortCommands` and `BuildRuns` order them by material then mesh and group them into instance runs. `SubmitStaticMesh` stays the path for particles, cloth, debug draw and everything that is not a mesh render proxy.
+
+## Options, tiers and cvars
+
+Every feature has a console variable, and a quality tier is a table of values for them. `ScalabilityTiers.cpp` holds the tier table. The rule that keeps tiers honest is `-1`: a cvar of `-1` follows the tier, and `0` or `1` forces the feature at any tier. `ApplyOptionsFromCVars` is where `-1` is resolved into the produce-owned `Options` struct that every pass reads. A new feature adds a field to `Options`, a row to the tier table, a cvar that defaults to `-1`, and an editor control in the same change.
+
+Device profiles (`DeviceProfiles.cpp`) match the GPU by vendor, name, VRAM and driver and cap the tier or set cvars before the first frame; the auto-tier (`QualityAutoTier.cpp`) picks a tier for the machine when none is set.
+
+### Memory and upload budgets
+
+Uploads share one per-frame byte budget through `FGpuUploadQueue` (RHI): asset drains, texture mips, virtual-texture pages (budgeted in bytes) and geometry pages draw from it, so a camera cut no longer uploads the sum of four separate budgets in a frame. The meshlet pools are sized from the driver's local memory budget, falling back to dedicated VRAM, so an integrated GPU no longer gets the floor pool from its token dedicated memory. The render graph sums each pass's resource sizes into the per-pass VRAM and estimated traffic the Profiler's Timers show.
+
+## Pipelines and capability probes
+
+`SceneRendererPipelines.cpp` creates the shaders and pipelines. Each variant is loaded from the shader archive and probed: a variant the archive does not contain on the active backend (mesh pipelines on D3D11, a skinned meshlet stage that is not packed for a target) makes the renderer take the classic path instead of failing. A probe asks the question the pass asks before it binds, never a neighbouring one, because a mismatch between the gate and the bind is a hole in the G-Buffer or an empty root parameter. [Shaders](/docs/rendering/shaders/) covers how blobs are built and named, and [Material and shader compile pipeline](/docs/rendering/material-and-shader-compile-pipeline/) covers graph materials.
+
+## Adding a pass
+
+1. Decide whether the work belongs at one of the six extension points. If it does, register a `FRenderPassExtensionDesc` and stop; no renderer change is needed.
+2. If the pass needs a place in the core frame, add an `EFramePhase` value in `FramePhaseSchedule.h` in frame order, give it a name in `FFramePhaseSchedule::Name`, declare the resources it reads and writes in `Declare`, and wrap its body in `RunFramePhase` where `RenderFrame` reaches it.
+3. Create its resources in `BeginSceneGpu` from the consume options, import the persistent ones into the graph (`CreateFramePhaseImports`) and bind them (`BindFramePhaseImports`).
+4. Add the cvar, the tier row, the debug view and the editor control, and the test that drives it headless where the CPU half allows.
+
+## Related
+
+- [Render graph and passes](/docs/rendering/render-graph-and-passes/)
+- [Scene proxy and culling](/docs/rendering/scene-proxy-and-culling/)
+- [Shadow and GI internals](/docs/rendering/shadow-and-gi-internals/)
+- [Material and shader compile pipeline](/docs/rendering/material-and-shader-compile-pipeline/)
+- [RHI](/docs/rendering/rhi/)

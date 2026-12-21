@@ -1,0 +1,87 @@
+---
+title: Reverse-Z depth convention
+description: The scene depth convention, reverse-Z with a float depth buffer, the helper and constant behind it, the baseline rows that guarded the flip, what is open.
+order: 12
+sources:
+  - Engine/Modules/Math/Include/Mat4.h
+  - Engine/Modules/Math/Include/DepthConvention.h
+  - Engine/Modules/AssetSystem/Include/HiZOcclusion.h
+  - Engine/Shaders/Public/DepthMath.hlsli
+  - Engine/Shaders/Public/MowoDepth.hlsli
+  - Engine/Modules/SceneRenderer/Source/SceneRendererPipelines.cpp
+  - Engine/Modules/SceneRenderer/Source/SceneRendererGeometry.cpp
+  - Engine/Modules/RHI/Include/Pipeline.h
+verifiedAt: d6595b8426
+---
+
+ROADMAP section 37.1 decided that reverse-Z follows UE5. The flip has landed: `FDepthConvention::kReverseZ` is true, `Mat4::ScenePerspective` and `SceneOrthographic` map near to 1 and far to 0 with a finite far plane, the scene depth (D32F) clears to 0.0, scene passes compare `Greater` or `GreaterEqual`, and "sky" is `depth <= 0.0`. Shadow maps and the GI surface-card capture keep standard depth on purpose. `MOWO_REVERSE_Z` in `MowoDepth.hlsli` and `FDepthConvention::kReverseZ` in `Math/DepthConvention.h` must change together.
+
+## Why
+
+A float depth buffer has most of its precision near 0. Standard depth puts the near plane at 0 and spends the precision where a perspective projection already has plenty, which is the near range; reverse-Z puts far at 0 and the two distributions cancel, giving near-uniform precision over the whole range and removing the need for a large near plane. The camera-relative matrices (`ViewProjectionRel`) already remove the translation error at far distances, so depth precision is the remaining far-range limit.
+
+## Every consumer, grouped
+
+Counted from the tree at this commit; the groups are the work units.
+
+- **Projection construction.** `Mat4::Perspective` and `Mat4::Orthographic` in `Math/Mat4.h`. Callers: `Camera.cpp`, `CameraComponent.cpp`, `MGameEngine.cpp`, `SceneCaptureSystem.cpp`, `SceneRendererProbes.cpp` (cube probes), `SceneRendererShadowsCsm.cpp`, `SceneRendererShadowsVsm.cpp` and `SceneRendererShadowsLocal.cpp` (light projections), `FoliageImpostorBaker.cpp`. `AssetSystem/Frustum.h` extracts planes assuming `[0,1]` with near at 0.
+- **Shadow maps.** Stay standard-Z on purpose (the orthographic cascade and cube-face depths are not scene-depth readers). They keep their own convention and the helper has a separate constant for them; the shaders that mix the two (`ShadowSampling.hlsli`, `VsmMarkFromDepth`, `LocalVsmMarkFromDepth`, `CsmStaticScroll`) must say which depth they hold.
+- **Pipeline state.** The 19 `Less` or `LessEqual` compare sites in `SceneRenderer/Impl` (`SceneRendererPipelines.cpp` 7, `SceneRendererGeometry.cpp` 6, point cloud 3, surface cache 1 and 2, meshlet fallback 1), plus the four RHI translations of `CompareOp` (Vulkan, D3D12, D3D11, Metal pipeline and sampler files). Comparison samplers (`*Sampler.cpp` in each RHI, 4 sites each) compare a shadow depth and stay standard.
+- **Depth clears.** `D3D12DynamicRHI.cpp:250`, `D3D12ParallelRecorder.cpp:131`, `D3D12Image.cpp:253` (the optimized clear value), `MetalFramebuffer.cpp:85`, and the Vulkan and D3D11 equivalents. All hard-code 1.0 today; step 4 below routes them through one `RHI` function.
+- **Depth bias.** `GraphicsPipelineSpecification::DepthBiasConstant` and the slope term with `QuantizeDepthBias`. The sign flips under reverse-Z.
+- **Shader sky tests and far checks.** `depth >= 1.0`, `depth == 1.0`, `depth < 1.0` and similar in about 40 shader files, among them `DeferredLighting`, `DecalProjector`, `Skybox`, `SkyboxOrtho`, `AtmosphereComposite`, `CloudLayer`, `Underwater`, the whole `GI/` and `PostProcess/` families (`GTAO`, `SSGI`, `SSR*`, `TAA`, `TSRResolve`, `MotionBlur*`, `DoFCoC`, `RTAO`, `ReflectionResolve`, `DenoiseGuides`), `MegaLights*`, `ContactShadow*`, `RTSunShadow`, `VoxelGBuffer`, `WorldWidget`, `HairStrands`, `FoliageImpostor`, `PointRasterResolve`.
+- **Linearisation.** `Shaders/Public/DepthMath.hlsli` already carries `LinearizeDepth` (and `LinearizeDepthProj` off the matrix); its header records seven hand-copied bodies that once disagreed. Several shaders still inline their own.
+- **Hierarchical depth.** `HiZCull.hlsli` and `GpuCullDraws.comp.hlsl` build and read a max (or min) depth pyramid; the reduction operator and the occlusion comparison both invert.
+- **Reprojection.** `TAA`, `TSRResolve`, `GiTemporal`, `SSRTemporal`, `SSGITemporal`, `MegaLightsTemporal` reconstruct a previous-frame position from depth.
+- **World position reconstruction.** `InvViewProjection` times clip position with the depth value, in dozens of shaders; the camera-relative variant reconstructs relative to `ViewOrigin`. The matrices change; the shader code does not, provided every reader takes depth straight from the buffer.
+- **Vendor upscalers.** `D3D12UpscalerBackend.cpp:1419` and `VulkanUpscalerBackend.cpp:659` document "forward-Z, near to 0, far to 1" and pass no inverted-depth flag. Each vendor SDK has an inverted-depth flag and an infinite-far flag; the flip sets the former.
+- **Editor and tools.** `Grid.hlsl`, `EditorPrimitive.hlsl`, `SelectionMask.hlsl`, picking readbacks, and any C++ that reads a depth image back (`SceneParticleCollision.cpp`, the readback tests).
+
+## One helper
+
+`Engine/Shaders/Public/MowoDepth.hlsli` is the only place a shader may know the convention. It defines `MOWO_REVERSE_Z` (1), `MowoFarDepth()`, `MowoNearDepth()`, `MowoIsFar(depth)`, `MowoIsNear(depth)`, `MowoDepthCloser(a, b)`, `MowoDepthFarther(a, b)` and forwards `LinearizeDepth` and `LinearizeDepthProj` from `DepthMath.hlsli`. The C++ side has the same constant in one header so the projection, the clear, the compare op, the bias sign and the vendor flag are all derived from it.
+
+## Detection row
+
+`depth-convention-test` renders a scene with a known near box and a known far wall plus sky, then:
+
+1. Reads the depth buffer and asserts `near box < wall < sky` under the current convention using `MowoIsFar` semantics, so a flip that missed the clear or the compare fails here first.
+2. For each consumer family, asserts that a pass fed the scene produces a result that depends on the convention being right: the decal pass paints only on the wall (not the sky), the deferred pass lights the box and leaves the sky, GTAO is zero on the sky, SSR does not hit the sky, TAA reprojection of a static scene is the identity, the Hi-Z occlusion test hides a box behind the wall and keeps one in front.
+3. Runs on d3d12 and vulkan; it was written green on standard depth and stays green under reverse-Z.
+
+A pass reading depth on the wrong convention fails one of those lines, which is the row's reason to exist.
+
+## Status
+
+Done: the helper and the routed shaders, the C++ constant, the projection (`ScenePerspective`, `SceneOrthographic`, used by every scene camera, the editor cameras, asset preview and thumbnails), the clear value on every scene framebuffer (`FramebufferSpecification::DepthClearValue`, copied to the D3D12 optimized clear value through `ImageSpecification::DepthClearValue`), the scene compares (`SceneDepthLess`, `SceneDepthLessEqual`, the bias sign), `Frustum` (the near and far planes swap), the vendor upscaler and frame-generation inverted-depth flags and the XeFG synthesised projection, and the near and far extraction from a projection (`FDepthConvention::ExtractNearFar`, because `m23 / m22` is the far plane under reverse-Z).
+
+The shader sites that needed more than a sky test: the Hi-Z build, lookup and occlusion predicate (the pyramid keeps the farthest depth, which is a min under reverse-Z) and its CPU mirror `HiZOcclusion.h`; `MowoLinearizeDepth` for every near/far linearisation (`DepthMath.hlsli`, MegaLights, contact shadows, forward and deferred fog slices, the point-layer composite, the WBOIT weight); `LinearizeDepthProj` (its clamp assumed a negative denominator); the visibility-buffer depth keys of the software rasteriser and the point rasteriser (`MowoDepthKey`: `~asuint(z)` so the atomic min still picks the nearest); every `Position.z > sceneDepth` overlay test (`MowoDepthBehind`); the near and far clip points of the sky, atmosphere, cloud and fog ray reconstruction; the editor and gameplay picking rays; the 8-bit depth stash in the bent-normal target (`MowoStandardDepth`).
+
+GTAO used to take its view position from `Projection[3][2] / (depth + Projection[2][2])`, which is the true linear depth scaled by about 1 / near; its occlusion radius therefore acted at a tenth of its size and a flat floor self-occluded. It now uses `LinearizeDepthProj` on the matrix entries. The AO view of the passes scene went from a grey floor (cell values 184 to 236) to white with a soft contact shadow under the box (248 to 255), and the lit depth-convention frame brightened by 2 to 5 in its floor cells; those two frames (and their edge rows) were re-recorded on both backends.
+
+Baseline: `RendererTests/Baselines/depth-flip-baseline.txt` holds a 4x4 luminance grid per scene and backend, recorded at standard depth, for the lighting audit, decal, depth convention, capsule shadows, hair, custom depth, depth prepass, local VSM, debug views rows, plus `depth-convention-passes-test` (AO, SSR, fog, DoF, GI and depth-view frames, each in an upper, a lower and an edge-energy view). Every frame matches after the flip on d3d12 and vulkan with nothing re-recorded, because no frame changed beyond the tolerance of 4 per cell. `MOWO_BASELINE_STRICT=1` fails a row on a mismatch; `MOWO_BASELINE_DUMP=<dir>` writes each frame as a PPM for looking at.
+
+Each pass in `depth-convention-passes-test` was shown to change a baseline frame when only that pass's shaders were compiled with `MOWO_REVERSE_Z` flipped: GTAO (cell delta 5), SSR (80), the deferred depth view (255), DoF (6). The GI scene did not change when the screen-probe, SSGI and GI temporal shaders were flipped, so GI is covered only by the families below, not by this row.
+
+Rows after the flip: every depth, tsr, upscal, decal, fog, vsm, meshlet and reflect row passes on d3d12, vulkan and d3d11. The `nv.sl.dlss_g` swapchain validation errors that fail some vulkan rows under `mbt test` (the layout of Streamline's fake swapchain buffer) and the frame-generation swapchain rows come from DLSS-G, not from depth.
+
+DoFCoC reads the camera's real near and far planes, and the probe, planar and foliage-impostor captures use the scene projection, clear value and compare, so a fog or depth lookup made inside a capture reads the right slice. The planar capture reuses the scene projection, so it needed this to render at all under reverse-Z.
+
+Later changes that touch the depth readers: the Hi-Z pyramid takes each view's aspect (the longer side keeps `r.HiZ.Size`, the shorter its power-of-two share), the GPU cull runs the same two phases for secondary views, the screen-space Global Illumination path that the passes row listed under GI was deleted (each tier runs one gather), and every shader takes its view data from the shared `MowoView.hlsli` contract, whose `ClipToPrevClip` is unjittered.
+
+## Steps
+
+1. **Row first.** `depth-convention-test` against the standard convention. Done.
+2. **Add `MowoDepth.hlsli` and `MOWO_REVERSE_Z`.** Done.
+3. **Migrate shader families to the helper, behaviour-preserving.** Done.
+4. **Route the C++ through one place.** Done (`DepthConvention.h`, `SceneDepth.h`).
+5. **Make Frustum, Hi-Z and the culling shaders convention-aware.** Done.
+6. **Vendor upscalers read the convention.** Done.
+7. **Flip.** Done; the Metal rows are in the ledger of `mac-bring-up.mdx` because Metal cannot be built here.
+8. **Remove the standard-Z branch** one release later.
+
+## Risks
+
+- A pass that samples depth through a comparison sampler on a scene depth (rather than a shadow depth) would silently invert; step 3 reads each sampler use.
+- Anything that stores a depth value in a non-float format (a packed visibility buffer, a 16-bit copy for picking) loses the precision win and may need its own encoding.
+- Shipped content that baked a depth (impostor atlases) is regenerated at the flip.

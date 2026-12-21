@@ -1,0 +1,74 @@
+---
+title: Chunk store and manifest format
+sidebarTitle: Chunk store
+description: The content-addressed chunk store and build manifest the engine setup installs from, how mbt package-editor writes them, and how the installer reads them.
+order: 11
+sources:
+  - Engine/Modules/EngineInstall/Include/EngineRelease.h
+  - Engine/Modules/EngineInstall/Source/EngineInstaller.cpp
+  - Tools/MowoBuildTool/src/MowoBuildTool.Core/Packaging/ChunkStore.cs
+  - Tools/MowoBuildTool/src/MowoBuildTool.Core/Packaging/FastCdc.cs
+  - Tools/MowoBuildTool/src/MowoBuildTool.Core/Packaging/EngineSetupPackager.cs
+  - Tools/MowoBuildTool/src/MowoBuildTool.Tests/Packaging/ChunkStoreTests.cs
+verifiedAt: 163add364
+---
+
+This is the format the engine setup installs from and the writer `mbt package-editor` ships it with (BuildPatchTool's role in Unreal). `FEngineInstaller` reads it from a folder (`FFolderEngineInstallSource`, the folder setup's `Payload/`) or from a pack file (`FPackEngineInstallSource`, the payload inside the single-file setup); nothing fetches it over a network.
+
+## Layout
+
+A store is a directory (or the same tree packed into one file) whose root is the source's content URL:
+
+```text
+manifest.yaml
+chunks/<first two hex of sha256>/<sha256>.zst
+```
+
+`<sha256>` is the lowercase hex SHA-256 of the chunk's **uncompressed** bytes. A chunk is stored once however many files use it. The installer reads `<contentUrl>/chunks/<ab>/<sha256>.zst` <Source path="Engine/Modules/EngineInstall/Source/EngineInstaller.cpp" />.
+
+## Manifest
+
+```yaml
+chunk_size: 1048576
+files:
+  - path: MowoEditor.exe
+    sha256: "<whole file, 64 hex>"
+    size: 73400320
+    chunks:
+      - sha256: "<64 hex>"
+        size: 1048114
+        zsize: 612345
+```
+
+It is plain YAML (LF, 2-space indent, hash strings quoted so they never read back as numbers). The installer hashes the bytes it fetched, never a re-serialised form, so what `mbt package-editor` wrote is what the release's `manifest_sha256` covers.
+
+What `FEngineManifest::Parse` enforces, and so what a writer must guarantee:
+
+| Rule | Why |
+|---|---|
+| `path` is relative, forward slashes, no `..` | `SafeRelativePath`: a manifest is data read from a file that may have been edited |
+| `sha256` of a file is 64 hex characters | the install verifies every file after assembly |
+| each chunk `size` is between 1 and 64 MiB | the installer allocates a chunk's size before reading it |
+| the chunk sizes of a file add up to its `size` | a mismatch rejects the whole manifest |
+| `zsize` is the exact byte size of the stored `.zst` | a resumed read is checked against it |
+
+`chunk_size` is informational. The installer does not assume a fixed size: it computes each chunk's offset as the running sum of the sizes before it and reuses a chunk the previous install already holds by hash at that offset, so content-defined chunk sizes need no installer change.
+
+## Chunk bytes
+
+Each `.zst` is one zstd frame of the chunk. The installer decompresses with the frame's content size (the manifest `size`) and then checks the SHA-256, so a frame must carry its decompressed size in its header (zstd's default). `mbt package-editor` compresses at zstd level 12 with `MowoIoStore zstd-batch` (built beside MpfBuilder, which links the vendored zstd: one process compresses the whole store), else a `zstd` executable on `PATH`; with neither it writes a frame of uncompressed ("raw") blocks, which every decoder reads and which makes the setup as large as the data. Build MowoIoStore on the packaging machine.
+
+## Chunk boundaries
+
+`ChunkStore.Publish` cuts every file with FastCDC <Source path="Tools/MowoBuildTool/src/MowoBuildTool.Core/Packaging/FastCdc.cs" />: a 64-bit gear hash over the bytes with normalised chunking (a stricter mask until the average size, a looser one after). Defaults are 256 KiB minimum, 1 MiB average and 4 MiB maximum; the average must be a power of two and the maximum at most 64 MiB. The gear table comes from a fixed seed, so a file's boundaries never depend on the tool build.
+
+The point of content-defined boundaries: an insertion or a size change inside a pak moves only the chunk it lands in and the one after it, and every later chunk keeps its bytes and so its hash. Fixed-size chunks would change every chunk after the edit. Together with the stable entry order of `mbt package --based-on` (see [Releases](/docs/shipping/releases/)), a texture change in a 2 GiB build is a few chunks. `ChunkStoreTests` and the `packaged-release-patch` row measure it.
+
+## Writing
+
+`mbt package-editor` calls `ChunkStore.Publish` over the packaged editor folder (`EngineSetupPackager.WriteOffline`) and writes `manifest.yaml` and `chunks/` into the setup's payload, beside `release.yaml` (`FEngineRelease`: the version, platform and the SHA-256 of the manifest bytes). A chunk already present in the output folder is not rewritten.
+
+## What the installer does with it
+
+- `FEngineInstaller::FetchManifest` reads `manifest.yaml` from the source and refuses it unless its bytes hash to `release.yaml`'s `ManifestSha256`.
+- Every chunk is checked against its hash after decompression, every assembled file against the manifest's file hash, and the staged tree against its signed module list before the rename (see [Engine install](/docs/shipping/engine-install/)).

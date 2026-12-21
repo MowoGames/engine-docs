@@ -1,0 +1,118 @@
+---
+title: Material and shader compile pipeline
+description: How a material graph becomes HLSL, a hash and a set of shader blobs, how the renderer asks for a missing one, and the limits and error paths along the way.
+order: 22
+sources:
+  - Engine/Modules/AssetSystem/Source/MaterialGraph.cpp
+  - Engine/Modules/AssetSystem/Source/MaterialAsset.cpp
+  - Engine/Modules/AssetSystem/Source/MaterialShaderStats.cpp
+  - Engine/Modules/AssetSystem/Include/MaterialShaderStats.h
+  - Engine/Modules/Renderer/Include/MaterialShaderCompileService.h
+  - Engine/Modules/Renderer/Source/MaterialShaderCompileService.cpp
+  - Engine/Modules/SceneRenderer/Source/SceneRendererPipelines.cpp
+  - Engine/Modules/EditorAssetFramework/Include/MaterialShaderCompiler.h
+  - Engine/Modules/EditorAssetFramework/Source/MaterialShaderCompiler.cpp
+  - Engine/Modules/EditorAssetFramework/Include/MaterialShaderServer.h
+  - Engine/Modules/EditorAssetFramework/Source/MaterialShaderServer.cpp
+  - Engine/Modules/MaterialEditor/Source/MaterialEditorPanel.cpp
+  - Engine/Modules/RHI/Include/ShaderPermutation.h
+verifiedAt: 37c95f4067
+---
+
+A material graph is data. To draw with it the engine needs HLSL, a stable name for that HLSL, and compiled blobs for every pass that draws materials on the active backend. This page follows one graph through those steps. [Shaders](/docs/rendering/shaders/) covers the blob format, binding macros and the build tool side; this page covers the front half and the hand-off.
+
+## Overview
+
+| Step | Where | Output |
+|---|---|---|
+| Resolve | `MaterialGraph::Resolve` | A flat graph with function calls inlined and static switches folded |
+| Emit | `EmitCompiledShader` | HLSL text, the texture slot table, parameter layout, flags |
+| Name | the same function | An FNV-1a 64-bit hash of the text: the shader's identity |
+| Register | `MaterialAsset` at GPU create | The hash on the `Material`, the text with the compile service |
+| Request | the renderer, on first draw | A background compile when the archive does not have the hash |
+| Compile | build tool | Blobs for every pass template and permutation |
+| Pick up | the renderer | A retry when the service's generation moves |
+
+## Resolve
+
+A graph can contain material function calls and static switch nodes. Neither exists in the emitted shader.
+
+- **Function calls** are inlined: the called function's graph is copied into the caller with its pins connected. A refusal raised inside an inlined body names a node of the resolved graph, which the author cannot see, so the error is mapped back through an origin table to the call node (`Resolve` fills `origin`; `EmitCompiledShader` rewrites `errorNode`).
+- **Static switches** are folded with a `FStaticSwitchSet`: each static bool node takes the value from the set, or its default. A graph with N switches has 2^N sources. `r.Material.MaxStaticPermutations` (default 32) bounds that before anything is emitted, because the cook compiles one source per template per target for each. A graph that crosses the ceiling is refused with an error naming the switch that crossed it.
+
+An instance has no graph of its own. It compiles its **root's** graph at its own set of static switches, which is how an override row on an instance selects a permutation, and how an instance of a graph material renders through the compiled path at all instead of the uber fallback.
+
+## Emit and the checks that refuse a graph
+
+`EmitCompiledShader(switches)` resolves, then `EmitCompiledResolved` writes the HLSL. Along the way it collects the things the renderer needs beside the text: the slot table of unique textures, the runtime parameter layout, whether the graph has World Position Offset and its bound, the Substrate top-layer constants, and whether the graph reads the scene.
+
+A graph is refused, with the offending node recorded, when:
+
+- it uses more than 8 unique textures;
+- its runtime parameters need more than `kGraphParamLanesMax` lanes (64): vectors take a lane each and scalars pack four to a lane;
+- a material-layer value feeds a value pin, or a value feeds a layer pin;
+- a Substrate slab feeds a value pin or a value feeds a slab pin, or the Substrate slot gets something that is not a slab or a layer blend;
+- for the UI domain: more than 4 textures, more than 4 parameter lanes (64 bytes), a scene read (Scene Depth, Custom Depth, Custom Stencil), or a texture array.
+
+The Substrate slab is read in one place, and only while `r.Substrate` is on. With it off the link is not even looked for, so a graph that authors a slab emits exactly the bytes it would emit without one. That is what makes the off state identical rather than equivalent. It is emitted before the parameter layout is finalized so a named parameter inside the slab gets its lane like any other.
+
+World Position Offset is emitted with a bound. The emitter evaluates the offset's range at compile time (`FWpoBoundWalk`); if any component is unbounded the bound is the unbounded sentinel, and the author's own ceiling (a clamp the emitter writes into the source) re-tightens it. The bound is what lets the meshlet cull inflate cluster bounds instead of turning per-cluster culling off.
+
+## The hash
+
+The hash is FNV-1a (64-bit) over the emitted source, written as 16 hex digits. It names the shader across the save, the cook and the runtime lookup. Two consequences:
+
+- The hash is **derived, never serialized**. `MaterialAsset` computes it at GPU-create time from the graph. The cook's sidecar and the runtime derive it from the same deterministic text, so an emitter change makes the hashes drift apart, the lookup misses, and the material falls back to the uber path with a log line instead of rendering stale code.
+- Anything that changes the text changes the hash, including the generated comment header, so an emitter change recompiles every material.
+
+## Register
+
+At GPU create, `MaterialAsset` sets the hex id on the `Material`, registers the HLSL with `FMaterialShaderCompileService::RegisterSource`, records the WPO flags and bound and the Substrate top layer, and resolves the slot table's textures (uploading any that are not GPU-ready). The cook names a material whose static-switch permutations reach `r.Material.VariantWarnLimit` (`MaterialVariantReport`), before any draw asks for a variant.
+
+The service keeps the source only while a handler is installed; a game has no use for the text. The material editor also registers the text when you save and asks the compiler for the graph right away, so the compile starts before the reloaded material reaches a viewport.
+
+## Request and pick up
+
+`SceneRendererPipelines.cpp` creates one pipeline per pass for each graph material (`GetOrCreate*GraphPipeline`, called from the G-Buffer, shadow, forward, ray-tracing and post paths). A pipeline lookup that finds no blob for the hash calls `FMaterialShaderCompileService::Request(hex)`. The answer is a state:
+
+| State | Meaning | What the draw does |
+|---|---|---|
+| `Unavailable` | No handler: a packaged game, or a host with no shader compiler | Keeps the fallback and logs the missing blob once |
+| `Compiling` | Queued or running | Keeps the fallback; the renderer retries when `Generation()` moves |
+| `Ready` | Compiled into the cache | If a variant is still missing it is a real gap (a template the graph's domain does not compile) |
+| `Failed` | The compile failed or was cancelled | Keeps the fallback; whoever ran it has reported why |
+
+`Request` is called from the render recording thread and never blocks: the handler only queues. When a compile lands, `NotifyCompiled` moves `Generation()`; each renderer sees the new value at the start of its next frame, drops its cached misses on its own thread and retries. There is no reload and no GPU wait.
+
+## The editor's compiler
+
+The editor installs the handler. `FMaterialShaderCompiler` runs one compile at a time; graphs that miss while one runs go into the next batch. It writes the queued sources to disk and runs `mbt shaders --material-sources ... --material-cache ... --targets <backend>` at below-normal priority. To avoid paying the .NET start for every edit it keeps `mbt shaders --serve` alive (`FMaterialShaderServer`): requests are lines appended to a file the server tails, since the platform process layer has no pipe into a child's stdin, and replies come back as `@serve {...}` lines on the child's output. A server that cannot start, or that dies, hands the batch to a one-shot process, and the editor does not try a server again that session.
+
+The status bar and the progress card read the compiler's counts and can cancel. Leaving the editor kills the compile's process tree, and graphs it had not finished compile again at the next open.
+
+## Where the output goes
+
+Compiled material shaders live outside the engine archive. `FMaterialShaderCache::Directory()` is the open project's shader cache folder for the active backend and the engine's current shaders; `EnsureMounted` mounts it under `Shaders` above `Shaders.mpf`. The engine archive is memory-mapped by every running host and shared by every project, so an editor must never repack it for one project's material. A loose folder per project is read per access and needs no remount when a compile lands in it.
+
+The folder name is a stamp: a hash of the backend and the pass templates' own blobs in the mounted archive. A cache built for other templates (an engine update, a shader edit, another backend) is simply a different folder, so a material compiles again instead of binding blobs whose registers no longer match. In a packaged game the directory is empty and a missing cooked shader is the cook's error, not a runtime compile. The cook-time details (sidecars, the input stamp, the cooked archive) are in [Shaders](/docs/rendering/shaders/#material-shaders).
+
+## Reading the stats
+
+The material editor's stats strip reads compiled results through `FMaterialShaderStatsReader` (the hash spelling, `HashHex`, is shared with the registration) and can ask the compiler for another backend's blobs with the build tool's target spelling.
+
+## Common failures
+
+| Symptom | Cause | Where to look |
+|---|---|---|
+| A material draws as the default and the log names a hash | The archive and the cache have no blob for it, and no handler is installed (or the compile failed) | `FMaterialShaderCompileService::Request` state; the compiler's progress card |
+| Every material recompiles after an engine update | The cache stamp changed with the pass templates | `FMaterialShaderCache::Directory` |
+| A saved material still draws the old look | The compile has not landed; the draw keeps the fallback until `Generation()` moves | the status bar's compile count |
+| An error names a node you did not place | A refusal inside an inlined function body | the origin map in `EmitCompiledShader` |
+| A graph is rejected for permutations | More static switches than `r.Material.MaxStaticPermutations` allows | the error names the switch that crossed it |
+
+## Related
+
+- [Shaders](/docs/rendering/shaders/)
+- [Renderer architecture](/docs/rendering/renderer-architecture/)
+- [Materials](/docs/rendering/materials/)
+- [Shader authoring](/docs/rendering/shader-authoring/)

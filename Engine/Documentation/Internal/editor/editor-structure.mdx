@@ -1,0 +1,161 @@
+---
+title: Editor structure
+description: The editor subsystem collection, asset-editor toolkits, menu and asset type registries, browser data sources and tools framework, and how a module plugs in.
+order: 21
+sources:
+  - Engine/Modules/EditorFramework/Include/EditorSubsystems.h
+  - Engine/Modules/EditorFramework/Source/EditorSubsystems.cpp
+  - Engine/Modules/EditorFramework/Include/EditorToolMenus.h
+  - Engine/Modules/EditorFramework/Source/EditorToolMenus.cpp
+  - Engine/Modules/EditorFramework/Include/InputBehavior.h
+  - Engine/Modules/EditorFramework/Source/InputBehavior.cpp
+  - Engine/Modules/EditorFramework/Include/InteractiveTools.h
+  - Engine/Modules/EditorFramework/Source/InteractiveTools.cpp
+  - Engine/Modules/EditorAssetFramework/Include/AssetEditorToolkit.h
+  - Engine/Modules/EditorAssetFramework/Source/AssetEditorToolkit.cpp
+  - Engine/Modules/EditorAssetFramework/Include/AssetTypeRegistry.h
+  - Engine/Modules/EditorAssetFramework/Source/AssetTypeRegistry.cpp
+  - Engine/Modules/EditorAssetFramework/Include/AssetBrowserDataSource.h
+  - Engine/Modules/EditorAssetFramework/Source/AssetBrowserDataSource.cpp
+  - Engine/Modules/MowoEditor/Source/EditorSubsystem.h
+  - Engine/Modules/MowoEditor/Source/EditorMcpSubsystem.h
+  - Engine/Modules/MowoEditor/Source/PcgGraphEditorPanel.cpp
+  - Engine/Modules/EditorAssetFramework/Include/AssetEditorPanels.h
+  - Engine/Modules/EditorAssetFramework/Include/AssetEditorHost.h
+  - Engine/Modules/EditorAssetFramework/Include/AssetEditorServices.h
+  - Engine/Modules/EditorAssetFramework/Include/AssetEditorModule.h
+  - Engine/Modules/MowoEditor/Source/EditorAssetEditorHost.cpp
+  - Engine/Modules/MowoEditor/Source/MEditorEngineAssetEditors.cpp
+  - Engine/Modules/EditorAssetFramework/Include/AssetEditorFrame.h
+  - Engine/Modules/MowoEditor/Source/AssetBrowserPanel.cpp
+  - Engine/Modules/MowoEditor/Source/AssetTypeIconMap.cpp
+  - Engine/Modules/MowoEditor/Source/EditorNewAssets.cpp
+  - Engine/Modules/MowoEditor/Source/SelectToolMode.cpp
+  - Engine/Modules/MowoEditor/Source/SplineToolMode.cpp
+  - Engine/Modules/MowoEditor/Source/TransformGizmoAdapter.h
+  - Engine/Modules/MowoEditor/Source/GizmoSystem.cpp
+verifiedAt: d3baa70bba
+---
+
+Four seams split what used to live in `MEditorEngine` and in each panel. Each one takes a module's contribution in a single call from its own code, with nothing added to a central file. Every registry records the module that registered an entry (`FModuleAnchor::Here`) and removes the entry from an `FModuleManager` unload handler. The designs follow UE's editor (`UEditorSubsystem`, `FAssetEditorToolkit`, `UToolMenus`, Content Browser data sources, the InteractiveToolsFramework). No UE code is used.
+
+## Editor subsystems
+
+`FEditorSubsystemCollection` (`EditorFramework/EditorSubsystems.h`) owns the editor's `MEditorSubsystemBase` objects. Each one is rooted against the collector.
+
+- **Lookup.** Find a subsystem by C++ type (`Get<T>`, `GetOrCreate<T>`) or by its registered name (`FindByName`).
+- **Dependencies.** `Initialize` can call `InitializeDependency<T>()`, which initializes the dependency first. A dependency cycle is refused with an error.
+- **Order.** The initialization order is the order in which `Initialize` *completed*. `DeinitializeAll` tears down in reverse, so a subsystem always outlives the subsystems that depend on it.
+- **Registration.** `MOWO_REGISTER_EDITOR_SUBSYSTEM(Class)` in any module adds the class to `FEditorSubsystemRegistry`. `MEditorEngine` creates the registered set after startup (`InitializeRegistered`). A module loaded later gets its subsystem immediately.
+- **Unload.** When a module unloads, its subsystems are deinitialized first.
+
+The editor's own subsystems derive from `MEditorSubsystem` (`Core/EditorSubsystem.h`), which hands them the `MEditorEngine` through `InitializeEditor`. A former `MEditorEngine` member is now a subsystem:
+
+- **`MEditorMcpSubsystem`** owns the MCP endpoint. The engine pumps it explicitly, because it must answer while rendering is paused.
+
+It is torn down in `RemoveProductivityTools`, early in `ShutdownEditor`.
+
+## Asset-editor toolkits and menus
+
+`FAssetEditorToolkit` (`EditorAssetFramework/AssetEditorToolkit.h`) is an asset editor's body: a toolbar over its own `MDockSpace`.
+
+- **Lazy shell panels.** A panel's tab is declared as a spawner in `EditorShell::FPanels::Spawners` and its widgets are built the first time the dock reads the tab body (`MDockTab::SetContentFactory`). Its model object therefore outlives and precedes its widgets: every setter and tick must work with no widgets, and a state that reaches a hidden panel (a stale HLOD cell list, a queued audit) is kept as data and shown when the tab is first built. The Network Debug rewind model feeds the viewport overlay, so its queries are wired by the panel's setters rather than by `Build()`. Details and Modes stay eager: both are visible in the default layout.
+- **Settings page rows.** A hand-built settings page declares its rows once (`FSettingsRowDef` in `SettingsPage.h`); `Build()` takes each row's section, label and help from that table and `EnumerateFields()` reports the same table to the window's search through `AppendSettingsRowDefs`, so the search cannot name a row the page does not show.
+- **Tabs and default layout.** The editor registers tab spawners (id, label, Lucide icon, widget factory) and a default layout built from `FAssetEditorLayoutNode::Area` / `Split` / `SplitFixedSecond`.
+- **Saving.** A rearranged layout is saved 0.5 s after the last change (`kSaveDelay`) and on destruction. It goes to `FAssetEditorLayoutStore`: one binary data document (`.mbd`) per project, `AssetEditorLayouts.mbd` under the editor config directory (`FProjectLayout::AssetEditorLayoutsConfigFile`), written through `FEditorStateWriter`.
+- **Keys.** A layout is keyed by asset type plus the editor's layout version. Bump the version when a tab is renamed or removed.
+- **Tabs remembered with the layout.** The saved entry also lists the tabs the editor had when it was saved. On restore, a tab missing from the saved tree but listed was closed by the author and stays closed. A tab that is not listed is new and joins the first area.
+- **Asset menu.** The toolkit adds **Show Tab** and **Reset Layout** rows to the window's Asset menu.
+
+The PCG graph editor is on the toolkit. The PCG editor's tabs are Palette, Graph, Details, Parameters (the graph's parameter list, edited as one undoable step), Profile (what each node of the last run cost, slowest first) and Inspect (the selected node's points from the last run, with a filter that also highlights in the viewport); previews and Dry Runs prepare on the game thread, run on a worker and finish there; its palette and canvas follow `FPcgElementRegistry::Revision`, so a node type a module registers appears without reopening the graph. A toolbar item can carry its own `Widget` (the PCG editor's seed field and status chip); the toolbar places it like a button and reuses it on every rebuild. The other editors still build on the fixed `FAssetEditorFrame::Build` splitter, and the shell treats both kinds the same.
+
+`FEditorToolMenus` (`EditorFramework/EditorToolMenus.h`) holds named menus with ordered sections and inheritance.
+
+- **Asset editors.** `AssetEditor.<Type>.Toolbar` inherits `AssetEditor.Toolbar`, so one `AddEntry` there reaches every asset editor. The toolkit appends registered toolbar entries after the editor's own items and rebuilds the toolbar when `Revision` changes. The Asset menu works the same way through `AssetEditor.<Type>.AssetMenu`.
+- **Asset Browser.** The folder context menu is extended through `AssetBrowser.FolderContext`.
+- **Unloading.** Built rows capture an entry id and dispatch through `Execute`, so a click after the module unloaded finds nothing to run.
+
+## Asset-editor modules
+
+The engine's asset editors are not part of the editor executable. Each domain is a module of its own under `Engine/Source/Editor/AssetEditors/`, on EditorFramework and EditorAssetFramework, with its own `*_API` macro and Api/Impl folders (UE's editor modules behind `IAssetTools`):
+
+| Module | Editors |
+|---|---|
+| MaterialEditor | Material, Material Function |
+| TextureEditor | Texture |
+| AnimationEditors | Animation Sequence, Animation Blueprint, Blend Space, Montage, Pose Asset, Skeleton, Skeletal Mesh, Physics Asset, IK Retargeter, Control Rig, Motion Database |
+| MeshEditors | Static Mesh, Fracture |
+| AudioEditors | Sound, Sound Cue, Sound Attenuation, MetaSound |
+| VfxEditors | Particle System, VFX Graph |
+| UIDesigner | UI Widget, UI Style |
+| VisualScriptEditor | Visual Script Class, with its diff and merge views |
+| SequencerEditor | Level Sequence and the Movie Render Queue |
+| DataEditors | Data Table, Curve, Input Action, Input Mapping Context, and the generic Asset Properties editor |
+| AIEditors | Behavior Tree, Environment Query |
+| WorldEditors | Volume Profile, Wave Spectrum |
+
+The editor lists them in `MowoEditor.Build.cs` as dynamically loaded, so they are built and staged beside it, and loads them by name in `MEditorEngine::LoadAssetEditorModules`; nothing in the editor includes their headers. A module's startup (`MOWO_IMPLEMENT_ASSET_EDITOR_MODULE`) adds one `FAssetEditorPanelDesc` per editor to `FAssetEditorPanels`. The editor then creates every panel, before the first registers its types, and drives it through `IAssetEditorPanel`:
+
+- **Registration order.** `Order` places the panel's `RegisterEditorType` among the editor's. The first claimant of an extension owns its double-click, so the numbers keep the order the editor always used; `FAssetEditorHostSlots` names where the editor's own level-coupled editors (Data Asset, PCG Graph, Actor, Prefab) and the Features' editors register. The `Fallback` descriptor (Asset Properties) registers last, and again after every change to the Features' editors.
+- **Tabs.** `Kinds` gives each tab kind's titlebar label, whether the panel's surface is what the tab hosts, and whether the panel hears the tab close. A `.mmodel` feeds both mesh editors and a Data Asset's curve fields open in the curve editor, so those panels list the other kind with `HostsSurface` off. `MEditorEngine::RegisterBuiltInPanels` turns them into `FEditorPanelRegistry` rows.
+- **Ticks.** `TickOrder` places the panel among the editor's per-frame work, and `TickWhileShown` gates it on `FAssetEditorTickGate` (empty ticks every frame). Background ticks, the frame work recorded with the scene, previews, pending-edit commits before a save and the shutdown steps are `IAssetEditorPanel` virtuals the editor calls at the points it called the panels before.
+- **What a panel asks of the editor.** `IAssetEditorHost` (`FAssetEditorHost::Get`), implemented by `FEditorAssetEditorHost`: open, reveal or reimport an asset, open a map, focus a tab, open a second tab on an asset or a tool document, the level being edited and its selection, viewport captures, thumbnails, source-control history and Simulate.
+- **What the editor asks of a panel.** `FAssetEditorServices` holds the few services a module installs: Visual Script (Compile All, Diff Against Depot, merge), the Sequencer (movie render state, the render queue, keying a control rig), the UI designer's screen capture and the Static Mesh editor's collision notice.
+
+MowoEditorTests compiles the modules' sources in with the editor's (`MOWO_ASSET_EDITOR_MODULES_COMPILED_IN`, an empty `*_API` each): their startups register with `FStaticModuleRegistry`, which `LoadAssetEditorModules` asks first, and a case reaches a panel with `MEditorTestEngine::AssetEditorPanelOf<T>(name)`.
+
+## Asset types and the browser's data
+
+`FAssetTypeRegistry` (`EditorAssetFramework/AssetTypeRegistry.h`) is the editor's presentation of each `EFileType`. An entry carries:
+
+- a label and a filter category (left empty, they fall back to `FAssetDisplayInfo`);
+- an icon, and an optional per-file icon hook;
+- the asset editor that opens it;
+- Create-menu factories.
+
+Built-in rows hold the icon table that used to live in `AssetTypeIconMap.cpp`. A registration replaces the built-in row for its type, and `Unregister` brings the row back.
+
+Material, cooked model and cooked audio have no built-in row on purpose. `FAssetTypeIconMap::IconForFile` still reads their file heads unless a module registers them.
+
+Several surfaces read the registry:
+
+- **Icons.** The Asset Browser's icons, which the pickers and thumbnail fallback share, come from it.
+- **Type sort.** The browser's Type sort uses `CategoryForPath`.
+- **Create menu.** Each factory appears under the section it names; a section the menu does not carry gets a section of its own at the end of **More**. `FEditorNewAssets::RegisterAssetTypes` registers the editor's Theme, Style, Motion Bricks Clip, IK Retargeter and Wave Spectrum writers this way. A factory with `OpenOnCreate` set (the retargeter, whose blank form only means something once its two rigs are picked) opens the new asset in its editor when the author has named it. A physics asset created from a model's menu starts bound to that model's skeleton. An entry in the Add menu shows the class's `MCLASS(DisplayName = ...)` when it has one.
+
+The browser's listing is split into a source and a view:
+
+- **Source.** `IAssetBrowserDataSource` answers what is in a folder and gives a cheap change stamp. `FFileSystemAssetDataSource` lists directories. A module registers its own source with `FAssetBrowserDataSources::Register(source, priority)`, and the highest priority that owns a folder wins.
+- **View.** `EditorAssetBrowserPanel::FilterSourceListing` applies what the view hides: sidecars, transient folders, and non-source files in a source folder.
+- **Background index.** `FAssetBrowserIndex` watches the open folder on a background thread. Each second it compares the folder's stamp, relists the folder when the stamp moved, and also relists every fifth pass, because a file rewritten in place does not move its directory's write time. The panel applies a changed listing in `TickListing`, but only when the entries differ from what it shows.
+- **Unloading.** Removing a module's source waits for in-flight `List` calls to drop their reference, so the module is never unmapped under a running call.
+
+## Interactive tools
+
+`EditorFramework/InputBehavior.h` and `EditorFramework/InteractiveTools.h` are the tools framework.
+
+- **Input routing.** `FInputRouter` gives a press to the highest-priority `IInputBehavior` that wants it. That behaviour owns the pointer until the release. Ownership can also end early: `ForceTerminate(commit)` on a mode switch, or `RemoveOwner` when the owning tool or gizmo goes away.
+- **Click results.** `BeginCapture` returns `Capture` to own the gesture, or `Handled` for a click that did its work immediately.
+- **Tools.** `FEditorToolManager` runs one `FEditorInteractiveTool` at a time.
+  - Starting a tool ends the previous one: it is accepted if it can accept, otherwise cancelled.
+  - Ending a tool finishes or drops any live gesture to match the shutdown type, then removes the tool's behaviours and gizmos.
+  - The host's transaction hooks make each tool one undo step.
+- **Builders.** Tools come from `IEditorToolBuilder`s. A manager's local builders come first, then the process-wide `FEditorToolBuilders`.
+- **Gizmos.** `FEditorGizmoManager` creates gizmos by registered type id (`RegisterGizmoType`) or adopts ones the caller constructed. `DestroyAllGizmosByOwner` removes a gizmo's behaviours along with it.
+- **Modes.** `FEditorToolModes::Register` turns a tool into a modes-bar entry through `FEditorToolViewportMode`, which feeds the mode's pointer events into the manager.
+
+Two editor modes run on the framework:
+
+- **Select.** The transform gizmo is an `FTransformGizmoAdapter` in the mode's gizmo manager, at priority 100. Its press test is `FGizmoSystem::HitTestAt`, the same hit test `DrawGizmo` runs, without drawing. The selection click and marquee are a priority 0 behaviour. The latched press is routed in `OnTick` before the gizmo draws, because a granted press starts the drag inside `DrawGizmo`.
+- **Spline.** The mode hosts an `FEditorToolManager` running `FSplineEditTool`. Its three gestures are behaviours: Ctrl+click add (30), handle drag (20) and Shift+click insert (10), the order the mode always tested them in.
+
+### Moving Geometry Tools and PCG onto the framework
+
+The Modeling mode (`ModelingToolMode.cpp`, `GeometryToolController.cpp`) and the PCG mode (`PcgToolMode.cpp`) still implement `IEditorViewportTool` directly. Each moves the same way the Spline mode did:
+
+1. **Tools.** Each Geometry Tools operation that has a lifetime (Extrude, Bevel, Boolean, Remesh, and the others the controller switches between) becomes an `FEditorInteractiveTool` with a builder in `FEditorToolBuilders`. `CanBuildTool` checks the selection the controller tests today. The operation's preview mesh is set up in `Setup`. `Shutdown(Accept)` writes the result, and `Shutdown(Cancel)` restores the source mesh. The manager's transaction hooks replace the controller's own begin and end, which makes each operation exactly one undo step.
+2. **Input.** Element picking, handle drags and brush strokes become behaviours. Element handles go in a gizmo type registered with `RegisterGizmoType`, so a tool creates them in `Setup` and they are destroyed with the tool. Priorities follow the convention: handles 100, tool gestures 10 to 50, selection 0.
+3. **The mode.** The mode becomes a thin host, the same shape as `FSplineToolMode`. Its tool palette calls `ActivateTool`, and its pointer handlers build an `FInputDeviceState` and call `ProcessInput`. `CommitDrag`, `CancelDrag` and `CancelPendingGesture` map onto `ForceTerminate` and the tool's gesture calls.
+4. **PCG.** Graph placement and volume editing are the PCG mode's tools. A volume's handles are a gizmo type. Running a graph stays a command (a button in the mode's settings card), not a tool, because it has no gesture to own.
+
+Geometry Tools lives in the World tier and must not link EditorFramework. Its edit operations stay where they are, and the tools that wrap them belong in the editor.

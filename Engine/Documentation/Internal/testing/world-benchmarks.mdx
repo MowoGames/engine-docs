@@ -1,0 +1,184 @@
+---
+title: World benchmarks
+description: The seeded world benchmark scenes, mbt perf bench and compare, the fixed bench record, bench trend series and thresholds, and the bench-smoke rows.
+order: 5
+sources:
+  - Tools/MowoBuildTool/src/MowoBuildTool/Commands/PerfCommand.cs
+  - Tools/MowoBuildTool/src/MowoBuildTool.Core/Perf/BenchRecord.cs
+  - Tools/MowoBuildTool/src/MowoBuildTool.Core/Perf/BenchCompare.cs
+  - Tools/MowoBuildTool/src/MowoBuildTool.Tests/Perf/BenchRecordTests.cs
+  - Engine/Config/BasePerfTrends.yaml
+  - Engine/Config/BaseBenchScenes.yaml
+  - Engine/Modules/Core/Include/BenchSceneCatalogue.h
+  - Engine/Modules/Core/Source/BenchSceneCatalogue.cpp
+  - Tools/MowoBuildTool/src/MowoBuildTool.Core/Perf/BenchCatalogue.cs
+verifiedAt: 0ff6884be0
+---
+
+The world benchmark suite measures the engine on nine generated levels: seven scenes, with the dense crowd scene at three sizes. Every run writes one **bench record**, a JSON file with a fixed, versioned shape, and adds samples to the trend store, where `mbt perf report` and the Perf Trends view judge them. The design is in `Engine/Documentation/Archive/Audits/Audit-2026-12-08/10-mowo-technologies-plan.md` §15–16.
+
+```bash
+./mbt.cmd build -t RuntimeTests -c dev
+./mbt.cmd perf bench --scene forest-view                     # 2560x1440, r.Quality 2, warm cache
+./mbt.cmd perf bench --scene all --cache cold --fail-on-regression
+./mbt.cmd perf compare Output/TestResults/Bench/forest-view/20261201-101500.yaml Output/TestResults/Bench/forest-view
+```
+
+## Scenes
+
+**One catalogue lists the scenes:** `Engine/Config/BaseBenchScenes.yaml`. Each `(Id=,Name=,MapsTo=,Summary=)` entry of its `Scene` list gives:
+
+- the `--scene` id
+- the benchmark plan's name for the scene
+- the wave-3 benchmark scenes it stands in for, separated by `|` (plan D8 merged the two lists into one suite)
+- a one-line summary
+
+Three readers use this file:
+
+- RuntimeTests' generators read it through `Mowo::FBenchSceneCatalogue` (`Core/BenchSceneCatalogue.h`).
+- `mbt perf bench` reads it through `BenchCatalogue`.
+- The editor's **World Benchmarks** menu reads it through `Mowo::FBenchSceneCatalogue` too; its labels are the plan names.
+
+The file is read from the engine layer only. The generators live in the engine, so a scene a project added could never run.
+
+To add a scene, add its line, a generator row in `BenchGenerators()` and a `MOWO_BENCH_SMOKE_ROW`. Two tests fail while any of the three is missing, or when a wave-3 scene has no stand-in:
+
+- the RuntimeTests row `bench-catalogue-matches-generators`
+- the xUnit test `TheCheckoutsCatalogueGeneratorsAndSmokeRowsAgree`
+
+`FBenchScenes` (`Tests/RuntimeTests/Impl/Bench/BenchScenes.cpp`) generates each scene from a seed: an ordinary `.scene` level, its assets, and a camera flight. **Equal seeds give byte-identical files**; each run generates the scene twice and fails if the two differ. The scenes use only engine features that exist today: primitives, lights, CrowdSpawner, Destructible, Terrain with a generated heightmap, Foliage and Weather.
+
+| Id | What it loads |
+| --- | --- |
+| `cell-corridor` | A straight run of cells, `--cell-size` metres each (64, 128 or 256), dense with props |
+| `vehicle-route` | A long route flown at vehicle speed past props and moving traffic. The road, verges and junctions stream: they are written into a sector manifest (`<level>.sectors`) cut into `--cell-size` cells, one fragment per entity, so the streaming group is measured. See [Streamed levels](#streamed-levels) |
+| `dense-crowd-100`, `-500`, `-1000` | A plaza with a CrowdSpawner of that many agents, flown in an orbit |
+| `forest-view` | Terrain from a generated heightmap, covered in foliage, seen from above the canopy |
+| `open-world-8km` | 8 x 8 km of streamed ground tiles (one per cell, heights from two swells) with three props each, about 16 000 streamed entities, flown corner to corner at 200 m/s (peaks near 230 m/s) with a 500 m weave. Run with `wp.RebaseDistance` 4096 so the flight crosses the rebase distance twice; the host flies the rig itself (see below) |
+| `destruction-yard` | Destructibles broken in timed bursts while the camera flies past |
+| `memory-pressure` | `cell-corridor` with `r.TextureStreaming.ForceBudgetMB=512` |
+| `long-session` | A looped lap; the full run lasts four hours (`sessionSeconds` 14400) |
+
+`open-world-8km` has no level sequence: a sequence writes absolute positions into a transform that an origin rebase has just shifted, so the scene sets `HostDrivesCamera` and the host places the rig from the generated path every frame as `absolute - origin offset`, the way a game's own camera controller has to. The host reads the same offset to measure the flight, and adds two checks to the row: the origin shifted at least once when the run was long enough to reach the crossing (`rebaseCrossingM`; the smoke row runs 45 s), and the camera's local distance never exceeded the rebase distance by more than a cell. The row carries the hitch group like every other, which is what judges that the streamed ground, the rebase and the time-sliced unload stay out of the frame. The sidecar's `behaviour` adds `originShifts` and `cameraMaxLocalM`.
+
+The camera flight of every other scene is a **level sequence** (`.seq`) bound to a rig: the parent entity carries position and yaw, the child camera carries pitch, so the camera never rolls. It plays through a `SequencePlayer` set to `auto_play`. A packaged build of the generated project therefore flies the same path with no bench code. Keys are written every 0.25 s at 24 fps.
+
+### Streamed levels
+
+A generator that places content between `BeginCells` and `EndCells` writes it into the level's sector manifest instead of the level, and declares the fastest a streaming source moves through it (`StreamMaxSpeed`, 90 m/s for `vehicle-route`). The manifest's rings are sized from that speed (`BenchStreamingRings`):
+
+- **Load radius**: speed × load latency + half a cell's diagonal, and never under three cells. The manager measures a source's distance to cell centres, so a cell the vehicle enters was requested at least one latency before. The manifest is written for an assumed 1.5 s latency (`kBenchAssumedLoadLatencySeconds`), or for the latency `--load-latency` pins. At 90 m/s and 1.5 s that is 180 m, so with 64 m cells too the three-cell floor of 192 m wins. With 128 m and 256 m cells it is 384 m and 768 m.
+- **Keep-alive** and **unload**: one and two cells past the load radius.
+
+The radii and the latency are recorded as scene facts (`loadRadiusM`, `keepAliveRadiusM`, `unloadRadiusM`, `loadLatencyS`). Cells are budgeted at 256 KB per entity, because primitives have no asset bytes to count.
+
+**Latency calibration.** A debug build loads a cell far slower than a dev build, so a ring sized for the assumed latency would fail a debug run on its own speed. Unless `--load-latency` pins the latency, the host calibrates it after the settle frames and before the measured flight:
+
+1. It pins the 8 manifest cells farthest from the rig that are outside every ring, so each one is a cold load through the whole pipeline.
+2. It times each cell from the pin until it is Resident, for at most 30 s.
+3. It unpins them.
+4. It resizes the grid for max(assumed, measured p99) through `StreamingManager::SetGridRadii`.
+
+A cell that never arrives counts as the whole wait. The run is then marked `incomplete`, not calibrated.
+
+The record's `streaming.loadLatency` holds:
+
+- `source`: `measured`, `pinned`, `incomplete` or `assumed`. A level that does not stream, or has no cold cell left, is `assumed`.
+- `assumedMs`, `measuredP99Ms` and `latencyMs`, the latency the rings were sized for.
+- `warmupCells` and `warmupResident`.
+- `holesJudged`.
+
+`streaming.loadRadiusM`, `keepAliveRadiusM` and `unloadRadiusM` are the radii the flight actually ran with. `latencyWithinRing` says whether the flight's mean cell load time (`loadMeanMs`) stayed within `latencyMs`. The rest of `streaming` is what the cell statistics counted during the measurement: `requests`, `requestsCoalesced`, `cancellations`, `staleCompletions`, `failures`, `retries`, `loads`, and the resident CPU and GPU bytes at the end.
+
+## Running a scene
+
+`mbt perf bench` runs `RuntimeTests --bench-run` (`BenchHost.cpp`). That process hosts `MGameEngine`, the player library, through a `MBenchGameEngine` subclass. The host does the following:
+
+1. Writes the generated project to `Output/Bench/Projects/<id>-s<seed>-c<cell>`. Files whose bytes have not changed are left alone, so warm caches stay warm. The `.mproject` is written by code, never kept as a fixture.
+2. Settles for 60 frames, then resets `FFrameStats` and starts measuring.
+3. Moves the scene's movers and fires its break bursts, and records how far the rig travels and turns and how far it ever strays from the path.
+4. Samples the working set and VRAM every 10 s.
+5. Stops when the run time has passed and at least 2 s were measured.
+
+The engine's own run record (`--metrics`, schema 4) supplies the frame percentiles, hitches, memory peaks, per-pass GPU means and device loss. Its `memory` object also carries the process commit (`commitMB`, `peakCommitMB`), the allocator's books (`heapReport`), the GPU registry by category (`gpuMB`) and by upload or readback allocation name (`staging`), and the deferred-delete queue depth; commit includes the driver-backed GPU memory, so compare it against `gpuRegisteredMB` before blaming the heap. The host writes a sidecar (`--bench-out`) with the scene, the flight, settings that differ from their defaults, the GPU, the memory timeline, the declared metric groups and the **behaviour checks**:
+
+- every generated entity loaded (for a streamed level, every entity the level itself holds)
+- a streamed level's sector manifest attached, and once the flight has covered two cells, cells were requested while measuring
+- for a streamed level whose latency was `measured` or `pinned`, **no vehicle holes**: no measured frame on which the camera rig stood over a manifest cell that was not Resident. With an `assumed` or `incomplete` latency, holes are recorded but do not fail the run. Unlike the manager's own hole count, a cell with a proxy standing in still counts. The record carries `streaming.vehicleHoleFrames`, `vehicleHoleCells` and `vehicleCellFrames`
+- frames were produced
+- the flight played and stayed within 3 m of the path
+- every mover was found
+- every burst completed
+
+A failed check fails the run.
+
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `--scene` | required | An id, a comma list, or `all` |
+| `-c` | `dev` | Which RuntimeTests build hosts the player |
+| `--seed`, `--cell-size` | 1, 128 | The generator inputs |
+| `--load-latency` | 0 | Pins the seconds from request to resident that a streamed scene's load radius is sized for, skipping the calibration warm-up; 0 calibrates on the running build |
+| `--width`, `--height`, `--quality` | 2560, 1440, 2 | Output size and `r.Quality` |
+| `--cache` | `warm` | `warm` runs a discarded 20 s priming run first; `cold` deletes the project's `Build/Cache` and the run's app data first |
+| `--seconds` | the scene's | Run length; 0 means the flight, or four hours for `long-session` |
+| `--trace` | off | Also record a `.trace` |
+| `--rhi` | the default | Force a rendering API |
+| `--out` | `Output/TestResults/Bench/<scene>/<time>.yaml` | Record path, or a folder when several scenes run; `latest.yaml` is copied beside it |
+| `--fail-on-regression` | off | Exit 1 when a bench trend series regressed |
+| `--write-project <dir>` | — | Only write the generated project, so it can be packaged |
+| `--package-root`, `--launcher` | — | Judge a packaged build instead of the hosted player |
+
+A cold run can only clear what the bench owns. The OS file cache needs elevated rights to clear and the driver owns its shader cache, so the record lists both under `cache.notCleared`.
+
+**Packaged mode.** Write the project with `--write-project`, package it (`mbt package --project … -c release`), then pass `--package-root` and `--launcher`. mbt runs the `packaged-scene-perf` row against the package with the scene and its flight length (`--packaged-perf-scene`, `--packaged-perf-row`, `--packaged-perf-metrics-out`). The product launches unmodified and is judged from outside. Without the sidecar, the record carries only what the engine's run record measured, and every group the sidecar would have filled is marked not applicable.
+
+## The bench record
+
+`BenchRecord.Build` (`MowoBuildTool.Core/Perf/BenchRecord.cs`) merges the engine's run record, the sidecar and what mbt knows into one shape. The run record and the sidecar are YAML (`metrics.yaml`, `bench.yaml` under the run's scratch folder, written through `FDataPlainFile`); the bench record mbt writes is YAML too, the extension the Perf Trends view names a run's record with and filters its open dialogs by. The shape is `kind: mowo-bench-record` with `schema` 2, and every section is always present:
+
+- **Run:** `build` (commit, dirty, configuration, compiler, RHI), `hardware` (CPU model, cores, RAM, OS, GPU and driver), `resolution`, `settings`, `scene` (id, seed, content hash, facts), `cameraPath` (asset, hash, length, duration) and `cache`.
+- **Frame and memory:** `frame` (p50, p95, p99, p99.9, max, mean, hitches), `hitches` (frames over `--bench-hitch-ms`, 33.3 by default, by cause: load, psoCompile, gc, upload, physicsCook, registration, unattributed; with the budget and the verdict), `peaks` and `memoryTimeline`.
+- **Timing and systems:** `cpu`, `gpu` (per-pass **means**, `"statistic": "mean"`, top ten), `streaming`, `sim`, `destruction`, `memoryPressure`, `visual`, `saveLoad`.
+- **Outcome:** `drift` (last memory sample against the first, in percent), `trace`, `behaviour`, `deviceLost`, `exitCode` and `groups`.
+
+**Nothing is faked.** A group that no system can produce yet, or that this scene does not exercise, is written as `applicable: false` with a `reason`, and the reason names the missing work. The same happens when a group should apply but the run did not deliver it, for example per-pass GPU times with `r.GpuTimings` off. Crowd and foliage figures are the *requested* counts and are labelled as such. The GPU figures are per-pass means, not percentiles, because the engine keeps only means.
+
+## Hitches
+
+`FHitchRecorder` (Core) closes every frame from `FFrameStats::RecordFrame` with the unclamped delta; sites that stall the frame's own thread charge their time with `FHitchRecorder::Scope`: `StreamingManager` (a cell's load dispatch, its upload promotion), `FSectorEntityStreamer` (spawn and removal of a cell's entities), the engine loop (the garbage collection step), `SceneRenderer::CreateGraphPipeline` (only when `r.PSOPrecache.AsyncGraph` is 0) and the inline `FPhysicsShapeCooker::Build*` calls (never from a cook worker). The measure window starts with `FFrameStats::Reset`, which the bench calls when measuring begins.
+
+The bench host (`FinishHitchMeasure`) judges the window with `FHitchRecorder::Judge`: an attributed hitch at or over `--bench-max-hitch-ms` (100) or more attributed hitches than `--bench-max-hitches` (0) fails the `no streaming hitch over the budget` check, and with it the row. Unattributed hitches are recorded and left to the frame-time rules, and a debug build records without judging unless a limit is passed. The sidecar's `hitches` group is applicable on every scene. Trend samples `hitch.count` and `hitch.worstMs` are added when non-zero, and `BasePerfTrends.yaml` judges them. `streaming-100k-cells` (a Game test row, 100 000 registered cells and a moving source) adds the streaming tick's mean and p99.
+
+## Trend series and thresholds
+
+With `--bench-record-trends`, which `mbt perf bench` always passes, the host adds `frame.p50Ms`, `p95Ms`, `p99Ms`, `p999Ms`, `memory.peakWorkingSetMB` and `memory.peakVramMB` to the `Output/TestResults/Perf` store through `FPerfTrendWriter::WriteToStore`. Each sample goes under the row `bench.<scene>.<W>x<H>.q<tier>.<cache>`, so each resolution, tier and cache state is its own series. `Engine/Config/BasePerfTrends.yaml` sets the thresholds from the plan: p95 and p99 may not grow more than 5 % (floor 0.1 ms), and the memory peaks not more than 3 % (floor 16 MB). A project overrides them in `Config/DefaultPerfTrends.yaml`, which the Perf Trends view edits.
+
+## Comparing two records
+
+`mbt perf compare <baseline> <run>` (`BenchCompare.cs`) prints the frame percentiles, the RAM and VRAM peaks, the GPU mean, every GPU pass and the drift, each with its change and verdict. It applies the same rule as the trend thresholds. A GPU pass that moved less than 0.1 ms is never called a regression.
+
+Before the table, a *NOT COMPARABLE* line names every difference that makes the comparison suspect: scene id or content, camera flight, configuration, RHI, cache, CPU, GPU, driver, resolution, quality or run mode. The command exits 2 unless `--allow-mismatch` is passed. A record is one run, so the table states that it ran no significance test; repeated runs are judged as a series by `mbt perf report`. Use `--fail-on-regression` to exit 1 on any regressed row. An argument that names a folder means the `latest.yaml` inside it.
+
+## Tests
+
+- RuntimeTests CPU rows check the catalogue and the generators without a device:
+  - `bench-catalogue-matches-generators`
+  - `bench-scene-catalogue`
+  - `bench-scene-generators-deterministic`
+  - `bench-camera-flights-continuous`
+  - `bench-record-groups-declared`
+  - `bench-cell-size-sweep`
+  - `bench-project-written`
+  - `bench-vehicle-route-streams-its-road` (the manifest loads into the streaming manager with one sector per cell and one fragment per streamed entity, and the flight crosses at least 20 of those cells)
+  - `bench-vehicle-route-manifest-round-trips` (at 64, 128 and 256 m cells, every `yaml:` fragment parses back into a Streamable entity inside its own cell and rewrites to the same text; every half second of the flight, the cell the vehicle reaches latency + lead later is already inside the load radius; a longer `LoadLatencySeconds` widens the ring, and `SetGridRadii` resizes the loaded grid, keeping keep-alive ≥ load and unload ≥ keep-alive)
+- `bigworld-8km-*` (Game) hold the 8 km contracts: float budget, owner cells, a body at rest across a rebase, and the camera-relative view matrices and audio listener positions after one. `bench-smoke-open-world-8km` flies the 8 km scene.
+- `core/hitch/*` (Core) hold the recorder: cause attribution, the explained share, per-frame reset and the budget verdict. `world-cells-*` (Game) hold sparse against dense classification, the 100 000-cell tick row, the million-entity ownership index and the budgeted removal of an unloading cell.
+- `bench-smoke-<scene>`, tagged `[bench-smoke][gpu]`, runs each scene for 12 s and checks **behaviour only**: it loaded, flew, moved and broke. It never judges a number. Run them with `./mbt.cmd test --tag bench-smoke --no-build -c dev`.
+- `MowoBuildTool.Tests/Perf/BenchRecordTests.cs` covers the catalogue parser, the checkout's catalogue against its generators and smoke rows, the record's shape, not-applicable groups, a record built without a sidecar, drift, the trend row name, the comparison rule, the mismatch notes and the hardware block.
+
+In the editor, Perf Trends' **Bench** menu and **Tools ▸ Developer ▸ World Benchmarks** run a scene and compare or open records through the same commands; see [Perf Trends](/docs/editor/perf-trends/).
+
+## Related
+
+- [Running tests](/docs/testing/running-tests/) for the fps gates and the packaged rows.
+- [Perf Trends](/docs/editor/perf-trends/) for the trend store and thresholds.

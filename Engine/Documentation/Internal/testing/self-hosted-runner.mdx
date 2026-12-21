@@ -1,0 +1,185 @@
+---
+title: Self-hosted runner
+description: How to set up the owner's Windows PC as the self-hosted GitHub Actions runner for engine.yml, run it beside your own work, and turn it on and off.
+order: 4
+sources:
+  - .github/workflows/engine.yml
+  - Engine/Config/Toolchains.yaml
+  - Tools/MowoBuildTool/src/MowoBuildTool/Commands/RootCommandFactory.cs
+  - Tools/MowoBuildTool/src/MowoBuildTool/Commands/TestCommand.cs
+  - Tools/MowoBuildTool/src/MowoBuildTool.Core/Utils/OutputLayout.cs
+verifiedAt: 4fd7c4fcc1
+---
+
+The engine workflow runs on a Windows PC you own, not on GitHub's runners. This page sets that PC up as the runner, explains which jobs land on it and why the GPU rows need a logged-in desktop, and shows how to switch the workflow on. The jobs themselves are described in [CI](/docs/testing/ci/), in the engine workflow section.
+
+<Callout type="warning">
+Never attach a self-hosted runner to a public repository. GitHub runs the workflow of a pull request from a fork on whatever runner matches its labels, so a public repo would run strangers' code on your PC. MowoGames/MowoEngine is private, so only collaborators' pull requests reach the runner. Keep it that way: if the repository ever becomes public, remove the runner first.
+</Callout>
+
+## What the runner does
+
+The workflow has two jobs that need this PC. Both run only when the repository variable `ENGINE_CI_ENABLED` is `true`.
+
+| Job | When | Labels it needs | What it runs |
+|---|---|---|---|
+| `cpu-gate` | Push to `dev`, and every pull request | `self-hosted, windows, mowo-engine` | `mbt doctor`, the format and lint checks, `build -c debug --tests`, then the rows that need no device |
+| `full-gate` | Every night at 01:00 UTC, and on manual dispatch | `self-hosted, windows, mowo-engine, gpu` | `test --jobs 0`, then the gate report over the last three runs |
+
+The separate [GPU gate](/docs/testing/gpu-gate/) workflow (`gpu-gate.yml`, switched on by `ENGINE_GPU_GATE_ENABLED`) also needs the `gpu` label and runs only the `gpu` rows.
+
+`full-gate` needs the `gpu` label, so a runner registered only with `mowo-engine` takes `cpu-gate` jobs and never the nightly run. The workflow uploads `junit.xml`, each row's log, the crash dumps and `gate-report.yaml` as artifacts.
+
+## Prerequisites
+
+The PC must already build the engine. Open a terminal in your developer checkout and run:
+
+```powershell
+.\mbt.cmd doctor
+```
+
+`doctor` checks the toolchain that `Engine/Config/Toolchains.yaml` names: Visual Studio Build Tools, the Windows SDK, LLVM at or above the minimum that file sets (20.1, with 23 preferred), the MSVC toolset it tests with (14.52; 14.51 is no longer what the build machines install), .NET 10, git and git-lfs. Fix every error it reports before you go on. The runner uses the same toolchain, so a PC that fails `doctor` fails the job the same way.
+
+Enable long paths. Git and the build both fail on deep paths otherwise. The registry value is a machine setting, so run this from an elevated PowerShell:
+
+```powershell
+New-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\FileSystem' -Name LongPathsEnabled -Value 1 -PropertyType DWord -Force
+git config --system core.longpaths true
+```
+
+The runner needs a lot of disk space on a fast drive. Put it in a folder such as `E:\actions-runner`, so its `_work` folder sits there too. Keep it off D:.
+
+<Callout type="warning">
+Never put the runner's work folder inside your developer checkout. The runner checks out its own copy of the repository under `_work`, and it cleans and rebuilds that copy on every run. Inside your checkout, it would overwrite your working tree and fight your builds for the same `Output` folder.
+</Callout>
+
+## Register the runner
+
+1. On GitHub, open the repository, then Settings, Actions, Runners, New self-hosted runner, and choose Windows x64. The page shows the download link, the SHA-256 of the zip and a one-time registration token.
+2. Download the runner zip from `github.com/actions/runner/releases`. Take version 2.327.1 or newer: the workflows use `actions/checkout@v5`, `upload-artifact@v6` and `download-artifact@v7`, which run on Node.js 24 and refuse an older runner. A runner registered earlier updates itself unless you turned that off. Check the SHA-256 against the value on the GitHub page before you extract it:
+
+```powershell
+New-Item -ItemType Directory -Force E:\actions-runner | Out-Null
+Set-Location E:\actions-runner
+Invoke-WebRequest -Uri '<download url from the runner page>' -OutFile actions-runner.zip
+Get-FileHash -Algorithm SHA256 .\actions-runner.zip
+```
+
+Compare the hash with the one on the page. If they differ, delete the zip and stop. Then extract it:
+
+```powershell
+Expand-Archive -Path .\actions-runner.zip -DestinationPath E:\actions-runner -Force
+```
+
+3. Configure the runner with the token from the page. Use a name you will recognise in the Actions UI:
+
+```powershell
+.\config.cmd --url https://github.com/MowoGames/MowoEngine --token <token from the page> --name <pc-name> --labels mowo-engine,gpu --work _work
+```
+
+The runner adds `self-hosted`, `Windows` and `X64` by itself, so you pass only the two custom labels. The registration token is single-use and expires an hour after the page creates it. Never commit it, paste it into a file in the repository, or send it to anyone. If it expires, open the page again for a fresh one.
+
+## Interactive or service: the key choice
+
+GPU rows and rows that open a window need an interactive desktop session. A runner installed as a Windows service runs in session 0, which has no desktop and no GPU swap chain. Editor smokes, `RendererTests` and packaged launches then fail or hang on that runner, and the failures look like bugs in the engine when they are not.
+
+So the rule is:
+
+- **The GPU PC** runs the runner from a logged-in session. Start it with `run.cmd`, and have Windows start it when your user logs on. In an elevated PowerShell, register a Task Scheduler task:
+
+```powershell
+$action = New-ScheduledTaskAction -Execute 'E:\actions-runner\run.cmd' -WorkingDirectory 'E:\actions-runner'
+$trigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
+Register-ScheduledTask -TaskName 'Mowo engine runner' -Action $action -Trigger $trigger -Description 'Self-hosted GitHub runner for engine.yml'
+```
+
+Keep the session unlocked. A locked workstation can break the window rows even though the runner still reports itself as online.
+
+- **A CPU-only PC** may run the runner as a service instead, so it starts with Windows, before anyone logs on:
+
+```powershell
+.\svc.cmd install
+.\svc.cmd start
+```
+
+A service runner cannot run `full-gate` correctly, because that job needs `gpu`. Do not give a service runner the `gpu` label.
+
+Whichever way you run it, stop the PC from sleeping while the runner is on. In Settings, set sleep to Never on AC power, and set Windows Update active hours to cover the nightly run so Windows does not restart during it.
+
+## Environment
+
+The workflow sets none of these variables, so set them for the runner. Put them in the user environment, or in a `.env` file in `E:\actions-runner`, which the runner reads when it starts. Restart the runner after you change either.
+
+- `MOWO_NO_CRASH_REPORTER=1` stops the crash reporter from opening a dialog. The test harness sets it for each test process anyway, so this is a safety margin.
+- `MOWO_DESIGN_EXPORT` points at the design export folder when the design-screen rows should run. Without it those rows skip, and a skipped row makes `full-gate` exit 2, because only `cpu-gate` passes `--allow-skips`.
+
+```powershell
+[Environment]::SetEnvironmentVariable('MOWO_NO_CRASH_REPORTER', '1', 'User')
+[Environment]::SetEnvironmentVariable('MOWO_DESIGN_EXPORT', '<design export folder>', 'User')
+```
+
+The runner runs as your own Windows user, so it reads your per-user config, `%LOCALAPPDATA%\MowoEngine\Config\Engine.yaml`. The test harness passes `--no-user-config` to every case, because a setting saved in the editor, such as a path tracer, would otherwise change the rendering rows. The one place to check is any row that starts the engine without that flag. The same flag also skips `[Build] OutputRoot` from that file.
+
+The first run is a cold build. `Output\Cache` lives under the runner's checkout, so expect the first run to take much longer than later ones.
+
+If you want `Output` on another fast drive, set it with `--output-root` on the command line, or with `OutputRoot` in the `Build` section of the per-user config. Do not move it with a symlink. The artifact step in `engine.yml` reads `Output/TestResults` relative to the checkout, and if mbt writes elsewhere, the upload finds no files and does not fail, so the artifacts are silently missing. Never use disk D for it.
+
+## Sharing the PC with your own work
+
+The GPU lock is `.claude/local/locks/gpu` inside each checkout, so the runner's checkout and your developer checkout do not share it. If `full-gate` runs while you use the editor or run GPU tests, the two fight for the same GPU and you get flaky GPU rows that are not a bug in either.
+
+Choose one of these:
+
+- Let the nightly run happen while you are away from the PC.
+- Stop the runner while you work on GPU things. In the `run.cmd` window press Ctrl+C, or for a service run `.\svc.cmd stop`.
+- Move `full-gate` to a time when you are away. The schedule is the `cron` line in `engine.yml`, and changing it is a commit on `dev`.
+
+The two checkouts both write `Output`, but in different folders, so they never collide on files.
+
+## Enable and run
+
+1. Turn the workflow on. In the web UI, open Settings, Secrets and variables, Actions, Variables, and set `ENGINE_CI_ENABLED` to `true`. Or from a terminal:
+
+```powershell
+gh variable set ENGINE_CI_ENABLED --body true --repo MowoGames/MowoEngine
+```
+
+2. Start the full gate by hand, without waiting for the night. Either run this, or open the Actions tab, choose engine, and click Run workflow:
+
+```powershell
+gh workflow run engine.yml --ref dev --repo MowoGames/MowoEngine
+```
+
+3. Watch the run:
+
+```powershell
+gh run list --workflow engine.yml --repo MowoGames/MowoEngine
+gh run watch --repo MowoGames/MowoEngine
+```
+
+4. When it finishes, open the run's artifacts. `full-gate-results` holds `junit.xml`, `gate-report.yaml`, each row's log and result, the crash dumps and the local test history.
+
+To turn the workflow off, set `ENGINE_CI_ENABLED` to `false`. Every job then skips at once, and nothing is queued. Stopping the runner instead does not skip anything: the jobs wait in the queue for a runner. GitHub cancels a job that waits 24 hours without one.
+
+## Updating and removing
+
+The runner updates itself when GitHub publishes a new version, so there is nothing to do for updates. Check the runner's status on the Runners page after a restart.
+
+To remove the runner, stop it first, then unregister it with a removal token from the same Runners page:
+
+```powershell
+.\config.cmd remove --token <removal token>
+```
+
+Removing the runner does not delete the folder. Delete `E:\actions-runner` yourself once you no longer need its checkout.
+
+## Troubleshooting
+
+| Symptom | Likely cause | What to do |
+|---|---|---|
+| A job stays at "Waiting for a runner" | The labels do not match the job, or the runner is offline | Check the labels in the Runners page against the table above, and check that `run.cmd` is running or the service is started |
+| `mbt doctor` fails on the runner | The runner's session sees a different toolchain, or the PATH is missing a tool | Run `.\mbt.cmd doctor` in the runner's own checkout, in the same user session, and fix what it reports |
+| GPU rows fail only in CI | The runner runs as a service, in session 0, with no desktop or GPU | Run the runner from a logged-in session as described above |
+| `lld-link` reports permission denied | A process from a cancelled run still holds a linked file | Find the process that still runs `lld-link` or the test executable, and end it by its process ID, then rerun |
+| The run exits with code 2 | Rows skipped. `cpu-gate` passes `--allow-skips` and accepts this, `full-gate` does not | Look for the skipped rows in `junit.xml`, and fix the missing setting, such as `MOWO_DESIGN_EXPORT` |
+| Artifacts are missing after a green run | `Output` was moved away from the checkout | Remove `OutputRoot` and `--output-root`, so `Output` sits under the checkout again |

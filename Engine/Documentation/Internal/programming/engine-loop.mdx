@@ -1,0 +1,96 @@
+---
+title: The engine loop
+description: The Engine class, the editor, game and server hosts that subclass it, the order of a frame, and the render and RHI threads.
+order: 2
+sources:
+  - Engine/Modules/EngineLoop/Include/Engine.h
+  - Engine/Modules/EngineLoop/Source/Engine.cpp
+  - Engine/Modules/GameHost/Source/MGameEngine.cpp
+  - Engine/Modules/MowoEditor/Source/MEditorEngine.cpp
+  - Engine/Modules/Core/Include/FTime.h
+verifiedAt: c5e050033a
+---
+
+`Engine` (in the EngineLoop module, binary `MowoEngine`) owns the window, the frame loop, the engine subsystems and the scenes. An application never instantiates it directly; it subclasses it and overrides a few virtual functions. <Source path="Engine/Modules/EngineLoop/Include/Engine.h" />
+
+## The hosts
+
+| Subclass | Executable | Role |
+| --- | --- | --- |
+| `MGameEngine` | MowoGame, or your project's game target | The game player, in the GameHost module |
+| `MEditorEngine` | MowoEditor | The editor |
+
+Each overrides three hooks; the base versions do nothing:
+
+```cpp nocompile
+class MGameEngine : public Engine {
+	void Tick(float dt) override;
+	void Draw() override;
+	void RouteEvent(Event& e) override;
+};
+```
+
+- `Tick(float dt)` runs the app's per-frame logic and records the scene's rendering.
+- `Draw()` submits UI.
+- `RouteEvent(Event&)` sees each queued event before the per-type handlers.
+
+`Engine` derives from `MObject` and roots itself, so the garbage collector treats it as a root. The `GEngine` macro returns the process-wide instance; it is null before `Initialize` and after `Shutdown`, so guard code that can run outside a live session.
+
+## Lifecycle
+
+```cpp nocompile
+engine.Initialize(config);
+engine.Run();
+engine.Shutdown();
+```
+
+`Initialize(const EngineConfig&)` brings up the window, the graphics device, the job system, the virtual filesystem and engine content, loads the [feature modules](/docs/programming/architecture/#feature-modules) and the engine Features, and applies the command line and config to console variables. With a headless config (tests, bots) it skips the window, the GPU and audio, but still starts the job system so the same loop runs. `Shutdown()` deinitializes engine subsystems in reverse order of creation.
+
+## The frame
+
+`Engine::Run` repeats a fixed sequence until the window closes. Simplified:
+
+1. Advance the frame clock (`FTime::BeginFrame`) and the stats registry.
+2. Wait for the render and RHI threads where the host does not render ahead; begin the profiler frame; flush deferred deletes.
+3. Apply pending [live coding](/docs/programming/live-coding/) patches and hot reloads.
+4. Step the garbage collector (incremental by default; see [Objects and garbage collection](/docs/programming/objects-and-gc/)).
+5. Pump window messages and update input.
+6. `Renderer::BeginFrame`, then the UI overlay's begin frame.
+7. Poll the network, dispatch queued `EventBus` events, run main-thread jobs, tick timers.
+8. **`Tick(dt)`**, then **`Draw()`**.
+9. End the overlay frame, submit, present.
+10. Tick the memory tracking and end the profiler frame; cap the frame rate when the window is unfocused.
+
+<Flow steps={["BeginFrame", "Events and jobs", "Tick", "Draw", "Overlay end", "Present"]} highlight={2} caption="Tick and Draw record into the same frame. Nothing may render after the swapchain pass." />
+
+<Callout type="warning">
+Never record GPU work outside Tick and Draw. While the window is minimized the frame is not begun at all, so a host that records unconditionally crashes; the loop decides once per frame whether it renders and gates both `BeginFrame` and `Present` on that one decision. The decision is true when the window is minimized, the app is in the background, or the main window is fully hidden (`t.PauseWhenOccluded`); a host vetoes the occluded case with `CanPauseWhenOccluded()` while other windows are drawn from the main frame (the editor does during Play or with a floating window open).
+</Callout>
+
+The engine publishes the per-frame counters it can read itself (GC, VRAM, shader compiles, bandwidth, the streaming IO queue and decompress backlog, upload bytes in flight, and every registered provider) into the trace being written through `Engine::PublishTraceCounters(FTraceWriter&)`, once a frame; each resolved GPU frame is also recorded once, with its passes, so a trace and the Profiler agree.
+
+### Delta time
+
+`Tick` receives the clamped frame delta. `FTime` exposes the same clock to any module: real time, the clamped and unclamped deltas, game time scaled by time dilation and frozen while paused, and the frame number. See [Core libraries](/docs/programming/core-libraries/#time).
+
+## Render and RHI threads
+
+The game and editor hosts split the frame across threads by default. The game thread produces a self-contained frame packet; the render thread consumes it and records GPU work; the RHI thread submits and presents. With both threads running, the game thread produces frame N while the render thread records frame N−1.
+
+Because of that overlap, game-thread code must never record into the current frame's command buffer: queue the work for the render thread instead.
+
+| Switch | Effect |
+| --- | --- |
+| `--no-render-thread` or `-onethread` | Record on the game thread |
+| `--no-rhi-thread` | Submit and present on the render thread |
+| `--no-overlap` | Keep both threads but do not overlap produce and consume |
+
+These switches are read by `MGameEngine` and `MEditorEngine`. <Source path="Engine/Modules/GameHost/Source/MGameEngine.cpp" />
+
+The editor overlaps only the plain case: one viewport pane, no asset-editor preview, no offscreen render. Every other frame (the quad layout, a docked extra viewport, a live preview, a scene capture or a high-resolution shot) renders all its views in one frame: the game thread waits for the render thread once, produces every view that needs drawing, then one render-thread job binds and consumes each view, records the previews, the overlay and the owned windows, and presents each window once, followed by one more wait. A renderer holds one packet slot per view it produces in a frame (at least two, at most four), so the quad layout's four panes batch in one job; a game in split screen batches its two to four player views the same way. A hidden, throttled or collapsed pane produces nothing. <Source path="Engine/Modules/MowoEditor/Source/MEditorEngine.cpp" />
+
+A game frame with a scene capture that has work does not overlap either: the game thread waits for the render thread, has it begin the frame, waits again, and renders the captures onto the open command buffer before producing its views, the way the editor treats an offscreen render. Every game path hands captured render targets to the UI before the overlay paints, and with frame generation records the overlay into its own target for the generator as well as into the swapchain where the backend wants it there. <Source path="Engine/Modules/GameHost/Source/MGameEngine.cpp" />
+
+## Writing your own host
+
+A program built on the engine (a tool with a window) subclasses `Engine` the same way and links EngineLoop. The crash reporter (`MCrashReporterEngine`) is a small example. `mbt new-program` scaffolds a new program; see [Build tool](/docs/build-tool/).

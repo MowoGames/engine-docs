@@ -1,0 +1,89 @@
+---
+title: Running tests
+description: Run the engine suite with mbt test, narrow it by name, tag, target or shard, read the JUnit report and exit codes, and run one case by hand.
+order: 1
+sources:
+  - Tools/MowoBuildTool/src/MowoBuildTool/Commands/TestCommand.cs
+  - Tools/MowoBuildTool/src/MowoBuildTool.Core/Utils/SelfTestBackendAxis.cs
+  - Engine/Modules/Core/Source/AppDataPath.cpp
+  - Tools/MowoBuildTool/src/MowoBuildTool/Commands/TestCommand.Engine.cs
+  - Tools/MowoBuildTool/src/MowoBuildTool.Core/Testing/TestRowArtifacts.cs
+  - Tools/MowoBuildTool/src/MowoBuildTool.Core/Testing/GpuLock.cs
+  - Tools/MowoBuildTool/src/MowoBuildTool.Core/Testing/TestHistory.cs
+  - Tools/MowoBuildTool/src/MowoBuildTool.Core/Testing/TestQuarantine.cs
+  - Tools/MowoBuildTool/src/MowoBuildTool.Core/Testing/TestSelection.cs
+  - Tools/MowoBuildTool/src/MowoBuildTool.Core/Testing/TestResultCache.cs
+  - Tools/MowoBuildTool/src/MowoBuildTool.Core/Testing/TestScheduler.cs
+  - Tools/MowoBuildTool/src/MowoBuildTool.Core/Testing/WarmWorker.cs
+  - Tools/MowoBuildTool/src/MowoBuildTool.Core/Testing/TestCoverage.cs
+  - Tools/MowoBuildTool/src/MowoBuildTool.Core/Testing/StartupProfile.cs
+  - Engine/Config/TestQuarantine.yaml
+  - Tools/MowoBuildTool/src/MowoBuildTool.Core/Testing/WarmAnomaly.cs
+  - Tools/MowoBuildTool/src/MowoBuildTool.Core/Testing/XunitResults.cs
+  - Tools/MowoBuildTool/src/MowoBuildTool.Core/Targets/TargetRegistry.cs
+verifiedAt: 8f9eaa010d
+---
+
+`mbt test` is the gate for engine changes. It builds every target (`--no-build` skips that), runs each selected case of the `NullTests`, `RendererTests` and `SmokeTests` targets, runs the build tool's C# unit tests (unless `--cpp`), writes `Output/TestResults/junit.xml`, and reports Perf Trends regressions. A full gate also runs the judged-from-outside rows (docs/lint/cook determinism and release packaging rows when their inputs exist).
+
+## Run the suite
+
+```bash
+./mbt.cmd test                              # build everything, run the full suite and C# tests
+./mbt.cmd test --no-build --cpp             # engine hosts only, binaries already current
+./mbt.cmd test --cpu-only --no-build        # skip [gpu] rows in a GPU-less environment
+./mbt.cmd test --allow-skips --no-build     # accept skipped rows (packaged/precondition rows)
+./mbt.cmd test --filter mat4 --no-build     # narrow by case name or tag substring
+./mbt.cmd test --tag gpu --target RendererTests --no-build
+./mbt.cmd test --target NullTests --tag stress --no-build
+```
+
+Useful options:
+
+| Option | Effect |
+|---|---|
+| `-f, --filter <text>` | Run cases whose name/tags contain the substring; `--exact` matches the row name |
+| `-t, --tag <tag>` | Require one or more tags (`gpu`, `stress`, `smoke`, `perf`, `contract`, ...); repeatable |
+| `--target <name>` | Limit to one or more test hosts (`NullTests`, `RendererTests`, `SmokeTests`) |
+| `--module <name>` | Only cases defined in that module's `Tests/` folder or test target |
+| `--cpu-only` | Skip rows that need a GPU device |
+| `--allow-skips` | Exit 0 when rows were skipped (without it, skipped rows exit 2) |
+| `--no-build` | Assume the debug binaries are current; otherwise `mbt test` builds first |
+| `-c, --config` | Configuration to build and test (`debug` default, `dev`, `profile`, `release`, `debuggame`) |
+| `--list` | Print the planned rows after filtering and exit |
+| `--json` / `--result-json <file>` | Machine-readable run report |
+| `--asan`, `--ubsan`, `--tsan` | Build and run the CPU rows under a sanitizer |
+| `--perf-gate` | Fail on Perf Trends regressions (without it regressions are reported only) |
+| `--capture-baselines` | Record missing screenshot baselines for device rows |
+| `--shard <i/n>` | Run one shard of the expanded case plan |
+
+## How the hosts are executed
+
+- `NullTests` is the fast path: when the plan contains only `NullTests` rows, one process runs all selected cases in-process on the Null RHI backend, writing the cases list with `--cases-file` and printing one JSON result line per case. A crash still fails every case it did not report.
+- `RendererTests` and `SmokeTests` run one case per process through `-tc=<name> -r=junit -o=<result.xml>`. GPU cases take the machine-wide GPU lock and run serially by default; `RendererTests` cases fan out once per backend listed in their `--mowo-list-cases` entry (`d3d12`, `vulkan` on Windows; `metal` on macOS).
+- Exit codes per case: 0 pass, 1 failure, 77 skip (a single filtered case), 2 no case matched the filter. The runner reports a crash as `CRASH`, not a failed check. Without `--allow-skips`, any skipped row makes the run exit 2.
+
+## Direct runner
+
+After building a host, run one case with its own binary:
+
+```bash
+./Output/Win64/Debug/NullTests.exe --list                  # human listing
+./Output/Win64/Debug/NullTests.exe -tc=math.mat4.sample_row --json-lines
+./Output/Win64/Debug/NullTests.exe --tag contract --json-lines
+./Output/Win64/Debug/RendererTests.exe -tc=gpu.capabilities_backend_and_validation --rhi=d3d12 --json-lines
+./Output/Win64/Debug/SmokeTests.exe -tc=smoke.game_headless_asset_validation --json-lines
+```
+
+`NullTests.exe --help` lists the batch options (`--cases-file`, `--filter`, `--tag`, `--exclude-tag`, `--json-lines`, `-r=junit -o=<file>`, `--verbose`).
+
+## Results and artifacts
+
+- Every run writes `Output/TestResults/junit.xml`, with one suite per executable plus `judged-from-outside` and `perf-trends` rows.
+- Each row's working folder sits under `Output/TestResults/cases/<row>/` with its stdout/stderr, logs and result XML.
+- Perf rows append records to `Output/TestResults/Perf/Trends.mbd`; inspect them with `mbt perf report`, and add or tighten rules in `Engine/Config/BasePerfTrends.yaml`. The Null RHI CPU workloads have hard budgets in `Tests/NullTests/Data/PerfBaselines.yaml` and trend records under the `nulltests-cpu-perf` row.
+- Smoke/packaged rows skip when the artifact is absent: `SmokeTests`' packaged-player cases look at `MOWO_SMOKE_PACKAGE_DIR`, a staged `Output/Package/<ProductName>`, or `Output/Packaged`; the legacy protection/release rows skip without a release package on disk.
+
+## Performance rows
+
+`NullTests` perf rows (`perf.cpu_workloads_against_recorded_baselines`) measure matrix math, ECS churn and YAML parsing against the recorded baselines and append each number to the trend store. `RendererTests` GPU rows measure live `Renderer` capabilities and frame/readback correctness; the Perf Trends store is the right place to watch for slower drift across runs. Do not make a noisy single-run timing a hard failure; use the baseline budgets in `Tests/NullTests/Data/PerfBaselines.yaml` for catastrophic regressions and `mbt perf report` for trend drift.

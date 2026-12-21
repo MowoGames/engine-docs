@@ -1,0 +1,114 @@
+---
+title: Config system internals
+description: How YAML config layers combine, how list ops and typed values work, how comments are kept, how Config fields apply and how the editor sees changes.
+order: 7
+sources:
+  - Engine/Modules/Core/Include/ConfigFile.h
+  - Engine/Modules/Core/Include/Config.h
+  - Engine/Modules/Core/Include/ConfigWatcher.h
+  - Engine/Modules/Core/Include/IConsoleManager.h
+  - Engine/Modules/Core/Include/ProjectLayout.h
+  - Engine/Modules/Core/Include/AppDataPath.h
+  - Engine/Modules/Core/Source/ConfigFile.cpp
+  - Engine/Modules/Data/Include/DataYamlConfigPatcher.h
+  - Engine/Modules/Data/Source/DataYamlConfigPatcher.cpp
+verifiedAt: d6595b8426
+---
+
+Configuration is YAML in Unreal's layered model. This page is the reader's model: how files combine into one, what the list operations mean, how a write keeps a person's comments, and how the result reaches a class or a console variable. For the files a project owns and what goes in them, see [Config files](/docs/content-pipeline/config-files/); for the settings-class feature, [Settings classes](/docs/programming/settings-classes/).
+
+## The file shape
+
+A config file `<Layer><Name>.yaml` is a plain YAML document: a top-level mapping of section name → mapping of key → value. `FConfigFile::Combine(text)` reads it with `FDataYaml::Read` in config mode (`EDataYamlShape::Plain`, `bConfigMode`), which accepts the list tags on a key's value and rejects everything the profile rejects (anchors, duplicate keys, tabs …) with `line:col`. A section that is null (`Section:` with nothing under it) is empty; a section or value that is a mapping where a key's value belongs is an error.
+
+| Spelling | Meaning | UE `.ini` |
+| --- | --- | --- |
+| `Key: value` | Replaces every value a lower layer gave `Key` | `Key=Value` |
+| `Key: [a, b]` | Plain list: clears the key, then sets the list (repeats kept) | repeated `Key=` |
+| `Key: !add [a, b]` | Appends each unless already present | `+Key=` |
+| `Key: !add_dup [a]` | Appends even when present | `.Key=` |
+| `Key: !remove [a]` | Removes each value | `-Key=` |
+| `Key: !clear ~` | Clears the key | `!Key=` |
+| `Key: !clear [a, b]` | Clears, then sets | `!Key=` + `+Key=` |
+
+The tags arrive as `FDataValue::GetArrayOp()` (`EDataArrayOp`); Data only reports them, `FConfigFile::CombineValue` gives them meaning. Because layers combine bottom-up, a list a project extends with `!add` keeps what the engine put in it. A dotted-key override in a single document tree could not say that.
+
+**Every scalar is read as its text** (`FDataYaml::ScalarText`): `1`, `"1"` and `1.0` become the entry texts `1`, `1` and `1.0`; a bool is `true`/`false`; null is the empty string; a tagged vector keeps UE's struct spelling `(X=..,Y=..)`. So YAML's typing never changes a setting: readers parse the text exactly as they parsed an INI value. `FConfigEntry::Quoted` is only ever set in memory, by code that must keep a text from being typed by `ToDocument`.
+
+`CombineFile` reads a path and records it in `GetSourceFiles()`. `Write()` emits a fresh document: sections in first-seen order, keys in order, a scalar through `FDataYaml::TypedScalar` (unquoted when the plain spelling reads back as the same text, so `10` stays `10` and `True` is written `"True"`), a list as `!add` (or `!add_dup` when it repeats a value, since `!add` re-reads as add-unique), an empty section as `Name: {}`.
+
+## Writing keeps comments
+
+Nothing that writes a config file rewrites it from its document, because the reader drops comments. `FConfigFile::WriteFile(path)` reads the existing file and `PatchText`s it: it combines the old text on its own, compares key by key, and hands the differences to `FYamlConfigPatcher` (Data, `Data/DataYamlConfigPatcher.h`) as `SetValue`, `RemoveKey`, `AddSection` and `RemoveSection` edits. A rewritten list keeps the op it was written with (a plain list stays plain, an `!add_dup` stays one), so saving never changes how the layer combines. A key the file only removes from or clears holds no value of its own and is left alone. A missing file is written with `Write()`.
+
+The patcher scans the text, not a YAML tree (rapidyaml stays private to Data): top-level `Key:` lines are sections, the first content line under one fixes its key indentation, and a key's span runs to its last content line (block-list items at the key's own indentation included). An edit rewrites only that span, with the value spelled by `FDataYaml::FormatValue`; the key keeps its own spelling and indentation and a trailing `# comment`; a value that was a block list stays one; a list that would run past 100 columns is written as a block list. A new key goes after the last content line of its section, a new section at the end of the file after one blank line, a top-level `{}` is dropped once a section exists, and a section emptied by `RemoveKey` becomes `Name: {}`. Line endings follow the file. When the text is not in the shape it edits (a section written as a flow mapping), `Apply` fails and `FConfigFile::PatchOrRewrite` applies the same edits to the content and writes it afresh.
+
+`ReplaceValueInText`, `ReplaceArrayInText` and `WriteValueToFile` are the one-key forms the editor's per-platform and per-tier pages, the gameplay tag page, the redirects writer and the perf trend thresholds use.
+
+## The layers
+
+`FConfigHierarchy::LayerFiles(dirs, baseName)` lists every file for a base name (`Engine`, `Game`, `Scalability`), lowest first, whether or not it exists. `Build` combines the ones that do:
+
+1. `Engine/Config/Base<Name>.yaml`
+2. `Engine/Config/<Platform>/<Platform><Name>.yaml`
+3. The `Config/` folder of each live Feature, in load order, with the same Base, Default and platform files, so a Feature ships defaults (cvars, class config, input) that the project overrides
+4. The project's `Config/Default<Name>.yaml`
+5. The project's `Config/<Platform>/<Platform><Name>.yaml`
+6. The user's `Saved/Config/<Platform>/<Name>.yaml`
+
+`<Platform>` is the PAL platform id (`win-x64`, `osx-arm64`). `FConfigLayerDirs` carries the three directories plus the Feature directories. Core sits below the feature manager, so the live Features' folders reach `DirsForProject` through a function the Project module installs (`SetFeatureConfigDirsProvider`). A package carries the same YAML layers in its config archive and reads them the same way.
+
+`UserFile(dirs, baseName)` is where a per-user change is written.
+
+**Key renames.** Before combining, `Build` installs `LoadKeyRedirects(dirs)` on the file: the `ConfigRedirects` section (`FConfigHierarchy::ConfigRedirectsSection`) of `Redirects.yaml` in the engine's `Config/`, each Feature's and the project's. Each key is the old `[Section]Key` and each value the new `[Section]Key`, or a bare `Key` that stays in the old section; chains collapse, so a key renamed twice lands in one hop. Every key read from a layer goes through them, so an old user file still sets the renamed key.
+
+Names of config files are not spelled in code: `FProjectLayout` owns them (`EngineConfigFile` is `Engine.yaml`, the layer base names are `EngineConfigBase`, `GameConfigBase` and so on), and `ResolveConfigFile` fixes a misspelled name; it never converts between formats. INI and MDF config are not read.
+
+## Typed values
+
+`ToDocument` turns a file into a `Config` document: section `a.b` becomes the section chain `a > b`, so a reader asks for `rendering.graphics_api` of a config file the way it asks any `Config` document. Values are typed by their spelling: `True`/`False`, integers, floats, `(X=,Y=,Z=[,W=])` vectors, quoted text, and a list becomes an array. `FormatValue` and `ParseValue` are the pair; `quoted` says the text must stay text.
+
+`FConfigStruct` handles UE's struct spelling inside a value, `(Name="Jump",Type=Button,Keys=("A","B"))`. Fields split at top-level commas, parentheses nest and quotes hide commas; quotes are kept until `Unquote`, so a reader tells the text `"1"` from `1`. `FromNode` and `ToNode` carry a data node through it losslessly: `Name=` is the node's name, each property keeps its key, and each child type is a capitalised key holding a list of child structs. Properties are lower-case and child types capitalised in every config this replaced, which is what tells them apart.
+
+## Applying a file
+
+**Console variables.** `ApplyConsoleVariables(file, setBy)` sets every cvar in the `ConsoleVariables` and `ScalabilityGroups` sections (the `sg.*` rows). A name that is not registered yet is remembered and set when a cvar of that name registers, so a Feature that loads later still gets its line and one that is off does not fail the load.
+
+Who set a cvar decides who may overwrite it. `ECVarSetBy`, lowest to highest:
+
+| Level | Source |
+| --- | --- |
+| `Constructor` | The registered default; `ResetToDefault` returns here |
+| `Scalability` | Quality tiers: auto-detect, `r.Quality`, `Scalability.yaml` |
+| `DeviceProfile` | Device profiles, filling what the tier left unclaimed |
+| `GameSetting` | The player's options menu and other per-player settings |
+| `ProjectSetting` | Every config layer, and the editor surfaces that write them |
+| `Code` | Engine and game code (the default of `SetByName`) |
+| `Console` | The debug console, MCP, `exec` |
+| `CommandLine` | `--cvar=name=value` |
+
+A lower level cannot overwrite a higher one, so a player's graphics menu choice does not undo `--cvar`, and a project config file does not undo the player's choice. `ApplyScalabilityGroup` applies a `<Group>@<Level>` section (for example `ShadowQuality@3`) as `Scalability`, below every config file and player setting.
+
+**Class config.** `FConfigClassBinder::Apply(file, object)` sets the `MPROPERTY(Config)` fields of an object from the `/Script/<Module>.<Class>` section. The section names the class without its `M` or `A` prefix, the way UE drops `U` and `A`; the module part is not checked, since an `MClass` does not know its module. Section class names and property keys are matched by `FReflectionNameHash`, so, as in UE, regardless of case; the file keeps its spelling and a class whose name was stripped from the build keeps only the hash, and the first spelling of a key in a section wins. Super-class sections apply first, so a subclass section overrides its base. A field without the `Config` flag is never written, whatever the file says. Supported types are bool, integers, float, double, `std::string` and `std::vector<std::string>`.
+
+A class is a config class when any field up its chain is `MPROPERTY(Config)`; the caller applies `Engine` then `Game`, so a Game section wins. `MCLASS(Config=Game)` is kept on the `MClass` but the binder does not narrow files by it: the section name already decides which keys apply.
+
+`ApplyToClassDefaults` writes into every registered config class's default object, so the config reaches every instance that never overrode the field (a spawn clones the default, and the asset writer diffs against it). A component an actor's constructor makes with `CreateDefaultSubobject` starts from its constructor values, and a spawn never clones an actor's own components from its default, so `CopyConfigFromClassDefault(object)` copies the config fields from the default onto it.
+
+`SetActiveClassConfig` remembers the files the open project applied, lowest first, so a module loaded later (the project's game module, a Feature, a hot reload) gets the same pass for the classes it brings; `FModuleManager` calls it after each load. It is cleared when the project closes.
+
+## Watching files
+
+`FConfigWatcher` re-reads the Engine config tiers when a file under them changes and applies the cvars that differ. It is polled on the main thread with a caller-supplied clock, with no thread and no real sleeps, so tests drive it with a manual clock; stamps are size plus modification time, so a quiet frame costs a handful of stats. The tiers, lowest first: the project's `Config/Engine.yaml`, the config hierarchy (Base, Default, Saved), the user's `Engine.yaml`. An empty `UserConfigFile` is the `--no-user-config` case: the user tier is neither read nor watched.
+
+Core sits below the editor, so what a change means is decided by hooks the host installs: `SetRestartPredicate` says which cvars need a restart and `SetRestartNotice` says where that notice goes.
+
+## Tracing what a cook read
+
+`FConfigFile::GetString` reports each read to an active `FConfigAccessRecorder`, and `AccessSource()` names the file: `layers:<path>|<path>...` while every line came from those files, `memory` once text was combined from memory, which nothing can read again. `SpellForAccess` answers the same question as `GetString` without being recorded. A cook uses this to know which config a packaged result depends on.
+
+## Pitfalls
+
+- A config file nobody edits by hand is a binary data document (`.mbd`), not a config file; do not read it through `FConfigFile`.
+- A test that writes into the fixture project's `Config/` removes what it made and restores any config it changed, before and after the run.
+- Many tests red with no code change usually means the user config in `%LOCALAPPDATA%\MowoEngine\Config\Engine.yaml` changed a cvar; hosts take `--no-user-config`.

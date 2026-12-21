@@ -1,0 +1,186 @@
+---
+title: Shaders and cook
+description: How mbt compiles HLSL for every graphics API, how modules declare shader roots and archives, and how workers and the shader cache speed it up.
+order: 6
+sources:
+  - Tools/MowoBuildTool/src/MowoBuildTool/Commands/ShadersCommand.cs
+  - Tools/MowoBuildTool/src/MowoBuildTool/Commands/CookCommand.cs
+  - Tools/MowoBuildTool/src/MowoBuildTool/Commands/DdcCommand.cs
+  - Tools/MowoBuildTool/src/MowoBuildTool.Core/Shaders/ShaderCompiler.cs
+  - Tools/MowoBuildTool/src/MowoBuildTool.Core/Shaders/ShaderWatcher.cs
+  - Tools/MowoBuildTool/src/MowoBuildTool.Core/Shaders/ShaderHotReloadPlanner.cs
+  - Tools/MowoBuildTool/src/MowoBuildTool.Core/Shaders/ShaderOptimization.cs
+  - Tools/MowoBuildTool/src/MowoBuildTool.Core/Shaders/ShaderBackendCompilers.cs
+  - Tools/MowoBuildTool/src/MowoBuildTool.Core/Shaders/ShaderTarget.cs
+  - Tools/MowoBuildTool/src/MowoBuildTool.Core/Shaders/ShaderTargetRules.cs
+  - Tools/MowoBuildTool/src/MowoBuildTool.Core/Shaders/ShaderSourceMap.cs
+  - Tools/MowoBuildTool/src/MowoBuildTool.Core/Shaders/ShaderCompileWorkerPool.cs
+  - Tools/MowoBuildTool/src/MowoBuildTool.Core/Shaders/ShaderViewContractLint.cs
+  - Tools/MowoBuildTool/src/MowoBuildTool.Core/Shaders/ShaderDerivedDataCache.cs
+  - Tools/MowoBuildTool/src/MowoBuildTool.Core/Shaders/ShaderPackStore.cs
+  - Tools/MowoBuildTool/src/MowoBuildTool.Core/Build/BuildOrchestrator.cs
+  - Tools/MowoBuildTool/src/MowoBuildTool.Core/Rules/ModuleRules.cs
+  - Engine/Modules/EngineLoop/EngineLoop.Build.cs
+  - Tests/RendererTests/RendererTests.Build.cs
+verifiedAt: 760a177caf
+---
+
+Mowo's shaders are HLSL. `mbt` compiles them into each graphics API's format and packs the results into `.mpf` archives beside the binaries. This page covers how shaders are declared, compiled and cached, and points to the content cook, which has its own section.
+
+## Formats per platform
+
+| Format | Compiler | Graphics API | Built on |
+|---|---|---|---|
+| SPIR-V | DXC | Vulkan | every platform |
+| DXIL | DXC | D3D12 | Windows |
+| DXBC | FXC | D3D11 | Windows |
+| MSL | spirv-cross from SPIR-V | Metal | macOS |
+
+Without `--targets`, a compile produces every format the target platform's graphics APIs load <Source path="Tools/MowoBuildTool/src/MowoBuildTool.Core/Shaders/ShaderTarget.cs" />. DXC and spirv-cross are vendored in `Engine/ThirdParty/<Lib>/Bin/`, so no Vulkan SDK is needed; without DXC, shader commands exit with code 3 <Source path="Tools/MowoBuildTool/src/MowoBuildTool.Core/Shaders/ShaderCompiler.cs" />. A shader that uses a feature one format cannot express is left out of that format by rule, not by failure <Source path="Tools/MowoBuildTool/src/MowoBuildTool.Core/Shaders/ShaderTargetRules.cs" />. In `mbt build` a shader that fails to compile is a build error: the build fails, exits non-zero and does not pack the shader archive, so the previous blobs never ship under a green build <Source path="Tools/MowoBuildTool/src/MowoBuildTool.Core/Build/BuildOrchestrator.cs" />.
+
+## File names decide the stages
+
+| File | Stages and entry points |
+|---|---|
+| `*.hlsl` | Vertex `VSMain` and pixel `PSMain` |
+| `*.comp.hlsl` | Compute `CSMain` |
+| `*.mesh.hlsl` | Mesh `MSMain` and pixel `PSMain` |
+| `*.rt.hlsl` | One ray-tracing library; its entry points are named by their `shader("…")` attributes |
+
+`#include` is followed recursively, and a shader recompiles when anything it includes changes.
+
+## Declaring shaders in a module
+
+A module declares what it compiles in its `.Build.cs` <Source path="Tools/MowoBuildTool/src/MowoBuildTool.Core/Rules/ModuleRules.cs" />:
+
+```csharp title="Engine/Modules/EngineLoop/EngineLoop.Build.cs (excerpt)"
+var engineShaders = Path.Combine(EngineDirectory, "Shaders");
+AddShaderSourceDirectoryMapping("/Engine", engineShaders);
+ShaderDirectories.Add(Path.Combine(engineShaders, "Private"));
+ShaderDirectories.Add(Path.Combine(engineShaders, "StandaloneRenderer"));
+ShaderArchive = "Shaders.mpf";
+```
+
+| Rules member | Meaning |
+|---|---|
+| `AddShaderSourceDirectoryMapping(root, folder)` | Names a folder by a virtual root, so HLSL anywhere includes its files as `#include "<root>/…"` |
+| `ShaderDirectories` | Folders whose `.hlsl` files compile into the module's archive |
+| `ShaderArchive` | The archive they pack into, beside the binaries |
+
+Virtual roots are `/Engine` for `Engine/Shaders`, `/Feature/<Name>` for a Feature's `Shaders/` folder, `/Project` for a project, and `/Test` for the renderer tests <Source path="Tests/RendererTests/RendererTests.Build.cs" />. A root starts with `/`, has no trailing `/`, may not overlap another, and each folder has one root; the build checks this when it collects every module's mappings <Source path="Tools/MowoBuildTool/src/MowoBuildTool.Core/Shaders/ShaderSourceMap.cs" />.
+
+Always include across folders by virtual path, never with `../`:
+
+```hlsl title="MyPass.hlsl"
+#include "/Engine/Public/MowoBindings.hlsli"
+```
+
+`mbt` stages the shader tree with includes rewritten to relative paths before it runs the compilers, so compiler errors still name your real files. Inside an archive, a shader under `/Engine/Private/` keeps its path below that folder as its key (`GBuffer/GBufferFill`); shaders of other roots are prefixed with the root's name (`Feature/<Name>/…`, `Test/…`).
+
+## When shaders compile
+
+`mbt build` compiles every module's declared shaders beside the C++ build, from its start, and packs the archives once everything is linked <Source path="Tools/MowoBuildTool/src/MowoBuildTool.Core/Build/BuildOrchestrator.cs" />. `mbt shaders` runs the same pipeline on its own:
+
+```powershell
+./mbt.cmd shaders
+./mbt.cmd shaders --watch
+./mbt.cmd shaders --project D:/Projects/MyGame/MyGame.mproject
+./mbt.cmd shaders --targets spirv,dxil --force
+```
+
+| Option | Use |
+|---|---|
+| `-w, --watch` | Recompile on save in two passes (below), and mirror the new SPIR-V into the hot-reload folder beside the binaries, which a running engine polls |
+| `--no-fast-first` | With `--watch`: one fully optimised compile per edit, no unoptimised first pass |
+| `--project <p>.mproject` | Also compile the project's material-graph shaders (the `.material.hlsl` files the material editor writes under `Assets/`) |
+| `--targets spirv,dxil,dxbc,msl` | Only these formats |
+| `-p, --platform` | Another platform's format set |
+| `--metallib` | On a Mac, compile the MSL into `.metallib` with `xcrun` before packing |
+| `--validate` | Compile without writing output |
+| `-f, --force` | Recompile everything |
+| `--report-matrix [--check]` | Compile every variant and stage against every format and write a coverage report; `--check` fails when a job stopped compiling, when a compiled DXIL variant uses a resource the bind map has no row for, or when DXC reports two resources on one register |
+
+The [mbt command reference](/docs/reference/mbt-cli/) lists every option.
+
+### Metal Shader Converter outputs
+
+The converter is Apple's and is never vendored in the repo. `mbt shaders -p macos-arm64` looks for it in this order: the `MOWO_METAL_SHADER_CONVERTER` environment variable (a path, or `0` to switch the converter legs off), `/usr/local/bin/metal-shaderconverter` on macOS, `%ProgramFiles%\Metal Shader Converter\bin\metal-shaderconverter.exe` on Windows, then `PATH`. With the converter and DXC both present, each non-mesh MSL stage of an optimised compile also writes `<base>.<stage>.msc.metallib` and `<base>.<stage>.mscmap.mbd` next to the unchanged spirv-cross `.metal` and `.mslmap.mbd` (the unoptimised first pass of a watched edit skips them). A failed converter leg warns and removes its own files; the compile still succeeds. The converter's bytes are part of the shader fingerprint, but a machine that built shaders before installing it has nothing marked stale, so run `mbt shaders --force` once after installing. `r.Metal.ShaderConverter` decides whether the Metal runtime uses the outputs; see [Metal backend](/docs/rendering/metal-backend/) for the values and what is still unverified on a Mac.
+
+### Two passes on a watched edit
+
+`--watch` compiles an edit twice <Source path="Tools/MowoBuildTool/src/MowoBuildTool.Core/Shaders/ShaderWatcher.cs" />. The fast pass runs DXC with `-Od` (FXC with `/Od`; `ShaderOptimization`, `DxcSpirvCompiler.BuildArguments`) into `<spv cache>.fast`, never into the cache the pack step reads, and copies the blobs to the hot-reload overlay at once, so the edited pass renders again in a fraction of the compile time. The optimised pass then compiles the same shaders into the cache and copies them over the fast ones; the editor sees the overlay change a second time and reloads again. `ShaderHotReloadPlanner` holds the decisions with no process in them:
+
+- a newer edit cancels whatever still runs for an older one, and an old pass never publishes after a newer edit began (the shaders it had not reached stay owed an optimised compile);
+- a compile that fails publishes nothing, so the last good blobs (fast or optimised) stay in the overlay; a fast pass where every shader failed is not followed by an optimised one;
+- the `-Od` level is folded into the compiler fingerprint (`ShaderOptimization.SaltFingerprint`), which every DDC key and per-shader input fingerprint derives from, so an `-Od` blob can never be fetched as, or stored as, the optimised one. A `ShaderCompiler` built `Fast` refuses `CookAllAsync` and never uses compile workers;
+- `mbt shaders` without `--watch`, `mbt build` and every cook stay fully optimised, and their command lines are unchanged byte for byte (`ShaderOptimizationTests`).
+
+Stopping the watcher between the two passes leaves the fast blobs in the overlay until the next pack wipes it; the watcher says so on exit. The MSL route (SPIR-V through spirv-cross, `MetalCompiler`) is not part of the watch loop and keeps its own compile.
+
+### Material graph templates
+
+A material graph's `.material.hlsl` is compiled against pass templates, and each template writes its blobs under its own base name beside the graph's hash. Most graphs compile the surface, shadow, velocity, forward, post-process and decal templates; the output node's domain narrows that, and the emitted `// MATERIAL_DOMAIN:` line is what the compiler reads <Source path="Tools/MowoBuildTool/src/MowoBuildTool.Core/Shaders/ShaderCompiler.cs" />.
+
+| Domain line | Templates compiled | Blob base |
+|---|---|---|
+| none (Surface), `PostProcess`, `Decal` | every template except the two below | `Materials/<hash>` plus `_ms`, `_fwd`, `_pp`, `_dec`, `_vel` |
+| `LightFunction` | the surface set plus `Lighting/LightFunction.hlsl` | `_lf` |
+| `UI` | only `UI/UIMaterial.hlsl` | `Materials/<hash>_ui`, with `_ui.bindmap.mbd` |
+
+A UI graph compiles nothing else, because the domain is output-node state an instance cannot change and so no mesh ever draws it. The reuse gate for such a graph therefore requires only the `_ui` blobs and the `_ui` bind map, not the classic bind map, and a build run after the first UI compile finds nothing left to do. The template reads four textures at set 0 bindings 0 to 3 and a 96-byte push block (ortho, four parameter lanes, time) that `CMiriRenderer::DrawCustom` fills per draw. `MaterialShaderKit.Templates` lists it, so an installed editor compiles UI materials too <Source path="Tools/MowoBuildTool/src/MowoBuildTool.Core/Shaders/MaterialShaderKit.cs" />.
+
+### Bind-map lint
+
+Every `mbt shaders` run lints the bind map (`<shader>.bindmap.mbd`) that the D3D12 backend builds its root signature from, and fails the build on a finding. A row the backend cannot place binds a null view: the shader samples zero while Vulkan, which binds by set and binding, looks fine.
+
+| Rule | Fails when |
+|---|---|
+| `register-less` | a `MOWO_BINDING` declaration (cbuffer, SRV, UAV or sampler) has no `register()`; give it an explicit one |
+| `unresolved-register-macro` | `register(NAME)` names a macro with no visible `#define NAME t40`-style register token |
+| `binding-register-conflict` | one `MOWO_BINDING(set, binding)` is declared at two registers or spaces of one class, in any `#ifdef` branch. The lexer ignores `#ifdef`, and the D3D12 backend maps a binding to a single register, so it refuses the root signature of every variant. Resources that swap in at the same binding *and* register across branches are fine |
+| `uncovered-resource` | `--report-matrix --check` only: a compiled DXIL variant uses a register (read from the PSV0 table) that no row covers; the reserved unbounded raw-buffer tables of `MowoRawBuffers.hlsli` are exempt |
+| `duplicate-register` | `--report-matrix --check` only: DXC rejects a variant with two resources on one register |
+
+### Reflected bind maps
+
+The lexer writes the first draft of a bind map; the compiled blobs correct it before it is written <Source path="Tools/MowoBuildTool/src/MowoBuildTool.Core/Shaders/ShaderReflection.cs" />. For every variant and stage, `SpirvReflector` reads the SPIR-V module's `OpName`, `DescriptorSet` and `Binding` decorations, and `DxilReflector` reads the Resource Bindings table of `dxc -dumpbin` (register, space, count, and the element stride from the resource's bind info), cached by blob hash under `<output>.reflect`. `ReflectedBindmap.Merge` then:
+
+- gives an unnamed lexed row the name SPIR-V reports for its set and binding, when exactly one name does;
+- marks a row the compiler confirms `reflected` and takes its register, space, stride and unbounded flag from DXIL, logging `bindmap reflection:` for each value it corrects;
+- adds a row for a resource the lexer missed only when DXIL names it, so a SPIR-V-only cook never gains a register-less row that would fail the lint; otherwise it logs the miss;
+- keeps lexed rows no variant compiles (another platform's `#ifdef` branch).
+
+Engine shaders and material graphs both go through it. `counter.var.*` and `$Globals` are skipped. The C++ readers ignore the extra `reflected` field.
+
+The first two rules read the lexed rows, which are preprocessor-blind, so they count a declaration whichever `#ifdef` branch it sits in. Duplicates are judged per compiled variant for that reason: two branches swapping one resource for another at the same register are not a conflict.
+
+The same run also fails on a hand-copied view block (`hand-copied-view-block`, logged as `view contract lint`) in any compiled shader or file it includes <Source path="Tools/MowoBuildTool/src/MowoBuildTool.Core/Shaders/ShaderViewContractLint.cs" />. A cbuffer named `FrameData…` must hold exactly `MOWO_VIEW_FIELDS` or one `MowoViewData` member from `/Engine/Public/MowoView.hlsli`; a `struct FrameData`, a `ConstantBuffer<FrameData>`, and a cbuffer of any other name that opens with `float4x4 View; float4x4 Projection;` are rejected. About thirty passes once each kept their own copy of the frame block: some cut it short, two dropped `row_major` and read every matrix transposed, and a field appended in C++ reached none of them. The check is textual like the bind-map lex: comments are stripped, the preprocessor is not run.
+
+## Variants that exist for one target
+
+A `//!permute_target msl A B` line declares toggles that exist only for the listed backend targets (a comma-separated list of `spirv`, `dxil`, `dxbc`, `msl`). A variant that enables such a toggle is absent, not excluded, for every other target, and a variant without one keeps the suffix it always had, so adding a scoped toggle never renames another target's blobs. Declaring a toggle that a plain `//!permute` line already declares, or naming an unknown target, fails discovery.  Every run, a SPIR-V-only cook included, now writes `ShaderManifest.mbd` with its `targets` list and the instruction costs.
+
+## Workers and the shader cache
+
+`--workers <n|auto>` (or `MOWO_SHADER_WORKERS`) compiles SPIR-V and DXIL stages on that many worker processes instead of inside `mbt` <Source path="Tools/MowoBuildTool/src/MowoBuildTool.Core/Shaders/ShaderCompileWorkerPool.cs" />.
+
+The shader cache is on by default: `ShaderDDC` under the build cache (`Output/Cache/` in a checkout) holds content-addressed compiled blobs shared by every configuration and tree of the checkout. `--ddc <folder>` (or `MOWO_SHADER_DDC=<folder>`) moves it, `--ddc 0` (or `MOWO_SHADER_DDC=0`) turns it off, and `--force` recompiles without reading it. A blob's key is a hash of everything that decides its bytes: the source and its whole include closure by content, the defines, profile, entry point, format and the compilers' own fingerprint. Paths are not part of the key, so two checkouts, branches or machines can share one cache, and a compiler update is a miss rather than a stale hit <Source path="Tools/MowoBuildTool/src/MowoBuildTool.Core/Shaders/ShaderDerivedDataCache.cs" />.
+
+A shader is up to date when its blobs exist and the fingerprint recorded for its inputs matches. That record lives in `ShaderState` beside the blobs, not in a configuration's own database, because every configuration compiles into the same `spv` folders. When blobs are missing or their inputs are not on record, `mbt` fetches them from the cache before it compiles anything, so a new configuration, a fresh worktree or a deleted `spv` folder costs file copies, not DXC and FXC runs. MSL blobs are not cached (their compile writes sidecars) and stay on the fingerprint alone. WGSL blobs are cached like SPIR-V and DXIL; Tint, the prelude and the remap version are part of their key, and the `.wgslmap.json` is rebuilt from the blobs on every run.
+
+The cache is bounded: at the end of a run that stored blobs it deletes the least recently used ones past `MOWO_SHADER_DDC_MAX_MB` (2048 by default), and `mbt clean --all` removes the folder.
+
+Each leg of a shader (permutation, stage and format) compiles on its own compile slot, so a shader with many permutations spreads over the cores instead of running its FXC legs one after another. A batch of up to 16 shaders takes slots ahead of the C++ units, because a handful of shader compiles costs far less than the wait behind the C++ queue.
+
+Archives are packed once per content. `mbt` hashes the blobs under each `spv` folder (cached by size and write time in `ShaderPacks`), and skips the pack when the archive on disk is the one this configuration packed from exactly that hash. When another configuration already packed the same hash, the archive is copied from `ShaderPacks/store` instead of running `MpfBuilder`; the two newest per archive are kept. Build-tree archives are never signed or encrypted, and the swap into place still goes through `ReplaceHeldFileAsync` <Source path="Tools/MowoBuildTool/src/MowoBuildTool.Core/Shaders/ShaderPackStore.cs" />.
+
+Point the folder at a network share to share it with your team, or put a cache server behind it: `MOWO_DDC_HTTP` names a server that `mbt ddc serve` runs (with `MOWO_DDC_HTTP_TOKEN` for its token and `MOWO_DDC_HTTP_READONLY=1` to only read). A remote hit is copied into the folder, and a fresh compile is sent up. The engine's own derived data cache uses the same server <Source path="Tools/MowoBuildTool/src/MowoBuildTool/Commands/DdcCommand.cs" />.
+
+## Cooking content
+
+`mbt cook` turns a project's `Assets/` into a `.mpf` archive: YAML game data becomes `.mbd`, textures and meshes are transcoded by running a development `MowoGame` over the staged tree, and a `Config/Chunks.yaml` splits the output into chunks <Source path="Tools/MowoBuildTool/src/MowoBuildTool/Commands/CookCommand.cs" />. `mbt package` runs the same cook. The cook host appends the textures a cooked `.mmodel`'s material slots name, resolved by the runtime's own candidate list, before it transcodes textures; the C# `ModelExternalDeps` only knows glTF and OBJ chains. `mbt asset verify` and `resave` run `FAssetSchemaCheck` in `MowoGame` (`--validate-assets`, `--resave-assets`), and `mbt asset import` runs `FHeadlessAssetImport` (`--import-asset`); both load the Features whose manifest type is not Editor-only, which is why an importer translator is its own Uncooked module beside an Editor menu module. `--cook-workers <n>` splits the texture and mesh transcode across that many `MowoGame` processes that share one derived-data cache (0, the default, picks from physical cores, free memory and the source count; 1 cooks in one process), `--cook-worker-retries` sets how often a failed worker's share is retried, and `cookWorkers` and `cookWorkerRetries` in `Config/Packaging.yaml` set the defaults. The determinism check cooks each pass into its own intermediates, derived-data cache and build cache, so a nondeterministic derivation can no longer compare equal with itself. With `--json` the report carries the phases `content` and `shaders` and the counts `assets`, `cooked`, `cached` and `errors`. The [content pipeline section](/docs/content-pipeline/) covers cooking, chunks and the derived data cache in detail.
+
+## Related
+
+- [Toolchains and platforms](/docs/build-tool/toolchains-and-platforms/)
+- [Rendering](/docs/rendering/), for writing shaders against the renderer

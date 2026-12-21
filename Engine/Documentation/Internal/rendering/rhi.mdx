@@ -1,0 +1,442 @@
+---
+title: RHI programming
+sidebarTitle: RHI
+description: Create GPU resources and pipelines, record draws and dispatches, use the render graph and async compute through the backend-neutral RHI.
+order: 3
+sources:
+  - Engine/Modules/RHI/Include/Renderer.h
+  - Engine/Modules/RHI/Include/RendererTypes.h
+  - Engine/Modules/RHI/Include/Pipeline.h
+  - Engine/Modules/RHI/Include/IUpscaler.h
+  - Engine/Modules/RHI/Include/ApplicationIdentity.h
+  - Engine/Modules/RHI/Include/PsoCache.h
+  - Engine/Modules/RHI/Include/GpuMemoryRegistry.h
+  - Engine/Modules/RHI/Source/GpuMemoryRegistry.cpp
+  - Engine/Modules/D3D12RHI/Source/D3D12GpuMemory.h
+  - Engine/Modules/VulkanRHI/Source/VulkanGpuMemory.h
+  - Engine/Modules/MetalRHI/Source/MetalGpuMemory.h
+  - Engine/Modules/RHI/Source/PsoCache.cpp
+  - Engine/Modules/RHI/Include/Shader.h
+  - Engine/Modules/RHI/Include/StorageBuffer.h
+  - Engine/Modules/RHI/Include/DescriptorSet.h
+  - Engine/Modules/RHI/Include/Image.h
+  - Engine/Modules/RHI/Include/RenderGraph.h
+  - Engine/Modules/RHI/Include/RenderGraphExecutor.h
+  - Engine/Modules/RHI/Include/BufferHeap.h
+  - Engine/Modules/RHI/Include/RHIFactory.h
+  - Engine/Modules/RHI/Include/GpuTimings.h
+  - Engine/Modules/RHI/Include/AsyncReadback.h
+  - Engine/Modules/RHI/Source/GpuTimings.cpp
+  - Engine/Modules/RHI/Include/NvAftermath.h
+  - Engine/Modules/RHI/Source/NvAftermath.cpp
+  - Engine/ThirdParty/Aftermath/Aftermath.Build.cs
+  - Tools/MowoBuildTool/src/MowoBuildTool.Core/ThirdParty/ThirdPartyCatalog.cs
+  - Engine/Modules/RHI/Source/RenderGraphExecutor.cpp
+  - Engine/Modules/RHI/Include/RenderGraphValidation.h
+  - Engine/Modules/RHI/Include/GpuCapture.h
+  - Engine/Modules/RHI/Include/GpuTextureDump.h
+  - Engine/Modules/D3D12RHI/Source/D3D12DescriptorHeap.cpp
+  - Engine/Modules/D3D12RHI/Source/D3D12DynamicRHI.cpp
+  - Engine/Modules/RHI/Include/MetalShaderConverterAbi.h
+  - Engine/Modules/D3D12RHI/Source/D3D12RenderCommandBuffer.cpp
+  - Engine/Modules/D3D12RHI/Source/D3D12Dred.cpp
+  - Engine/Modules/RHI/Include/SwapChain.h
+  - Engine/Modules/VulkanRHI/Source/VulkanSwapChain.cpp
+  - Engine/Modules/VulkanRHI/Source/VulkanDynamicRHI.cpp
+  - Engine/Modules/VulkanRHI/Source/VulkanDescriptorSet.cpp
+  - Engine/Modules/SceneRenderer/Source/SceneRendererFrameGraph.cpp
+  - Engine/Modules/SceneRenderer/Include/FramePhaseSchedule.h
+  - Engine/Modules/SceneRenderer/Include/GiAsyncLane.h
+  - Engine/Modules/SceneRenderer/Source/SceneRendererGiAsync.cpp
+  - Engine/Modules/VulkanRHI/Source/VulkanContext.cpp
+  - Engine/Modules/RHI/Include/GpuPipelineStats.h
+  - Engine/Modules/RHI/Include/GpuTimestampRing.h
+  - Engine/Modules/D3D12RHI/Source/D3D12GpuTimers.cpp
+  - Engine/Modules/VulkanRHI/Source/VulkanGpuTimers.cpp
+  - Engine/Modules/RHI/Source/RendererSubmit.cpp
+  - Engine/Modules/RHI/Include/GpuBreadcrumbs.h
+  - Engine/Modules/RHI/Source/GpuBreadcrumbs.cpp
+  - Engine/Modules/D3D12RHI/Source/D3D12EnhancedBarriers.cpp
+  - Engine/Modules/D3D12RHI/Source/D3D12Residency.cpp
+  - Engine/Modules/VulkanRHI/Scope/VulkanBarrier2.h
+verifiedAt: 52ec1906a7
+---
+
+The RHI module is the engine's GPU abstraction. Its public headers name no backend type: you create resources through static `Create` functions, record work through the static `Renderer` facade, and the active backend (<Fact id="rhiBackends" />) does the rest. Most game code never touches the RHI; use it when you write a [render-pass extension](/docs/rendering/extending-the-renderer/), a tool or a custom renderer.
+
+## How backends plug in
+
+Each backend module registers a factory with `FRHIFactory` when it loads. Every abstract `Create()` call dispatches through that table to the live backend. You never include a backend header. Ask [`FRHIApiCeiling` and `RendererCapabilities`](/docs/rendering/backends/#what-each-api-can-do) before you use an optional feature such as ray query, mesh shaders or bindless tables.
+
+`RendererCapabilities::MaxSampledTexturesPerStage` is the number of sampled textures one shader stage may bind on the device:
+
+- Vulkan reports `maxPerStageDescriptorSampledImages`.
+- D3D12, D3D11 and Metal report no limit, since none of the renderer's passes come near theirs.
+
+## Resources
+
+| Type | Create with | Use |
+|---|---|---|
+| `VertexBuffer`, `IndexBuffer` | `Create(data, size)`; `VertexBuffer::CreateDynamic(size)` for per-frame data | Geometry |
+| `UniformBuffer` | `Create(size)` | Small constant data |
+| `StorageBuffer` | `Create(size, usage)` with `GPUOnly`, `CPUToGPU` or `GPUToCPU` | Structured data, compute input and output |
+| `Image2D`, `Image3D`, `ImageCube` | `Create(ImageSpecification)` | Render targets, storage images, volumes |
+| `Texture2D`, `TextureCube` | `Create(path)` or `Create(spec, data, size)` | Sampled textures |
+| `Sampler` | `Create(SamplerSpecification)` | Filtering and addressing |
+| `Shader` | `Create(path)` | A compiled shader from the shader archive |
+| `Pipeline`, `ComputePipeline` | `Create(spec)` | Graphics and compute state |
+| `DescriptorSet` | `pipeline->AllocateDescriptorSet(set)` or `Create(spec)` | Bind resources to a pipeline |
+
+Every resource is reference-counted (`Ref<T>`).
+
+`Shader::Create` takes a blob key such as `GBuffer/GBufferFill` or a virtual source path such as `/Engine/Private/GBuffer/GBufferFill.hlsl`. See [Shaders](/docs/rendering/shaders/) for how sources become blobs.
+
+## Record a compute dispatch
+
+This example creates a storage buffer, a compute pipeline and a descriptor set, and records a dispatch into the current frame:
+
+```cpp title="ComputeExample.cpp"
+#include "DescriptorSet.h"
+#include "Pipeline.h"
+#include "Renderer.h"
+#include "Shader.h"
+#include "StorageBuffer.h"
+
+#include <cstdint>
+
+struct FClearParams {
+	uint32_t Count = 0;
+	uint32_t Value = 0;
+};
+
+void RecordClear(uint32_t count) {
+	static Mowo::Ref<Mowo::StorageBuffer> s_Buffer = Mowo::StorageBuffer::Create(count * sizeof(uint32_t), Mowo::StorageBufferUsage::GPUOnly, "ClearTarget");
+
+	Mowo::DescriptorBinding binding;
+	binding.Binding = 0;
+	binding.Type = Mowo::DescriptorType::StorageBuffer;
+	binding.Stage = Mowo::ShaderStage::Compute;
+
+	Mowo::DescriptorSetLayoutDescription layout;
+	layout.SetIndex = 0;
+	layout.Bindings = { binding };
+
+	Mowo::PushConstantRange push;
+	push.Stage = Mowo::ShaderStage::Compute;
+	push.Size = sizeof(FClearParams);
+
+	Mowo::ComputePipelineSpecification spec;
+	spec.Shader = Mowo::Shader::Create("/Feature/MyFeature/ClearBuffer.hlsl");
+	spec.DebugName = "ClearBuffer";
+	spec.DescriptorSetLayouts = { layout };
+	spec.PushConstants = { push };
+
+	static Mowo::Ref<Mowo::ComputePipeline> s_Pipeline = Mowo::ComputePipeline::Create(spec);
+	static Mowo::Ref<Mowo::DescriptorSet> s_Set = s_Pipeline->AllocateDescriptorSet(0, "ClearSet");
+
+	s_Set->SetStorageBuffer(0, s_Buffer);
+	s_Set->Update();
+
+	FClearParams params;
+	params.Count = count;
+
+	Mowo::Renderer::BindComputeDescriptorSet(s_Pipeline, s_Set, 0);
+	Mowo::Renderer::ComputePushConstants(s_Pipeline, &params, sizeof(params));
+	Mowo::Renderer::Dispatch(s_Pipeline, (count + 63) / 64, 1, 1);
+	Mowo::Renderer::ComputeToGraphicsBarrier();
+}
+```
+
+Graphics work follows the same shape: `Pipeline::Create(GraphicsPipelineSpecification)`, then `Renderer::BeginRenderPass`, `BindDescriptorSet`, `PushConstants`, `Draw` or `DrawIndexed`, and `EndRenderPass`. Indirect forms (`DrawIndexedIndirect`, `DrawIndexedIndirectCount`, `DispatchIndirect`) read their arguments from a buffer. Check `RendererCapabilities::SupportsDrawIndirectCount` before you use the count form: D3D11 reports it as unsupported, and Metal does unless `r.Metal.IcbDrawCount` is on.
+
+When a compute dispatch writes the arguments that the next indirect launch reads, call `Renderer::ComputeToIndirectArgsBarrier(args)` between them. The arguments are fetched at the indirect-command stage, and `ComputeToComputeBarrier` does not cover that stage. On Vulkan this barrier names `DRAW_INDIRECT` with `INDIRECT_COMMAND_READ`, on D3D12 it moves the buffer to `INDIRECT_ARGUMENT`, and on Metal it ends the compute encoder. Unlike `ComputeToGraphicsBarrier`, it keeps the indirect stage on the async-compute lane, where `ComputeToGraphicsBarrier` is narrowed to compute stages. It orders only the argument read, so data that the launched shaders read still needs `ComputeToComputeBarrier`.
+
+## The render graph
+
+<Source symbol="RenderGraph" path="Engine/Modules/RHI/Include/RenderGraph.h" /> orders passes and emits the barriers between them. You declare resources and passes, compile the graph, then hand it to a <Source symbol="RenderGraphExecutor" path="Engine/Modules/RHI/Include/RenderGraphExecutor.h" /> that allocates the transient images, inserts the transitions and runs the pass bodies:
+
+```cpp title="GraphExample.cpp" wrap
+#include "RenderGraph.h"
+#include "RenderGraphExecutor.h"
+#include "Image.h"
+#include "StorageBuffer.h"
+
+Mowo::RenderGraph graph;
+const Mowo::RGResource color = graph.CreateTexture("Color", Mowo::ImageFormat::RGBA16F, 1920, 1080);
+const Mowo::RGResource blurred = graph.CreateTexture("Blurred", Mowo::ImageFormat::RGBA16F, 1920, 1080);
+
+graph.AddPass("Draw", {}, { { color, Mowo::RGState::RenderTarget } }, [](const Mowo::RenderGraphExecutor& exec) {
+	(void)exec;
+});
+graph.AddPass("Blur", { { color, Mowo::RGState::ShaderRead } }, { { blurred, Mowo::RGState::UnorderedAccess } }, [blurred](const Mowo::RenderGraphExecutor& exec) {
+	(void)exec.GetImage(blurred);
+});
+
+if (graph.Compile()) {
+	Mowo::RenderGraphExecutor executor;
+	executor.Execute(graph);
+}
+```
+
+Inside a pass body, `exec.GetImage(handle)` returns the image behind a graph resource. Import a texture you own with `ImportTexture` and bind it with `SetImported` before you execute. Keep one executor per compiled graph: bindings (`SetImported`, `SetImported3D`) live by resource handle, so an executor reused across graphs whose handles name different images keeps the old binding on a handle the new graph reads as another image, and the barrier lands on the wrong one.
+
+What the graph does today:
+
+- It orders passes by their declared dependencies and emits each transition. With `r.RDG.BatchBarriers` (on by default) a pass's transitions go out as one barrier call.
+- Transients whose lifetimes do not overlap can share an image. `r.RDG.PlacedAliasing` (on by default) packs them into blocks of the shared transient heaps on D3D12 and Vulkan, and on Metal with `r.Metal.PlacedHeaps 1`. A transient declared with `SetSubresourceCount` gets all its mips and slices, and only shares an alias group with transients of the same counts.
+- Transient buffers (`CreateBuffer` with `transient = true`) are placed into shared buffer heaps by lifetime, so buffers of any size that are never alive together share memory. `r.RDG.BufferAliasing` (on by default) drives it on D3D12 and Vulkan, and on Metal when `r.Metal.PlacedHeaps` is on; D3D11 keeps one buffer per exact-size group. On that group path the group's one buffer passes from member to member in lifetime order, and each member after the first gets a hand-over barrier at its first barrier (`IDynamicRHI::BufferHandOverBarrier`: a Vulkan buffer memory barrier, a D3D12 UAV barrier, a new Metal encoder; nothing on D3D11). A placed buffer's first barrier is its activation (a D3D12 aliasing barrier, a Vulkan all-commands memory barrier, a new Metal encoder), and its contents are undefined until a pass writes it. `GetPlacedBufferSavedBytes` on the executor reports what the packing saves, and the log prints the logical size against the heap size when the plan changes.
+- `r.RDG.SplitBarriers` (on by default) splits transitions so the GPU retires them behind the passes in between.
+- A pass marked with `SetAsyncCompute` runs on the async-compute lane where the backend has one and `r.RDG.AsyncCompute` is on. The graph places the wait (the cross-queue fence) before the first later pass that reads what the lane writes, writes what it reads, or is marked `SetAluHeavy`. `SetAsyncWithoutHandoff` forks a pass that reads nothing this frame's graphics queue wrote without the graphics submit at the fork. On Vulkan a lane-reachable image is created with concurrent sharing, so no queue-ownership transfer is recorded; a pass that touches an attachment image is kept inline (`LaneEligible`).
+- `SetCullDeadPasses` drops passes whose writes never reach an imported or extracted resource; `SetSideEffect` keeps a pass whose body has effects the graph cannot see. `SetCullInPlace` keeps a culled pass in `Order()` so the slice indices a sliced graph recorded still name the same passes; the culled pass emits no barrier, holds no transient and is never a join point.
+- A second `Resolve` of the same compiled graph in the same frame only rebinds the imported images. The transients, the split log and the async log are kept, so a graph that binds imports late in the frame pays for one full resolve.
+- `SetLanesSpanSlices` lets a lane forked in one `RunPasses` slice stay in flight into later slices until its join point. Use it only on a graph that owns the whole frame, and call `FinishLanes` where its last slice ran.
+
+### The unified frame graph
+
+The scene renderer builds one graph per view (`BuildPostProcessGraph`) and runs it in slices from the frame's phase functions. Every GPU phase of `SceneRenderer::RenderFrame` is a pass or a slice of it. The phases that used to record between slices are the `EFramePhase` passes (`SceneRendererFrameGraph.cpp`), each registered where it runs and declaring the persistent targets it reads and writes:
+
+| Point in the frame | Phases |
+|---|---|
+| Before the G-buffer | foliage compute, ray scene (TLAS, audio occlusion), Hi-Z carry-over, shadow caster preparation, Global Illumination volume update, wind field, shadow depths, rain shelter, light functions, cluster cull, sky atmosphere, sky light capture, reflection probes, planar reflections, cloud shadow, Virtualized Geometry streaming |
+| Inside the G-buffer slice | Virtualized Geometry cluster cull, between the draw plan and the raster (`AddGBufferSlice` orders the three passes with two dependency tokens nothing binds) |
+| After the G-buffer | custom depth, debug view, velocity, history validity, VSM pages, VSM raster, VSM resolve, local VSM marking |
+| After ambient occlusion | capsule and contact shadows, screen Hi-Z and GI specular environment, Hi-Z |
+| After the RT sun shadow | RT local shadows, MegaLights, GI card copy, GI async gather |
+| After the MegaLights composite | Global Illumination gather, denoise and composite, previous-HDR capture, GI debug view |
+| Later | virtual texture, VDB volumes, path tracer, light coronas, translucency front layer, world widgets, SDF debug view |
+
+`RenderFrame` keeps the gates that decide whether a phase runs and hands the body to `RunFramePhase`. Every phase is a side-effect pass, so `r.RDG.CullDeadPasses` (which the frame graph follows, in place) can only drop graph passes whose output nobody reads. The shadow maps, VSM resolve and capsule and contact masks are declared reads of the lighting pass, so their hand-off to sampling is a graph barrier.
+
+The Global Illumination volume update (SDF build, DDGI probes) is the frame's async pass under `r.GI.AsyncCompute`. It forks before the shadow depths with no graphics hand-off and stays in flight across slices. The graph joins it before GTAO, the RT sun trace, RT local shadows or MegaLights (the ALU-heavy passes, under `r.AsyncCompute.AvoidAluOverlap`) or before the first pass that reads the volumes (GI specular environment, the gather, lighting), whichever comes first. A frame whose probe march does not fit the window (`r.GI.AsyncCompute.MinMarchMillions` / `MaxMarchMillions`) and a backend without a second queue (D3D11) run it inline.
+
+What each phase declares, and which phases may go to the lane, is `FFramePhaseSchedule` (`Renderer/FramePhaseSchedule.h`); `AddFramePhases` registers through it and the `gi-async-schedule` case builds the same declarations on a CPU graph to check where the GI lanes fork and join with the gather lane on and off.
+
+The GI gather and denoise are the second async pass, under `r.GI.AsyncCompute.Gather` (`SceneRendererGiAsync.cpp`). A lane pass may not touch an attachment-capable image (`LaneEligible` keeps it inline), and the raster gather reads the G-buffer attachments and ends in full-screen raster passes, so the lane path is built from three pieces:
+
+- **GI card copy** (graphics queue, after MegaLights): the surface cache's rewritten tiles into the storage twin the lane samples (below), then the graphics side of every crossing.
+- **GI async gather** (the lane, forked with the graphics hand-off before lighting): the tier's gather (screen probes or world probes), the SVGF temporal and the a-trous iterations. They read the G-buffer attachments themselves: depth, normals, albedo and velocity are created `AsyncComputeShared`, the frame graph moves them into `ShaderRead` on the graphics queue at the fork (`RenderGraph::LaneForkTransitions`), and lighting samples them in that same state on the graphics queue while the lane does. The chain has one set of passes, all compute (`DdgiSampleCS`, `ScreenProbeInterpolateCS`, `GiTemporalCS`, `GiDenoiseCS`, and `GiDenoiseCS` with `GI_COMPOSITE_CS` for the composite), each with its own layout spelled out in C++. A frame that cannot use the lane (a non-primary view, the lane off or unsupported) records the same pipelines on the graphics queue into the view's own targets, whose sub-graphs declare every output `UnorderedAccess`; on the lane the gathers' sub-graphs import the G-buffer and bind no target, and each pass moves its lane output itself (`GiGatherWrite`, `ExecuteGiAsyncDenoise`). Indirect dispatches inside keep `ComputeToIndirectArgsBarrier`. The GI framebuffers are made with `FramebufferSpecification::StorageColors`, which Metal needs before a compute pass may write a colour attachment.
+- **The composite** stays a raster pass on the graphics queue, and its declared read of the lane's output is the join. The SDF reflection trace, a raster pass, runs in the graphics GI phase.
+
+The screen traces cannot read this frame's lit HDR from the lane, because lighting is what the lane overlaps. On a lane frame they read last frame's HDR, captured by a compute copy after the composite (the previous-HDR capture phase, `m_giPrevHdr`), and reproject each screen hit through the velocity target, giving up to the world trace where the shared history-validity signal rejects the pixel or the point left the screen. The trace layouts carry the reprojection block, velocity and validity on every frame; a graphics-queue frame binds a separate never-written off block and black images, because a mapped buffer written twice in a frame holds the last write for every pass of it and a capture view renders in the same frame. Only the primary view uses the lane, and the decision (`FGiAsyncGather::Wanted`) also needs the graph built with the lane, a backend that takes the graphics hand-off (D3D12, Vulkan) and every twin of the tier. The three lane-only phases declare nothing in a graph built without the lane.
+
+Every image the lane touches crosses queues at a named point, and the set is derived from what the lane's passes declared to their graphs (`FGiLaneAccessSet`, `Renderer/GiAsyncLane.h`): the accesses of the lane pass in the frame graph, which declares one import per image its sub-passes bind outside their own sub-graphs (the G-buffer, the sky, irradiance and placeholder cubemaps, the screen HZB, the default textures, the surface-cache atlases while the cache is live, the GI volumes, the gather output and every full and half history; where a pass picks one of two images, both), plus every pass of each sub-graph the lane runs (screen probes, world probes), which `NoteGiLaneSubGraph` adds as they run. The composite's declared reads of what the lane wrote are what crosses back at the join. Before the fork the set holds the sub-graphs of the last lane frame; this frame's replace them at the lane's exit. `FGiLaneHandOver::Plan` gives each image a release on the queue that last wrote it and an acquire on the queue that reads it next: graphics inputs are released before the fork and acquired at the lane's entry, the lane's outputs are released at its exit and acquired by the composite after the join, and a history the composite never reads stays on the lane from one frame's exit to the next frame's entry. A crossing is a transition recorded on that queue's stream; the backend makes it a hand-over. Vulkan creates every image without attachment usage `VK_SHARING_MODE_CONCURRENT` across the graphics and compute families, so the queue semaphore and the layout are the whole crossing and no family transfer is recorded. The one layout slot an image keeps is exact across the queues because the lane records between its fork and its end in CPU order and the graph keeps graphics passes off what the lane touched until the join; to make that checkable each image remembers the lane bracket that last transitioned it, and a graphics-queue transition recorded before the graphics queue has waited for that bracket logs a warning naming the image. The Vulkan image also keeps the layout the graphics queue last left it in (frozen at the bracket's first lane move), and a graphics barrier recorded inside that window names it as its old layout instead of the lane's CPU-order one, which the graphics queue has not reached on the GPU. D3D12's `FD3D12AsyncLane` acquires a resource for the lane out of `COMMON` at its first lane barrier, returns everything to `COMMON` when the lane closes, and the graphics queue resets what it holds before the lane's hand-off fence. Both hold only for images with no attachment usage. A shared attachment (`AsyncComputeShared`, the G-buffer) the lane only reads crosses no queue: its one step is the graphics queue's move into the read state before the fork, both queues sample it there until the join, and the backends record no lane barrier for it (Vulkan creates it `CONCURRENT`; D3D12's lane never acquires it). Any other attachment-capable image in the list (a captured sky cubemap, say), or a shared one the lane would write, keeps the frame on the graphics queue and is named once in the log. Buffers are in the set but cross with no step of their own: they are created shared across the queues and carry no layout.
+
+Outside shipping builds the record is audited. `Renderer::SetComputeBindObserver` hands the lane every descriptor set its passes bind, and `DescriptorSet::ForEachBoundResource` (D3D12 and Vulkan) lists what each holds; an image bound that no lane pass declared is logged once by name. The frame that bound it is already recorded (its crossing was the backend's first-touch acquire alone), so the failure closes `FGiLaneAuditGate` from the next frame on: the gather stays on the graphics queue for as long as the declared record hashes the same (`FGiLaneAccessSet::Hash`, over the images and whether the lane writes each, in key order; buffers are left out because the probe histories ping-pong every frame). A different record (a tier change, a resize, a fix) is tried once and its own audit decides; both state changes are logged. Retrying every other frame instead would only alternate the queues.
+
+The surface cache's normal/depth atlas is a framebuffer attachment, which on Vulkan the graphics queue owns. The screen-probe trace on the lane therefore reads a storage twin of it (`m_giCardNdLane`), which the graphics queue keeps current before the fork (the card copy phase). `GiCardLaneCopy.comp.hlsl` copies only the tiles a capture rewrote since the last lane frame, one dispatch with a tile per z slice. A whole-atlas copy is made when the twin is new, the atlas was recreated or cleared, or more than 1024 tiles are pending (`FGiCardLaneMirror`). A copy was chosen over sharing the atlas (`AsyncComputeShared`): concurrent sharing can cost an attachment its framebuffer compression, and the capture rewrites only a budget of cards per interval, whereas the G-buffer is rewritten whole every frame, so a copy of it cost more than sharing. On D3D12 the twin has no render-target flag, so it crosses through the `COMMON` hand-over like the lane's other storage inputs. The attachment is declared to the lane only if no twin could be made (the copy shader is missing), and the plan then refuses that frame.
+
+The previous-HDR capture leaves the HDR in the read state its phase declares; the next pass that draws into it takes its barrier from that recorded read, so the capture does not move it back to a render target.
+
+The lane's targets are rebuilt by `FGiAsyncTargets::Decide`: a new GI or HDR allocation recreates what lives at it, and a new render size inside the same allocation (dynamic resolution, a new upscale ratio) recreates the half-resolution histories and last frame's HDR, because both were written over the old active rectangle. Either change, or a new denoise mode, restarts the lane's temporal history for one frame, and the screen traces read last frame's HDR only when it was captured on the frame before at the same sizes; otherwise that frame's screen rays go to the world trace. The shared history-validity signal is not reset, since it keeps histories across a resolution step for every other consumer. The `gi-async-schedule` case checks the decision and that every listed image has its release and acquire.
+
+## Buffer barriers and parallel pass groups
+
+`Renderer::BufferBarrier(buffer, before, after)` (`EBufferAccess`) is the stage-scoped buffer barrier the render graph issues for `IndirectArgs` and `VertexIndex` states; the backends implement `IDynamicRHI::BufferBarrier` (default: the compute-to-indirect or compute-to-compute barrier). `ParallelRecorder::BeginPassGroup / RecordGroup / EndPassGroup` record independent compute or copy passes on workers, one command list (D3D12, spliced back in order) or one plain secondary (Vulkan, run with `vkCmdExecuteCommands`) per pass. `IsPassGroupSupported()` is false on Metal and on the D3D12 async lane, and callers then record serially. See the render graph page for the cvars.
+
+## Async compute
+
+D3D12, Vulkan and Metal can run compute on a second queue while graphics work continues. Bracket the work and wait before its first consumer:
+
+```cpp title="AsyncCompute.cpp" wrap
+#include "Renderer.h"
+
+if (Mowo::Renderer::BeginAsyncCompute()) {
+	Mowo::Renderer::EndAsyncCompute();
+}
+
+Mowo::Renderer::WaitAsyncCompute();
+```
+
+`BeginAsyncCompute` returns false when the backend has no second queue, a lane is already open or a render pass is recording; record the same work inline then and you get the same result without the overlap. A lane pass may only read what was finished before the lane opened, and nothing on the graphics queue between the open and the wait may touch what the lane writes. `Renderer::EndFrame` waits for a lane you forgot, so a mistake costs a stall, not a race. Passes on the lane are not GPU-timed.
+
+### Enhanced barriers beside the lane
+
+On D3D12 the graphics queue records image transitions as enhanced barriers (`r.D3D12.EnhancedBarriers`) while the lane is on; the two used to be exclusive. The lane's compute list keeps legacy barriers, and a legacy barrier may only name a texture whose enhanced layout is `COMMON`. That holds by construction: the lane acquires every resource from `COMMON`, the graphics stream moves whatever it holds (render target, depth, shader resource) to `COMMON` on the frame list before the hand-off signal (`FD3D12AsyncLane::RecordGraphicsHandoff`, through an enhanced barrier for a marked texture), and the lane returns everything to `COMMON` before the join. `COMMON` is one of the layouts both queue types accept; a render-target or depth layout never crosses the hand-off. `ddgi-async-enhanced-barriers-validated` runs the lane with enhanced barriers under the debug layer and fails on a barrier error.
+
+## Submitting mid-frame
+
+A frame normally reaches the GPU as one submit at its end. `Renderer::KickGraphics(reason)` submits the segment recorded so far with no wait and no signal, and recording continues on a fresh segment, so the GPU starts while the CPU records the rest. It is append-only for the backend (`IDynamicRHI::KickGraphics`, default: nothing submitted): D3D12 closes and executes the segment in order behind the previous submit, Vulkan splits it like the lane's hand-off does, and the swapchain acquire wait stays on the first segment, which holds the backbuffer's first transition. It is refused while a render pass, a GPU scope, the lane bracket or a secondary window's binding holds the command buffer (`Renderer::CanSplitGraphicsSubmit`). The executor reports each finished slice through `Renderer::NoteGraphPassesExecuted`; with `r.RHI.KickAfterPasses` set to N (default 40, 0 is off) the kick fires once N passes have run since the last one. `Renderer::GraphicsKickCount` and `GraphicsKickRefusedCount` say what happened; `rhi-kick-preserves-order` runs a validated scene with kicks on and requires some to have submitted.
+
+## Which thread records
+
+Record frame work on the thread that began the frame: the render thread when it runs, otherwise the main thread. The main thread may also record while the render thread is idle, because nothing else can wake the render thread before the main thread enqueues again. A worker thread never gets the frame's command list, even while the render thread is idle. On a worker, `StorageBuffer::SetData` and `Renderer::DispatchOrdered` fall back to a submit of their own that the worker waits for. Two threads recording into one D3D12 command list at once crash inside the driver. `Renderer::GetFrameCounter` counts frames begun; `Renderer::GetPresentedFrameCount` counts frames handed to the swapchain, by whichever thread presents them, and stays zero until the first frame is on screen. The engine loop reads it to keep startup frames out of the `Hitch` log.
+
+## Frame pacing waits
+
+`SwapChain::BeginFrame` blocks until the frame's slot is free on the GPU and the presentation engine has an image for it. Every such wait runs in 250 ms slices through `FThreadPhase::WaitLogged`, so a GPU or display that never gets there leaves `Stall` lines naming the wait instead of a silent frozen thread. On D3D12 and Vulkan, a frame-fence wait that passes one second also logs `FGpuBreadcrumbs::DescribeProgress()`, the last GPU scope started and completed on the graphics queue and on the async lane, once per wait. Vulkan slices its swapchain-image acquire the same way and names it as its own phase (the FidelityFX frame-generation swapchain keeps an unbounded acquire, because it is not documented to honour a timeout). A frame fence or acquire that returns `VK_ERROR_DEVICE_LOST` reports the loss there, the first place a hung GPU usually shows.
+
+Neither backend makes the rendering thread wait for the RHI thread's present. Vulkan acquires on the recording thread under a per-swapchain lock that the RHI thread's `vkQueuePresentKHR` also takes, held for at most a millisecond at a time. It waits for the RHI thread only when the frames begun and not yet presented already hold every image the presentation engine can give back (the image count minus the surface's `minImageCount`), and then only until one present has run. The chain has one image more than the frames in flight, so with vsync on that wait is rare. The frame-generation and Streamline proxy chains still acquire through the RHI thread. D3D12 picks the back buffer under its present lock but releases the lock before DXGI `Present`, marking the presenting buffer as taken until `Present` returns.
+
+`SwapChain::TryReserveFrame` polls without blocking, and `RHIViewport::TryBeginFrame` begins the frame only when it answers true. The editor sets `CMiriWindowManager::SetOwnedWindowsSkipWhenBusy`, so a floating panel, dialog or Play window whose presents stopped retiring skips its frame instead of holding the main window. D3D12 polls the frame-latency waitable and keeps the ticket for the next `BeginFrame`. Vulkan acquires an image with a zero timeout, but only once the slot's fence has signalled, because acquiring into a semaphore an unfinished submit still waits on is invalid; the next `BeginFrame` uses that image and leaves any pending swapchain rebuild for the frame after. Neither backend refuses while the GPU is still busy with the slot: that wait is GPU progress the main window waits for too, and refusing on it made a window one submit behind skip every other frame.
+
+A frame that reaches Vulkan's `SubmitFrame` without a closed command buffer still gets an empty submit that waits for its acquire and signals its fence and render-finished semaphore. Without it the next `BeginFrame` on that slot, and the present, waited forever. Single-time and async-upload submits that the queue refuses are logged and their fences are never waited on.
+
+## Static uploads never wait for the RHI thread
+
+On Vulkan every no-wait upload submit also signals a third timeline semaphore (`VulkanContext::GetUploadTimeline`), minted on the submitting thread so the values only rise. Each async-compute submit waits the latest value at `ALL_COMMANDS`, read on the RHI thread so it names exactly the uploads queued before it. Without it a resource created mid-frame (the GI near-radiance volume on a quality change) was filled and transitioned by a graphics-queue submit that the compute queue had no ordering against; sync validation (`--sync-validation`, with `VK_LAYER_DUPLICATE_MESSAGE_LIMIT` raised so repeats are not hidden) reported it as a `WRITE_RACING_WRITE` layout transition.
+
+A static buffer, texture or other create-with-data upload records its copy list on the creating thread and hands the submit to the RHI thread with `FRHIThread::Enqueue`, not `ExecuteSync`. The RHI thread is busy with the previous frame's submit and present, so a creating thread that waited for it per buffer stalled a loading model's game-thread frame for tens to hundreds of milliseconds. The RHI thread's FIFO still puts every copy ahead of any frame submitted after the resource became visible, and on D3D12 the direct queue's GPU-side wait on the copy fence is queued in the same closure.
+
+Lists handed over and not yet retired are counted (`s_CopyQueued`, `s_DirectQueued` on D3D12, `s_Queued` on Vulkan), because the in-flight deques only hold what the RHI thread has already submitted. At 64 the submitter drains the FIFO with an empty `ExecuteSync` and waits for the GPU, which is the one place a burst still blocks. Nothing the RHI thread has not yet submitted may be freed. `DeferredDeleteQueue` is fence-based: `Renderer::BeginFrame` feeds it a begin sequence after the swapchain slot wait (`NoteGpuFrameBegun`; a swapchain's begin retires the sequence of ITS frame `r.FramesInFlight` begins earlier, kept per swapchain because every window's begin advances the one counter), `Submit` stamps a release with the newest begun frame plus one, and `Flush` runs it once the retired sequence reaches the stamp. A hold of more than 240 CPU frames, or more than 100000 pending entries, makes `Flush` drain the render thread, call the force-retire hook (`Renderer::WaitIdle`) and log. Before the first frame the old CPU-frame delay applies. `r.FramesInFlight` (2 or 3, read once by `Engine::Initialize`) sets the ring; `Renderer::GetFramesInFlight()` is what per-frame rings (DebugDraw, the backdrop blur, editor primitives) wrap at. `DeferredDeleteQueue::AddHold` / `ReleaseHold` span exactly the hand-off (an RAII release inside the queued closure), and `Flush` runs nothing while a hold is open, so a buffer or image dropped right after its upload is created is destroyed on a later flush, never under its copy. D3D12 buffers also carry a `ComPtr` to the destination in the staging release. `r.D3D12.AsyncUploadSubmit` and `r.Vulkan.AsyncUploadSubmit` (default 1) fall back to the old per-upload `ExecuteSync`.
+
+Metal and D3D11 still submit per batch and wait; moving them onto the same shape is open. So is filling a buffer larger than the frame's byte budget in chunks across frames with a fence-ticket completion: the budget gate (`FGpuUploadQueue`) still admits whole buffers, and the staging for one buffer is one allocation. `--upload-burst-test` covers the burst past the cap on D3D12 and Vulkan.
+
+### Model buffers are built on workers
+
+`ModelResource::CreateGPUResources` with a budget hands every submesh to the job system once (`ModelSubmeshBuild`, `asset.ModelWorkerBuild`, default 1). The worker runs `BuildSubmeshGPU`: vertex and index conversion, the CPU mirrors, the staging copy and the streaming level copies. The game thread only publishes a finished build (streaming registration, GI cards, node tables), and a submesh whose build is unfinished leaves the model pending until the next frame, so a million-vertex submesh never occupies a frame. A build owns its submesh (the whole `ModelCpuSubmesh` moves into it), so unloading a model mid-build is safe, and `PendingGPUBytes` reads the byte count taken at launch. Unbudgeted calls (synchronous loads), calls on a pool thread, and morph-target meshes build inline.
+
+Measured in the dev editor on MowoTestBed's `SanMiguel_LowPoly` (1722 submeshes, 241 materials, 5.6 M triangles, warm derived-data cache): the GPU phase took 18.1 s with both switches off and 5.0 to 5.1 s with them on; the sampled game-thread time during the load went from a median of 5.1 ms (p95 6.2) to 1.0 ms (p95 2.3). Loading `Sponza` logged `AssetUpload ... held the frame` at 146 to 161 ms for the ivy model in both runs with the switches off and in neither run with them on.
+
+## Descriptor sets on Vulkan
+
+A Vulkan `DescriptorSet` is one persistent `VkDescriptorSet`, so binding it costs one `vkCmdBindDescriptorSets` (the graphics path skips a bind of the set already bound) and nothing is copied per bind. The ring exhaustion described for D3D12 below therefore cannot happen on Vulkan. `Update` writes only the bindings whose resource, view, sampler, range or layout changed. The set keeps each bound resource alive for as long as it is bound. Because the write lands in the one set, a set must not be updated while a frame still in flight uses it; the renderer keeps one set for each frame in flight where the contents change every frame. Sets come from `VulkanDescriptorAllocator`, which uses shared pools of 512 sets and adds a pool when every pool is full. A layout too big for a shared pool gets a pool of its own. If allocation still fails, it is logged, and later writes and binds of that set are skipped rather than passed to the driver as a null handle. Image barriers name every shader stage the device enabled (vertex through mesh, fragment, compute, and the ray-tracing stage when the ray-tracing pipeline is on), matching what D3D12's shader-resource and UAV states cover.
+
+## When a descriptor table does not fit (D3D12)
+
+D3D12 copies each descriptor table into a shader-visible ring with a region for each frame. A table is copied once per frame, not once per bind: each recording thread keeps a small cache keyed by the pipeline layout, and behind it a table shared by every thread is keyed by what the table holds (the set's content version, the layout's entries, and the resource generation and size of each storage buffer in it). Without the shared table, a per-draw set bound in every local-light shadow view, by several pipelines and from several workers was copied again each time, and Bistro Exterior Night filled a 191K-view region in one frame. Root tables a shader declares but never reads point at persistent runs of null descriptors (and at the shared bindless sampler table) instead of a fresh ring copy per bind. A table that does not fit in its frame's region spills into a 48K-view spill span at the end of the heap, kept apart from the persistent tail because the bindless and raw-buffer tables claim the whole tail. If the spill span cannot take it either, the table is not bound, the draw or dispatch that reads it is dropped, and the log reports it once. A draw recorded without its table would read whatever descriptors its root parameter last pointed at. `r.D3D12.ViewRingRegionLimit` shrinks each region and `r.D3D12.ViewRingSpill 0` refuses the spill, which lets a small scene reach both paths.
+
+`D3D12DescriptorSet::Update` drops the staged slot when a pending write carries a null resource (an image a feature enabled live has not allocated yet, for instance) instead of dereferencing it, logs the set and binding once, and leaves the rest of the set usable; `d3d12-descriptor-null-test` binds nulls of every descriptor kind and rebinds a live binding to null to cover it.
+
+The view ring is claimed without the ring mutex: each recording thread takes a 256-entry block of the frame's region with one compare-and-swap on a packed region-and-cursor word and carves tables from it privately, and a block is dropped when the region epoch or device generation changes. The persistent tail is an `FDescriptorRangeAllocator` under its own mutex: a first-fit allocator whose free ranges stay sorted by offset and merge with their neighbours when they have the same age or are both reusable, so streaming churn does not leave slivers that fail a large allocation. A freed range is held back for `kFrameRegions` region turnovers. The swapchain clamps its frames in flight to `FD3D12DescriptorHeaps::GetFrameRegionCount()` (3) and logs when it had to.
+
+## The global sampler table (D3D12 and Metal)
+
+D3D12 shaders do not index the sampler array by the texture slot: `MOWO_BINDLESS_SAMPLER(slot)` is `slot & 255u`, so the shader-visible sampler heap's size does not cap a table's textures. One 256-entry sampler table is shared by every bindless texture table; a texture slot is allocated in the class named by its sampler's entry, and entries are refcounted per registered slot. Metal's Metal Shader Converter path takes the same macro form and the same ABI (`MOWO_MSC` selects it in `MowoBindings.hlsli`), with `FBindlessSamplerClasses` in `MetalShaderConverterAbi.h` as the platform-neutral allocator: `Acquire(key, roomMask)` returns an entry already holding the sampler whose class still has room (referenced entries first, then idle ones that kept the key, then any idle entry, which the caller rewrites), or `kInvalid` when every usable entry holds another sampler. Vulkan keeps a combined image sampler per slot and the SPIR-V bytes are unchanged. The D3D12 allocator is its own code and was not touched.
+
+## Readback
+
+`AsyncReadback` copies a pixel or a region of an image back to the CPU without stalling the frame: call `RequestPixelReadback` or `RequestRegionReadback`, poll `IsComplete` or `IsRegionComplete` on later frames, then take the result. For buffers, create a `StorageBuffer` with `GPUToCPU` usage and read it with `ReadBack`.
+
+## GPU timing and capture tools
+
+| Variable | Default | Effect |
+|---|---|---|
+| `r.GpuTimings` | On in every build but `release` (`profile` included) | Record per-pass GPU timestamps for the profiler. Readback never waits for the GPU: D3D12 reads a mapped readback ring and Vulkan reads `FGpuTimestampRing` frames that have already retired. |
+| `r.LogGpuTimings` | 0 | Log resolved pass timings every N frames. |
+| `r.LogGpuScopes` | 0 | Log per-scope GPU averages every N frames. |
+| `r.GpuMarkers` | 1 | Name every GPU scope for PIX, RenderDoc, Nsight and Xcode captures. |
+| `r.Metal.CaptureFrame` | 0 | Capture the next Metal frame to a `.gputrace`. Needs `MTL_CAPTURE_ENABLED=1`. |
+| `r.RDG.PassScopes` | On in builds that carry asserts, off otherwise | Wrap every render-graph pass body in a marker-only `GpuScope` named after the pass. |
+| `trace.GpuPassTimings` | 2 | Time every render-graph pass instead of marking it: 0 never, 1 always, 2 while a Trace capture or the Profiler panel records. |
+| `trace.GpuPipelineStats` | 2 | Give each timed render-graph pass a pipeline-statistics query: 0 never, 1 with every timed pass, 2 while the Profiler panel records or a trace runs. D3D12 and Vulkan only. |
+| `r.RDG.Validate` | On in builds that carry asserts, off otherwise | Validate each compiled graph and log every distinct problem once with the pass name. |
+| `gpu.Capture.Preload` | 0 | Load RenderDoc (1) or the PIX capturer (2) before the device is created. |
+
+### Per-pass scopes
+
+`RenderGraphExecutor::RunPasses` opens a `GpuScope(name, true)` around each pass body when `r.RDG.PassScopes` and `r.GpuMarkers` are both on. The second argument makes it a marker-only scope: the backend names the span for the capture tool and writes the breadcrumb that DRED and `VK_EXT_device_fault` reports read, but takes no timestamp pair (`GpuTimings::IsMarkerOnlyScope` is read by each backend's `BeginGpuScope`), so the frame's scope budget (`GpuTimings::kMaxScopesPerFrame`, 384) is untouched. The name goes through `GpuTimings::InternScopeName` because `FGpuBreadcrumbs` keeps the pointer it is given and a graph's own strings die with the graph. A scope that is open keeps the frame from splitting its submit, so a pass body that must be able to split stays correct only with the cvar off.
+
+While pass timings are wanted (`trace.GpuPassTimings`), the same scope is a timed one instead, and with `trace.GpuPipelineStats` it is opened as `GpuScope(name, false, true)`: the third argument asks the backend for a pipeline-statistics query around the pass, which the backend reads through `GpuTimings::IsPipelineStatsScope` in `BeginGpuScope`. `IDynamicRHI::PipelineStatisticsSupport` is the capability query (D3D12 and Vulkan answer it; Metal and D3D11 keep the default, and `GpuTimings::PipelineStatsSupport` names the reason). The counters reach `GpuScopeResult::pipelineStats` beside the timestamps: D3D12 resolves them into its mapped readback ring at `EndFrame`, and Vulkan polls them through `FGpuTimestampRing::SetPipelineStatsReader`. Neither waits. A pass that crosses command lists is counted in parts, one per list, chunk list or secondary command buffer, and the parts are summed into its row. `IDynamicRHI::ParallelBeginPass` and `ParallelEndPass` end and resume the frame list's part around the chunks. [Render graph and passes](/docs/rendering/render-graph-and-passes/) covers the parts, the lower bound when one is missing, and the passes that take no query.
+
+### Graph validation
+
+`FRenderGraphValidation::Validate` walks a compiled graph and returns `FRGValidationIssue` rows: `ReadBeforeWrite` (a transient read before any pass wrote it), `NeverRead` (a transient written and never read afterwards, unless `RenderGraph::MarkExtracted` declared it a hand-off read after the graph runs, as the lens-flare composite is), `UnusedResource`, `MissingBarrier` and `StaleBarrier` (the compiled barriers checked against a replay of each access's state, including the compute hazard barrier), `ConflictingAccess` (one pass holding overlapping mips or slices of a resource in two states; disjoint mips of one image, such as a downsample reading mip N and writing mip N+1, do not conflict), `AliasLifetimeOverlap`, `LifetimeViolation` and `InvalidHandle` (a graph with such a handle is not compiled: `Compile` logs the pass and returns false). `RenderGraph::Compile` calls `RunIfEnabled`, which logs each distinct issue once per process (errors at error level; an issue tied to no pass, such as `UnusedResource`, names none) and never changes how the graph runs. An extracted transient also lives to the end of the graph, stores its last write and keeps its writers alive under dead-pass culling. `rdg-validation` pins the rules.
+
+**Subresource states.** `IDynamicRHI::TransitionImageSubresource` (`Renderer::TransitionImageSubresource`) moves a mip or layer range; the render graph routes every barrier that names a range through it. Vulkan (`VulkanImage2D::m_SubLayouts`), D3D12 (`D3D12Image2D::m_SubStates`, legacy per-subresource and enhanced barriers with a subresource range) and Metal (`MetalImage2D::m_SubStates`, intent only: its barrier stays per resource) hold one state for the whole image until a ranged move splits them, keep a layer-major table while they differ, and drop the table the moment every subresource agrees again. A whole-image transition of a split image starts each subresource from its own state. Depth, async-lane and single-subresource images move whole.
+
+**Vulkan format table and layout cache.** `VulkanContext::GetFormatFeatures` asks the driver for a format's optimal-tiling features once; image creation reports a usage the format lacks (once per format and usage), and RGB8, which NVIDIA and AMD do not offer, becomes RGBA8 with the alpha padded on upload. Descriptor-set and pipeline layouts are deduplicated by binding description in `VulkanPipeline.cpp` (reference counted, released through the deferred-destroy path); a layout with immutable samplers, a pNext chain or a foreign set layout (the bindless table's) stays private. The device enables robustness2 `nullDescriptor` and `textureCompressionBC` where supported.
+
+### Push-constant sizes
+
+A compute or graphics pipeline declares its push-constant range in `PushConstants`, and the pass pushes a struct of its own. When the shader's block or the pushed struct is larger than the declaration, the backends used to disagree silently: D3D12 root constants drop every dword past the declared count, and Vulkan widens the layout range. A pass that set eight fields against a four-field declaration rendered plausibly on Vulkan and wrong on D3D12. Both backends now count the mismatch into the validation error count the `gpu` rows assert stays flat (`D3D12Context::RecordValidationError`, `VulkanContext::RecordValidationError`): D3D12 at the push (`ComputePushConstants` names the pipeline and both sizes), Vulkan when it widens the range at pipeline creation. The row `push-constant-overrun-test` declares 8 bytes for a 16-byte block, pushes 16, and checks the count rises for the mismatch and stays flat for a correctly sized pipeline. Declare `sizeof` of the struct you push.
+
+A graphics range's `Stage` (`Vertex` or `Fragment`) selects the pipeline kind; it does not limit which stages can see the block. Every backend gives the whole block to every graphics stage:
+
+- Vulkan uses `ALL_GRAPHICS` in both the layout and `vkCmdPushConstants`.
+- D3D12 sets root constants to `VISIBILITY_ALL`.
+- D3D11 binds `b13` to both the vertex and the pixel shader.
+- Metal fills both stages' push buffers.
+
+So a pixel shader can read a block whose range says `Vertex`; this is how the forward and hair passes work. `Mesh` or `Task` widens the Vulkan range to the mesh stages.
+
+### GPU capture and texture dumps
+
+`FGpuCapture` (`RHI/GpuCapture.h`) is the one entry point for an editor command and the MCP `capture_gpu_frame` tool. `Request(message, hint)` picks the backend's own capture (`IDynamicRHI::RequestNativeFrameCapture`, Metal), then RenderDoc through its in-application API (`RENDERDOC_GetAPI`, the layout of `FRenderDocApi` mirrors the published `renderdoc_app.h` up to `EndFrameCapture`), then PIX on D3D12 (`PIXGpuCaptureNextFrames` from `WinPixGpuCapturer.dll`). `Tick`, run from `Renderer::BeginFrame`, finishes the request and fills `GetStatus()` with the saved path under `<Saved>/GpuCaptures`. With no tool it fails with `DescribeMissingTool`, which says what to install. RenderDoc and PIX hook only a device created after they load, so a process not launched from them needs `gpu.Capture.Preload`.
+
+`FGpuTextureDump` (`RHI/GpuTextureDump.h`) writes a named render-graph texture. `RenderGraphExecutor` calls `OnPassExecuted` after each pass body; for a texture the pass reads or writes that matches a pending request it records `Image2D::BlitCopyDeferred` (a depth image is kept live instead) and puts the source back in the pass's state. `Renderer::BeginFrame` calls `FlushCaptured`, which waits for the GPU, reads the copy back and writes `<Saved>/GpuDumps/<frame>_<n>_<name>.png` (8-bit formats) or `.exr` (float formats, uncompressed scanline). `gpu.ListTargets` logs the names the next frame touches. Async-compute passes and integer formats are skipped.
+
+## Device loss
+
+Every backend reports a lost device through `FGpuBreadcrumbs::ReportDeviceLost`, which logs the breadcrumb report once and tags the crash report. The frame loop then asks `FDeviceLossRecovery` (`RHI/DeviceLossRecovery.h`), a state machine with no GPU in it, what to do: rebuild the device when the backend says it can and fewer than two rebuilds ran in the last 120 seconds, otherwise abort. An abort logs the player-facing message, writes a manual crash report, shows the message in a dialog unless the reporter UI is suppressed, and ends the run with exit code 4. No backend can rebuild yet, so every loss is an abort with a clear message instead of a hang or a silent exit 0; the rebuild path is the part a Vulkan implementation has left to fill.
+
+### Breadcrumb ordering and the async lane
+
+Each `MOWO_GPU_SCOPE` writes a "started" marker at its start and a "completed" marker at its end into a 16-byte host-visible buffer. Slots 0 and 1 are the graphics timeline; slots 2 and 3 belong to the async compute lane on both Vulkan and D3D12, so a TDR in async GI names the lane's pass instead of whichever graphics scope wrote last. The loss report prints the lane pair on the same line as the graphics pair, because `ReportDeviceLost` reads the first line after the first newline as the driver's verdict. The Vulkan "completed" marker waits for `ALL_COMMANDS` (before, it waited only for earlier marker fills, so a loss could name a running pass as completed). When the device enables `VK_AMD_buffer_marker` (with synchronization2), markers use `vkCmdWriteBufferMarker2AMD`, which is legal inside a render pass, so draw-pass scopes get markers too; without it the fill path writes only outside passes. `FGpuBreadcrumbs::PlanMarker` is the decision both the recording and its test read. D3D12 caches the `ID3D12GraphicsCommandList2` it queries per thread instead of querying on every marker write.
+
+### The scope tree
+
+The two last-started / last-completed words name only the innermost scope, which says nothing about the pass that contains it. With `r.RHI.GpuBreadcrumbTree` (on by default, read when the breadcrumb buffer is created) every scope instance also takes the next number from a per-queue `FGpuScopeRing` (4096 instances) and writes it into its own begin word when the GPU starts the scope and its own end word when the GPU finishes it, after the four marker words in the same host-visible buffer (graphics ring, then the lane's on Vulkan; one buffer per queue on D3D12). The CPU half remembers each instance's name and parent, so `DescribeLoss` appends a tree of the scopes that began and never ended, one per queue, after the driver's fault text (the verdict parser reads the first line after the first newline). A begin word that does not carry the instance's own number means the GPU has not reached it yet, which is how a reused slot reads. Cost: two more marker writes per scope. `gpu-breadcrumb-tree-report` feeds a fabricated GPU through the ring.
+
+## Residency
+
+Attachments get `D3D12_RESIDENCY_PRIORITY_HIGH` when they are created. While VRAM is over `asset.VramAdmitPercent` (the same signal that holds new uploads to one a frame), a finished streaming texture the camera does not score drops to `Low` through `Image2D::SetResidencyHint`, so the OS pages those out before a render target.
+
+`r.D3D12.Residency.Evict` (off by default) goes further for a texture the streaming governor has left at `Low` for `r.D3D12.Residency.EvictAfterSeconds`: once the card's local usage is above about 90% of its budget, `FD3D12Residency` calls `Evict` on the oldest idle committed resources until about 15% of the budget is reclaimed. The RHI cannot prove a resource unused, because persistent and bindless descriptors reach it without any call it sees, so the owner must raise the hint to `Normal` or `High` before the texture is drawn again; that call does a fenced `EnqueueMakeResident` and the direct queue waits its fence before any later submit. Until the governor restores the hint on re-entry to view, leave it off. Vulkan sets `VkMemoryPriorityAllocateInfoEXT` priorities through VMA at image creation (attachments and storage images 1.0, sampled textures 0.5) and enables `VK_EXT_pageable_device_local_memory` with `VK_EXT_memory_priority` when the device has them; the driver then pages the lowest priority first.
+
+`r.D3D12.VideoMemoryReservationMB` (0 = off) asks the OS, through DXGI `SetVideoMemoryReservation` on the local segment when the device is created, to keep that much video memory resident for the process, as Unreal's D3D12 RHI does; the budget the governor and the VRAM alert read is then not squeezed below it.
+
+A bindless slot freed on Vulkan (`VulkanBindlessTextureTable`) and a raw-buffer slot freed on D3D12 (`FD3D12RawBufferTable`) wait four frames, counted by `Renderer::GetFrameCounter()`, before they are reused: the last frames in flight may still sample the descriptor, and the image a Vulkan slot names stays referenced until then. D3D12 also writes a null view into the slot at that point. `D3D12StorageBuffer::SetData` inside a frame copies from a transient upload that is released on the frame fence, never from the shadow buffer that all frames share.
+
+## Vulkan synchronization
+
+Every image, buffer and memory barrier in the Vulkan backend is recorded as `vkCmdPipelineBarrier2`: the legacy-shaped call sites go through `VulkanCmdPipelineBarrier` (`VulkanBarrier2.h`), which gives each barrier the call's stage pair, and the marker and transition code uses Barrier2 directly. Lane, hand-off and split submits go through `vkQueueSubmit2` (each wait carries its own value and stage), with the `vkQueueSubmit` form kept for a device whose loader has none. Frame fences are still `VkFence`s per slot; a timeline semaphore per queue for them is not done.
+
+## D3D12 GPU fault reports
+
+A removed D3D12 device is described by DRED (page-fault address, unfinished command lists, and with `--gpu-crash-debugging` per-operation breadcrumbs). On drivers that implement DX dump files (Agility SDK 1.620, `ID3D12DeviceDumpFile`), the backend also asks the driver for its own `.dxdmp`, keeps it when the device is removed, and writes its path to the log and the `gpu_dxdump` crash tag. The driver tier is checked first; a driver without the feature (the RTX 3050 reports tier 0) logs that and relies on DRED alone. The headers that define these types are vendored in `ThirdParty/D3D12AgilitySDK/Include` and must match the staged runtime DLLs.
+
+## NVIDIA Aftermath crash dumps
+
+`FNvAftermath` (`RHI/NvAftermath.h`) adds Nsight Aftermath dumps on top of DRED and `VK_EXT_device_fault`, behind `r.GpuCrashDump.Aftermath` (0 off, 1 dumps with markers and resource tracking, 2 also call stacks and shader debug info). The SDK's licence does not allow committing it, so `Engine/ThirdParty/Aftermath` holds only `Aftermath.Build.cs`, a README and a `.gitignore` that keeps `Include/`, `Lib/` and `Bin/` out of git. `RHI.Build.cs` defines `MOWO_AFTERMATH_ENABLED` and adds the module only when `GFSDK_Aftermath.h` is found there or under `MOWO_AFTERMATH_SDK`; without it every call is a no-op and `UnavailableReason()` says why, which the settings row shows.
+
+The runtime library (`GFSDK_Aftermath_Lib.x64`) is never linked: `FPlatform::Library()` loads it by name at device creation and resolves the entry points, so a build with the SDK still starts on a machine without the DLL or without an NVIDIA GPU. It is staged beside a developer's own editor and tool builds only (`ShipCondition.EditorOnly`). No package carries it, not even the installed editor: it is listed in MBT's `ThirdPartyCatalog.NotRedistributed`, so `mbt package` and `mbt package-editor` leave it out and their package checks fail if it is there. NVIDIA's SDK agreement lets the .dll/.so be distributed only under conditions on the distributor's own terms, and nobody has checked those for the editor. Crash dumps must be on before the device exists, so D3D12 calls `EnableBeforeDeviceCreation` before `D3D12CreateDevice` and `AttachD3D12Device` (markers, resource tracking, and at level 2 call stacks and shader debug info) after it; Vulkan enables it before `vkCreateDevice` and creates the device with `VK_NV_device_diagnostics_config` (resource tracking, automatic checkpoints when `VK_NV_device_diagnostic_checkpoints` is there, shader debug info at level 2). The driver collects the dump on its own thread after the loss, so `FGpuBreadcrumbs::ReportDeviceLost` waits up to 5 seconds on `GFSDK_Aftermath_GetCrashDumpStatus` before the abort path runs. Dumps go to `<project crash folder>/GpuCrashDumps/GpuCrash-<ms>.nv-gpudmp`, named in the log and the `gpu_crash_dump` crash tag; shader debug info files are named after their identifier so Nsight pairs them with the dump. The `nv-aftermath-gate-test` row covers the gate: with the setting off nothing loads, a loss does not wait, and the reason is spelled out.
+
+The full list is at [Console variables](/docs/reference/console-variables/).
+
+## Upscaler backends
+
+`IUpscaler` is the seam a temporal upscaler plugs into. Besides the jitter and render-scale contract it carries three things a backend author needs:
+
+- **Dynamic-resolution range.** `MinRenderFraction()` and `MaxRenderFraction()` bound what dynamic resolution may drive the backend to (TAAU a half, the vendor SDKs a third, None pinned to 1; the DLSS backends replace theirs with the range `slDLSSGetOptimalSettings` reports for the mode and output size). `ComputeUpscalerDynResBand` turns them, the preset's own scale and `r.DynamicRes.MinScale` into the band the controller moves in; `StepUpscalerDynResScale` applies one step. Vendor SDK contexts are still keyed by the preset's maximum render size, never by the live one.
+- **Per-view history (interface v2).** A backend that returns true from `SupportsPerViewHistory()` keeps no temporal state of its own: `CreateHistory()` hands out an `IUpscalerHistory` (the accumulation plus the per-frame descriptor sets and constants), and `ResolveWithHistory()` resolves against it. The renderer calls `ResolveForView()`, which creates a view's history on its first resolve and rebuilds it when `InstanceId()` shows the upscaler was replaced. Every backend is migrated, each keyed the way its SDK keeps history: TAAU owns its output-size history pair and descriptor sets per history; FSR owns one SDK context per view; MetalFX owns a scaler pair per view; DLSS maps a view to a Streamline viewport id (the primary view keeps viewport 0, which frame generation and the latency markers address, and constants are deduplicated per viewport and frame). `CreateHistory(primaryView)` tells the backend which view asks. Streamline per-viewport resources are not freed when a view goes away. The temporal resolve is already a render-graph pass in the post chain (`r.RDG.PostChain`); `r.Upscaler.PerViewHistory 0` returns secondary views to the built-in TAA.
+- **Application identity.** `SetApplicationIdentity` (RHI/ApplicationIdentity.h) carries the game's Streamline project id and the engine version from the host to the backends; `Engine::Initialize` fills it from the `.mproject` before `Renderer::Init`.
+
+## Pipeline compiles that are not finished
+
+A pipeline created with `AsyncCompile` may still be building when a draw reaches it. `Pipeline::Bind` waits for it and counts a miss; `Pipeline::TryBind` returns false instead (with `r.PSOCache.NonBlockingBind` on) and the caller skips the draw or draws with a ready fallback pipeline. A skipped draw must not write temporal history the next frame reprojects. `FPsoCache::NoteMiss` keeps the counts per pipeline name (`GetMissCount`, `GetSkippedDrawCount`, `GetMissesByPipeline`). `FPsoCache::Prewarm` loads each distinct shader once and creates the recorded pipelines across the job system (`r.PSOCache.PrewarmParallel`). `PrewarmAsync(file, scope)` runs it on its own thread and `WaitForPrewarm` joins; `EPsoPrewarmScope` splits records by shader path (`Materials/` records need the project's material shader cache mounted, the rest only the engine archive), which is how the editor starts the engine's pipelines at device creation and the material ones after project open. Prewarming a bundled cache also merges the project's recording, deduplicated by record hash.
+
+## D3D12 root signatures and pipeline states
+
+`FD3D12RootSignatureCache` keeps one `ID3D12RootSignature` per distinct serialized layout, so pipelines built from the same descriptor-set layouts share it. `EnsureGraphicsRootSignature` and `EnsureComputeRootSignature` skip setting the one already set, so switching between such pipelines keeps every root argument bound. Graphics root signatures deny root access to the hull, domain and geometry stages, and to the mesh and amplification stages when the shader has none. They stay version 1.0 because the descriptor ring and the bindless tables change descriptors while a table is bound.
+
+`FD3D12PipelineStateCache` sits in front of the on-disk pipeline library. It is keyed by the library name, a hash of everything the desc carries (shader content, root signature, render state, formats) and never the pipeline's debug name. A second create of the same key, or of a spec that differs only in its name, takes the PSO from memory without loading or compiling. `FD3D12RHI::GetPipelineStateCacheHits` counts those creates. Both caches are cleared when the device goes away.
+
+## PSO cache records
+
+`FPsoCache` keeps one record per distinct pipeline. A graphics record holds the shader identities, the render state and the target's framebuffer description. Since record version 6 that description includes the depth format, sample count and swap-chain flag (state values 10 to 12). Before it, `Prewarm` built every depth-rendering pipeline against a target with no depth: D3D12 and Vulkan warmed a PSO the renderer never requests, and Metal refused the ones whose shader writes `SV_Depth`. A file with any other version is skipped whole and records again on the next run.
+
+Persistence: `TickAutoSave` (from `Renderer::BeginFrame`) starts a background save once `r.PSOCache.AutoSaveRecords` new records exist or `r.PSOCache.AutoSaveTime` seconds passed; `SaveAsync` forces one (project save, editor close request); `Flush` joins it and writes at shutdown. `WriteRecordsMerged` merges over the file, writes `<file>.tmp` and renames it, under one mutex. A record a backend refused (`NoteStaleRecord`) is never deleted from the shared file: it gets a `stale` property naming the backends that refused it, `Prewarm` skips it for those only, and a record the session itself creates clears the running backend's mark.
+
+## GPU memory registry
+
+`FGpuMemoryRegistry` (`RHI/GpuMemoryRegistry.h`) is the per-resource counterpart of the aggregate `FGpuMemoryStats`: a mutex-guarded map from an opaque key to an `FGpuMemoryRecord` (size, offset, heap id and size, `EGpuMemoryKind`, width, height, depth, mips, layers, format name, debug name, asset path, backend, registration serial). `Get()` is the process-wide instance the backends feed and honours `r.GpuMemory.Registry` (default 1); a default-constructed instance records unconditionally, which is what the tests use. `Snapshot()` returns the rows largest first, oldest first among equals. `GetTotals()`, `TopAssets(n, includeUnattributed)` and `HeapUsage()` are the aggregates the Memory Viewer and `r.GpuMemory.Dump [N]` read. `RegisterConsole()` runs from `Renderer::Init`.
+
+Each backend has one small header that turns its allocator's object into a record, and hooks the sites that know what the resource is:
+
+| Backend | Key | Registered at | Unregistered at |
+| --- | --- | --- | --- |
+| D3D12 (`D3D12GpuMemory.h`) | `D3D12MA::Allocation*`; heap id and size from `GetHeap()`, offset from `GetOffset()` | `CreateBufferResource` when the caller passes a kind, `D3D12Image2D::CreateImage`, `D3D12Image3D::CreateImage`, `CreateAsBuffer`, the upload ring, `CreateImageHeap` | the deferred-delete lambdas (`DeferDestroyResource`, the image destructors, the image heap), so a resource the GPU may still read stays listed until its memory is free |
+| Vulkan (`VulkanGpuMemory.h`) | `VmaAllocation`; `vmaGetAllocationInfo2` gives device memory, block size and offset | the buffer helpers, uniform and storage buffers, `CreateAddressableBuffer`, the SBT, both image `CreateImage`s, the upload ring, `CreateImageHeap` | `VulkanGpuMemory::DeferDestroyBuffer` (called where the owner hands the buffer to `VulkanContext::DeferDestroyBuffer`, so slightly before the free), the image deferred-delete lambdas |
+| Metal (`MetalGpuMemory.h`) | `MTL::Resource*`; `allocatedSize()` | the buffer helpers, uniform and storage buffers, the upload ring, `MetalImage2D`/`MetalImage3D`, acceleration structures | beside each `DeferRelease` |
+
+A staging buffer is never registered: it lives for one copy. Placed resources and memoryless attachments are skipped (they own no memory), and a Vulkan transient attachment is skipped as well. Unregister before the allocator can reuse the key: D3D12MA and VMA recycle their handles.
+
+### Asset scope
+
+The RHI cannot see the asset layer, so the asset path crosses the tier line through `FGpuMemoryAssetScope`: a thread-local RAII object a loader opens around the code that creates GPU resources. `Register` stamps the innermost scope's path on a record that carries none, an empty inner scope hides an outer asset, and a path the backend passes beats the scope. Scopes are thread-local on purpose: a loader's scope never leaks onto the render thread, and an upload job on another thread opens its own. The scopes today are `TextureAsset::CreateGPU`, `MeshAsset::CreateGPU` and `CreateGPUBudgeted`, and `FTextureStreamer`'s two mip-assembly paths. A new asset type that creates GPU resources opens a scope with its `GetSourcePath()`.
+
+Tests: `RHI/Tests/GpuMemoryRegistryTests.cpp` (register, replace, unregister, aggregates, top-N, heap usage, scope nesting and thread-locality, concurrent registration) and `memory-viewer-test` for the editor's row building.
+
+## API reference
+
+- [RHI module](/docs/api/rhi/): `Renderer`, `RenderGraph`, `RenderGraphExecutor`, `Pipeline`, `ComputePipeline`, `Shader`, `StorageBuffer`, `DescriptorSet`, `Image2D`, `AsyncReadback`, `GpuTimings`

@@ -1,0 +1,158 @@
+---
+title: Baked lighting plan
+sidebarTitle: Baked lighting plan
+description: "Plan to make baked lighting a 1.0 feature: light mobility, base-pass lightmaps, a GPU baker on the path tracer, probe volumes and the Build Lighting workflow."
+order: 30
+status: in-development
+sources:
+  - Engine/Features/LightmapBaker/Source/LightmapBaker.cpp
+  - Engine/Features/LightmapBaker/Source/LightmapBakerModule.cpp
+  - Engine/Features/LightmapBaker/Include/LightmapBakeSettingsComponent.h
+  - Engine/Modules/AssetFormats/Source/LightmapIntegrator.cpp
+  - Engine/Modules/AssetFormats/Source/LightmapAtlasPacker.cpp
+  - Engine/Modules/AssetFormats/Include/LightmapBakeTypes.h
+  - Engine/Modules/AssetFormats/Include/LightmapFormat.h
+  - Engine/Modules/AssetFormats/Include/UvUnwrap.h
+  - Engine/Modules/SceneRenderer/Source/SceneRendererLightmaps.cpp
+  - Engine/Modules/SceneRenderer/Source/SceneRendererPathTrace.cpp
+  - Engine/Modules/SceneRenderer/Source/MeshletEligibility.cpp
+  - Engine/Modules/SceneRenderer/Include/ScalabilityTiers.h
+  - Engine/Modules/SceneTypes/Include/LightComponent.h
+  - Engine/Modules/SceneTypes/Include/SceneEnvironment.h
+  - Engine/Modules/Components/Include/TransformComponent.h
+  - Engine/Shaders/Private/Lightmap/LightmapApply.hlsl
+  - Engine/Shaders/Private/PostProcess/PathTrace.comp.hlsl
+  - Engine/Shaders/Private/GBuffer/GBufferFill.hlsl
+  - Engine/Shaders/Private/GI/DdgiSampleCS.comp.hlsl
+  - Engine/Shaders/Private/GI/ProbeCapture.hlsl
+verifiedAt: d6595b8426
+---
+
+ROADMAP §37.1 item 4 makes baked lighting a 1.0 feature. This page is the plan: what exists, what is wrong with it, the target design adopted from UE Lightmass and GPU Lightmass, and a build order in which every step builds and tests on its own. The current internals are in [Lightmap baker internals](/docs/rendering/lightmap-baker/) (Internal). Effort uses the audit scale (S, M, L).
+
+## What exists at `6b031b6a8`
+
+| Piece | State |
+|---|---|
+| Baker | The `LightmapBaker` Feature (editor only) snapshots the level and runs `FLightmapBakeRun` on CPU worker threads: BVH, cosine-sampled path integrator, sky as the miss colour, emissive surfaces, optional directional or SH L1 atlases, denoise, dilation, BC6H `.mtex` atlases plus a `.lightmap` set. A progress bar and Cancel exist (`FLightmapBakeJob`). |
+| Lights baked | Every enabled light except rect lights, regardless of mobility. `Shade` adds direct and indirect into one value. |
+| UV2 | The second UV set is used when `IsUsableLightmapUv` passes; otherwise `FUvUnwrap` unwraps at bake time. The `.mmodel` `LightmapUvs` flag exists. |
+| Apply | `FLightmapScene::Gather` redraws proxy geometry at `AfterLighting` with additive blend and a depth-match test. It runs only when the composed tier has `EnableGI == 0` (Low) or with `r.Lightmap.Mode 2`. |
+| Staleness | A per-entry signature (world matrix, mesh key, density) plus a scene hash the editor rechecks every 15 frames. |
+| Path tracer | `PathTrace.comp.hlsl`: hardware ray query over the scene TLAS, progressive accumulation, material albedo at the hit, a-trous denoise, furnace mode. |
+| Mobility | Lights have no mobility field. `TransformComponent::mobility` on the light entity (`Static`, `Movable`, `Stationary`) exists and defaults to `Movable`. |
+| Missing | Stationary lights, baked shadowing, a volumetric lightmap or baked probes for movable objects, baked reflection captures, atlas streaming, and a per-level choice between baked and dynamic lighting. |
+
+Since that snapshot the baker gained a real Lightmap Density: the sidecar's GI Card Resolution keeps only the surface-cache cap, and a mesh's density (or `r.Lightmap.DefaultDensity` when it is 0) sizes its tile, clamped by `r.Lightmap.Bake.MinResolution` and `MaxResolution`. The screen-space Global Illumination path was deleted, so every quality tier runs one gather and the Low tier's `EnableGI == 0` is the only lightmap fallback; `r.Lightmap.Mode 1` still means that.
+
+### Defect to reproduce first
+
+`LightmapApply.hlsl` says it adds "the baked indirect diffuse", but the atlas holds direct plus indirect (`LightmapIntegrator.cpp` accumulates `direct + indirect`). The pass adds it on top of the lit HDR, where the same lights already contributed direct light dynamically. On the Low tier this likely counts direct light twice. This is unverified: reproduce it with one sun over a plane, comparing the lit value with and without the set, before changing anything. Step 1 fixes it either way.
+
+## Target design
+
+### Light mobility, as in UE
+
+Mobility comes from `TransformComponent::mobility` on the light entity. No new field is needed.
+
+| Mobility | Baked | At runtime |
+|---|---|---|
+| Static | Direct and indirect into lightmaps and probe volumes | Not in the light loop at all. Movable objects receive it only through probe volumes |
+| Stationary | Indirect into lightmaps and probe volumes, plus shadowing from static geometry into a shadow-mask channel | Direct light is dynamic. Static geometry shadows come from the shadow mask; movable casters use the existing dynamic shadow layer |
+| Movable | Nothing | Fully dynamic, with no bounce in Baked levels |
+
+### Lighting mode per level
+
+Add `ELightingMode lightingMode` (`DynamicGI`, `Baked`) to `SceneEnvironment`, serialized by `SceneEnvironmentSerializer` and shown in World Settings.
+
+- **DynamicGI** (the default, and every existing level): Global Illumination runs as today. A lightmap set, if present, holds indirect light only and is applied on tiers without GI (the current Low fallback). Static lights stay in the light loop.
+- **Baked**: GI is forced off on every tier (`EnableGI` composes to 0, so DDGI, SDF and screen probes allocate nothing). The diffuse sky IBL lobe is off, because the sky is in the bake. Static lights leave the light loop. Lightmaps supply indirect light to static meshes, and probe volumes supply it to everything else.
+
+There is no hybrid mode (baked plus dynamic GI on the same pixels). UE does not combine Lumen with lightmaps either, and two indirect terms would have to be kept from double counting per pixel.
+
+### Lightmaps sampled in the base pass
+
+Replace the proxy redraw with a `LIGHTMAP` permutation of `GBufferFill.hlsl`. Instance data carries the atlas index and scale-bias, the vertex stream supplies UV1 (`kLitTexCoord1Offset`), and the pixel shader adds `albedo * (1 - metallic) * B` into the Emissive target. It also sets a "precomputed lighting" flag so the deferred ambient term skips those pixels: a free stencil bit if the depth format has one, otherwise a reserved surface code in `ClearCoat.A`. Confirm which bit is free before choosing. This removes the second geometry pass and the depth-match test, and it works with alpha test, WPO and LOD changes. The meshlet path does not get the permutation in 1.0: `MeshletEligibility.cpp` excludes instances that have a lightmap entry.
+
+### GPU baker on the path tracer
+
+Like GPU Lightmass, bake on the GPU with the same light transport as the reference renderer.
+
+- Move hit shading, light sampling, sky sampling and the RNG out of `PathTrace.comp.hlsl` into `Engine/Shaders/Private/RayTracing/PathTraceCommon.hlsli`. The path tracer output must stay byte-identical (`r.PathTracer.Denoise 0`).
+- New `Engine/Shaders/Private/Lightmap/LightmapBakeGpu.comp.hlsl`: one thread per texel. It reads the texel position and normal (rasterized on the CPU by the existing `RasterizeTexels` and uploaded once), traces the same estimator as `FLightmapIntegrator::Shade` with ray query, and accumulates progressively into RGBA32F targets (plus the SH or direction targets).
+- The bake TLAS is built from the `FBakeRequest` instances (static only, world space). Do not reuse the scene renderer TLAS: it contains movable objects and is culled.
+- Dispatches are sliced (`r.Lightmap.Bake.GpuSamplesPerDispatch`, default 4) so the editor stays responsive. Cancel is checked between dispatches. Progress is samples done over samples requested.
+- The CPU baker stays as the fallback when the device has no ray query (`FRayTracingAvailability`), and as the reference the GPU baker is tested against.
+
+### Shadow mask for stationary lights
+
+The baker gives each stationary light a channel (R, G, B or A), with at most four overlapping per texel, and warns in the bake log on a fifth, as UE does. It writes an RGBA8 shadow-mask atlas beside the irradiance atlas. For lightmapped pixels, the deferred light loop multiplies the light by its channel and skips the cached static shadow layer for that light.
+
+### Probe volumes for movable objects
+
+Reuse the DDGI field instead of writing a new SH-brick volumetric lightmap. A `BakedProbeVolume` box (extent plus spacing) is baked offline with many rays per probe, using the GPU baker kernel in probe mode, into the octahedral irradiance and depth layout DDGI already uses. It is saved with the lighting set. At runtime it is uploaded as a static volume and sampled by the existing `DdgiSample.hlsl` path, so movable meshes, particles and volumetric fog read it with Chebyshev visibility, which leaks less than SH bricks. In Baked levels this is the ambient term for every pixel without the precomputed-lighting flag.
+
+### Reflection captures
+
+Build Lighting re-captures the reflection probes (`ProbeCapture.hlsl`) after the bake, with lightmaps applied, and saves them as cubemap assets, so specular matches the baked diffuse.
+
+### Atlases and streaming
+
+The packer groups instances by streaming sector, so each sector gets its own entry list and atlas pages, which load and unload with the sector through the texture streamer. `kLightmapVersion` goes to 2 for the mobility flags, shadow-mask atlases and sector grouping. Version 1 files still load, as indirect-only DynamicGI sets.
+
+### UV2
+
+Static meshes get lightmap UVs at import by default (`FUvUnwrap`, the `.mmodel` `LightmapUvs` flag), so the bake no longer unwraps on the fly. The mesh sidecar field labelled "Lightmap Res" today sets the GI surface-cache card resolution (ROADMAP §28). Rename it "GI Card Resolution" and add a real "Lightmap Resolution" field. This rename is visible to users, so confirm it with the owner before step 9.
+
+### Editor workflow
+
+`Build > Build Lighting` runs a quality preset (Preview, Medium, High or Production, which set samples, bounces and density scale) on the GPU or the CPU. It shows progress per phase (meshes, UVs, packing, texels, probes, reflections, encode) with Cancel. In GPU mode the viewport shows the atlas converging live. "Lighting needs to be rebuilt" (the existing hash check) becomes a viewport chip with the count of stale entries. Clear Lighting removes the set. Cooking a Baked level with a stale or missing set warns in the cook log.
+
+## Rejected alternatives
+
+- **Keep the proxy redraw pass.** It costs a second geometry pass, misses alpha-tested and WPO pixels, and the depth-match tolerance fails at grazing angles.
+- **SH-brick volumetric lightmap (UE style).** It is new sampling code with more leaking than the DDGI visibility test the engine already has.
+- **Bake through the scene renderer TLAS.** It holds movable objects and is culled to the view, so bakes would depend on where the editor camera was.
+- **Hybrid baked plus dynamic GI.** Two indirect terms per pixel, and no UE precedent.
+
+## Build order
+
+Each step builds and passes the gate alone. After every step run `./mbt.cmd test --filter lightmap --no-build`, which covers `lightmap-tracer-test`, `lightmap-packer-test`, `lightmap-format-test` and `lightmap-apply-test`. Update [Baked lighting](/docs/rendering/baked-lighting/) and the Internal baker page in the same commit series as each behaviour change.
+
+<Steps>
+<Step title="1. Lighting mode per level (S)">
+Add `ELightingMode` to `SceneEnvironment`, the serializer and World Settings. In Baked levels, tier composition forces `EnableGI` to 0, the diffuse sky IBL lobe is off, and Static lights are dropped from the light gather. New cases: `lighting-mode-serialize-test` in RuntimeTests `runtime` (round-trip; a level without the key reads as DynamicGI), and `lighting-mode-baked-test` in RendererTests `[renderer][gpu]` (a Baked level allocates no DDGI, SDF or screen-probe resources on any tier, and a Static light adds nothing to the lit buffer).
+</Step>
+<Step title="2. Mobility-aware bake, double-count fix (S)">
+`FBakeLight` gets `bool BakeDirect` and `bool Stationary`, and `Shade` adds direct light only for lights with `BakeDirect`. In DynamicGI levels, every light contributes indirect light only. In Baked levels, Static lights bake direct and indirect, Stationary lights bake indirect only, and Movable lights are skipped. The `.lightmap` header records the mode. Extend `lightmap-tracer-test` (a light without `BakeDirect` adds only its bounce). New `lightmap-mobility-test` in RuntimeTests `runtime` (the snapshot of one Static, one Stationary and one Movable light gives the expected flags in both modes). New `lightmap-apply-energy-test` in RendererTests `[renderer][gpu]` (one sun over a plane on Low: the lit value with the set equals the value without it plus the baked bounce, within 2 %, so direct light is not counted twice).
+</Step>
+<Step title="3. Lightmaps in the base pass (M)">
+Add the `LIGHTMAP` permutation of `GBufferFill.hlsl`, the per-instance atlas index and scale-bias, the precomputed-lighting flag, and the ambient skip in deferred lighting. `MeshletEligibility.cpp` excludes lightmapped instances. The base pass is the default (`r.Lightmap.ProxyPass 0`); keep the proxy pass behind `r.Lightmap.ProxyPass 1` for one release, then delete it. `lightmap-apply-test` must produce the same image through the new path. New `lightmap-basepass-alpha-test` in RendererTests `[renderer][gpu]` (an alpha-tested card receives baked light on opaque texels only).
+</Step>
+<Step title="4. Shared path-tracing code (M)">
+Extract `PathTraceCommon.hlsli` from `PathTrace.comp.hlsl`. Before the change, capture a 16 spp, fixed-seed, `r.PathTracer.Denoise 0` image as a golden. New `path-tracer-identity-test` in RendererTests `[renderer][gpu]` asserts the output is byte-identical to that golden. Run the existing path tracer rows too (`./mbt.cmd test --list --target RendererTests --filter path` lists them).
+</Step>
+<Step title="5. GPU baker (L)">
+Add `LightmapBakeGpu.comp.hlsl`, the bake TLAS, sliced progressive dispatches, Cancel between dispatches, and the CPU fallback when there is no ray query. Bake one atlas at a time: RGBA32F accumulation for a 2048 atlas is 64 MB, or 256 MB with SH. New cases in RendererTests, both skipping with `ReportSkipped` when the device has no ray query: `lightmap-gpu-cpu-agreement-test` `[renderer][gpu]` (plane, box, sun and uniform sky at 1024 spp: mean relative difference from the CPU baker under 3 %, no texel over 15 %), and `lightmap-gpu-cancel-test` `[renderer][gpu]` (Cancel after the first dispatch returns Cancelled within one more dispatch and writes no file).
+</Step>
+<Step title="6. Stationary shadow mask (M)">
+Add channel assignment, the RGBA8 mask atlas, and the light-loop multiply for lightmapped pixels. New `lightmap-shadowmask-channels-test` in RuntimeTests `runtime` (five overlapping stationary lights: four get channels, the fifth gets none and a warning). New `lightmap-shadowmask-test` in RendererTests `[renderer][gpu]` (stationary sun, static wall, movable cube: the wall shadow comes from the mask, the cube shadow from the dynamic layer, both visible).
+</Step>
+<Step title="7. Baked probe volumes (M)">
+Add the `BakedProbeVolume` component, probe-mode baking, saving with the set, and static-volume upload sampled through `DdgiSampleCommon.hlsli`. New `baked-probe-volume-format-test` in RuntimeTests `runtime` (round-trip). New `baked-probe-volume-sample-test` in RendererTests `[renderer][gpu]` (a movable white sphere in a baked room with one red wall picks up red bounce within 10 % of the path tracer at the same point).
+</Step>
+<Step title="8. Reflection rebake, sector streaming, format v2 (M)">
+Re-capture reflection probes after the bake, group atlases by sector, and bump `kLightmapVersion` to 2. Extend `lightmap-format-test` (v2 round-trip; a v1 file loads as an indirect-only DynamicGI set). New `lightmap-streaming-test` in RuntimeTests `runtime` (unloading a sector releases its atlases; loading it again restores the same entries).
+</Step>
+<Step title="9. Editor workflow and UV2 at import (M)">
+Add quality presets, the GPU or CPU choice, per-phase progress, the live viewport preview, the stale-lighting chip, Clear Lighting, the cook warning, UV2 generation at import, and the sidecar rename once the owner confirms it. New `build-lighting-menu-smoke` in MowoEditorTests `[editor][smoke]` (the Preview preset on a TestProject scene reaches 100 %, writes the set, and clears the stale chip). New `uv-import-lightmap-test` in RuntimeTests `runtime` (an imported static mesh carries the `LightmapUvs` flag and passes `IsUsableLightmapUv`).
+</Step>
+</Steps>
+
+## Risks for the reviewer
+
+- **Low-tier images get darker after step 2** if the double count is real. That is the fix, not a regression. Re-approve any look-gated row that includes a lightmap, and say so in the commit.
+- **The path tracer must not change in step 4.** The identity row is the gate; any difference means the extraction changed evaluation order.
+- **The precomputed-lighting flag** must not collide with the light-channel nibble or the receive-shadows sentinel in `ClearCoat.B`. Check `EncodeAnisoNibble` and the surface codes before taking a bit.
+- **Long GPU dispatches can trigger a device timeout** on Windows. Keep slices small and check that the editor stays interactive during a Production bake.
+- **Static lights vanish from movable objects** in Baked levels unless a probe volume covers them. Build Lighting should warn when a movable-heavy area has no volume.

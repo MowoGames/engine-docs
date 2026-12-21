@@ -1,0 +1,99 @@
+---
+title: Geometry tools internals
+description: How the modelling tools hold a mesh, pick through a BVH, keep the GPU copy in step during a drag, and record undo as deltas.
+order: 46
+sources:
+  - Engine/Modules/GeometryTools/Include/EditableMesh.h
+  - Engine/Modules/GeometryTools/Include/EditableMeshCodec.h
+  - Engine/Modules/GeometryTools/Include/EditableMeshComponent.h
+  - Engine/Modules/GeometryTools/Include/GeometryBvh.h
+  - Engine/Modules/GeometryTools/Include/GeometryPicking.h
+  - Engine/Modules/GeometryTools/Include/GeometryMeshDelta.h
+  - Engine/Modules/GeometryTools/Include/GeometryMeshSystem.h
+  - Engine/Modules/GeometryTools/Include/GeometrySculpt.h
+  - Engine/Modules/GeometryTools/Include/GeometryMeasure.h
+  - Engine/Modules/GeometryTools/Include/GeometryTextureBake.h
+  - Engine/Modules/GeometryTools/Include/GeometryMeshExport.h
+  - Engine/Modules/GeometryTools/Source/GeometryMeshDelta.cpp
+  - Engine/Modules/GeometryTools/Source/GeometryMeshSystem.cpp
+  - Engine/Modules/GeometryTools/Source/GeometryPicking.cpp
+  - Engine/Modules/Renderer/Include/GPUMesh.h
+  - Engine/Modules/Renderer/Include/VertexPatchLog.h
+  - Engine/Modules/SceneRenderer/Include/MdiResidencyLedger.h
+  - Engine/Modules/SceneRenderer/Source/SceneRendererCulling.cpp
+  - Engine/Modules/MowoEditor/Source/ModelingToolMode.h
+  - Engine/Modules/MowoEditor/Source/ModelingToolMode.cpp
+  - Engine/Modules/MowoEditor/Source/ModelingTools.cpp
+  - Engine/Modules/MowoEditor/Source/GeometryToolController.cpp
+  - Engine/Modules/MowoEditor/Source/ModelingPanel.cpp
+  - Engine/Modules/MowoEditor/Source/ViewportPanel.cpp
+  - Engine/Modules/MowoEditor/Source/KeyboardShortcutsPage.cpp
+  - Engine/Modules/SceneRenderer/Source/SceneRendererRayScene.cpp
+verifiedAt: d3baa70bba
+---
+
+The user-facing guide is [Geometry tools](/docs/editor/geometry-tools/). This page is for engineers changing the modelling code: where the mesh lives, how a click finds an element, what a drag sends to the GPU and what an undo entry holds.
+
+## Layers
+
+`GeometryTools` is a World-tier feature module (loaded by name). It owns the mesh, every edit operation, the BVH, picking, sculpt, measures, bakes, exporters and the delta format, and it links no editor code. The editor wraps those operations in tools:
+
+- `FModelingToolMode` (`Viewport/ModelingToolMode.*`) is the viewport mode. It owns the target entity, the element selection and `FModelingParams`, and hosts an `FEditorToolManager` from EditorFramework.
+- `ModelingTools.cpp` holds the four interactive tools (`FModelingSelectTool`, `FModelingPolyShapeTool`, `FModelingMeasureTool`, `FModelingSculptTool`) and the mode's toolbar, registered once through `FEditorToolMenus` under the menu `Viewport.Modeling.Toolbar` (`FModelingToolMode::RegisterToolbarEntries`, called where the mode is registered).
+- `EditorModelingPanel` is the tool grid and the settings tab. It runs operations through the same mode, so the panel's button and a viewport gesture call the same function with the same parameters.
+
+The mode turns every pointer event into an `FInputDeviceState` and hands it to the manager's router (`Dispatch`). Select's behaviours keep the order the mode always tested gestures in: axis handle (priority 100), lattice cage (50), knife (40), loop cut (30), pick and marquee (0). Poly Shape, Measure and Sculpt replace Select while they run; their state stays on the mode, because the mode draws it (`DrawToolOverlay`, `PaintToolReadout`) and the panel reads it. `CommitDrag` ends a live gesture through the tool's `CommitGesture` and then `Router().ForceTerminate(false)`, so the behaviour's own end path runs once.
+
+The mode's keys (tools P, M and S; Alt+L, Alt+R, Alt+H; Ctrl+= and Ctrl+-) are `editor.modeling.*` commands, not keys tested in `OnKey`. `FModelingToolMode::RegisterCommands` registers them and hands each action to `EditorViewportPanel::BindModeCommand`, which maps it in the viewport's focus scope with a CanExecute that requires the Modeling mode to be the active one. Plain S and M are also `editor.geometry.subdivide` and `editor.geometry.mergeVertices` in the same scope, and resolution inside one scope goes by command id, so the geometry commands decline any chord the active mode binds (`ModeCommandClaims`, compared on live chords). `FKeyboardShortcutsPage::SetModeContext` gives the mode's rows their own context, so the page lists them under Modeling without reporting the shared keys as conflicts. Keys that belong to a running gesture (Enter, Backspace, Esc, the brush's [ and ]) stay in the tools' `OnKey`.
+
+## Mesh representation
+
+`FEditableMesh` is a polygon mesh: welded positions, faces as index lists (n-gons, concave allowed), per-corner UVs on two channels, and per-face material slot, smoothing group, polygon group and UV projection. Edge and vertex adjacency is derived and rebuilt lazily.
+
+Two revision counters drive every cache. The writable `Positions()` moves the **position revision**; `Faces()` (and every topology op) moves the **topology revision** and the position revision with it. Both come from one process-wide counter, so a mesh replaced wholesale (an undo that decodes a blob) never repeats revisions a cache has already seen. Read through a `const FEditableMesh&` when you only read: the non-const accessors count as writes.
+
+`FEditableMeshCodec` encodes the mesh to the bytes the component saves; the same bytes are the input to the splice delta below.
+
+## BVH and picking
+
+`FGeoMeshBvh` wraps a triangle BVH over the mesh's real triangulation and tags each triangle with its face. `Update(mesh)` compares the two revisions: a topology change rebuilds, a position change refits the node bounds, and an unchanged mesh costs two integer compares. The mode keeps one BVH for the target (`TargetBvh`), rebuilt when the target entity changes.
+
+`FGeoElementPicker` does the picks in object space:
+
+- **Faces**: a ray from the cursor (unprojected through view-projection times the object matrix, to the near plane and mid-depth, because reverse-Z with an infinite far plane puts the far point at infinity). With Select Hidden it takes the farthest hit along the ray instead of the nearest.
+- **Vertices and edges**: screen-space candidates within `RadiusPixels`, nearest first, and the first one that passes `IsVisible` wins. `IsVisible` casts from the near plane toward the point and stops short by a distance-scaled bias, so the faces a corner sits on do not hide it.
+- **Marquee**: a vertex, an edge midpoint, or a point inside the face (`FaceInteriorPoint`, the first triangle's centroid, which lies inside a concave face where its centroid may not) must be in the band and visible.
+
+Loop and ring walks (`FGeoSelectionOps`) run from edges, or from the edges between selected vertices, or across adjacent selected faces.
+
+## Dirtiness and the render mesh
+
+`GeometryMeshSystem::Rebuild` turns a component into render, collision and distance-field data. `EditableMeshComponent::interactive` is set while a gesture is live:
+
+- **Interactive**: the system builds the new render mesh and diffs it against the one it cached for that entity (`DiffRenderMeshes`). When the submesh layout, the material slots, the vertex counts and the index buffers all match, each touched submesh gets one `GPUMesh::UpdateLitVertices` call with its diff ranges (merged across gaps of 16 vertices); otherwise it falls back to a full rebuild, which is also the only path when a vertex count changes. `UpdateLitVertices` writes in place and keeps the vertex buffer, so its id, and with it the mesh's geometry-pool slice, stay the same. The changed ranges go into the mesh's patch log (`FVertexPatchLog`, bounded to 64 revisions and 8 MB, never dropping the newest), a revision counter and the frame of the change are bumped, and the CPU positions, UVs and bounds update at once. Nothing is recorded from the game thread: `SceneRenderer::RenderFrame` calls `GPUMesh::FlushPendingVertexPatches`, which writes the logged ranges into each mesh's own buffer inside the frame's command stream, after the frames still in flight and before this frame's draws. When the log would trim past what the buffer has not received, it collapses into one whole-array patch instead.
+
+  Each renderer brings its pool copies along from the same log (`SceneRenderer::ReconcileMdiVertexChanges`): one compare per draw command skips every mesh that did not change since the renderer last looked; for one that did, only the ranges after the revision its slice holds are written into the slice. A slice the log no longer reaches (a view that was not drawn through a long stretch of edits) is evicted, and the mesh is admitted again once it has held still for the frames in flight, because the admission copy runs on another queue and could read the buffer before an in-place write lands. `FMdiResidencyLedger` keeps the residency: entries keyed by buffer id, each LOD-0 entry naming its mesh, so a mesh seen on another buffer (a level streamed out and back) has its old slice retired at once rather than when the four-frame liveness probe finds the old buffer dead; a retired slice returns to its pool after the frames in flight. Before this, a drag swapped in a new buffer per frame: every frame admitted a whole-mesh copy as a new slice, up to nine slices of one mesh were held at a time, and the instancing plan, keyed by the mesh, drew the oldest slice until the probe evicted it. `RendererTests -tc=mdi-residency-ledger` pins occupancy flat over 200 swaps; `-tc=vertex-patch-log` pins the log. Surface displacement keys its copies on the vertex revision as well, so a displaced material follows the drag.
+- **Collider during a gesture**: re-cooked from the cached bake at most every `kInteractiveColliderSeconds` (0.25 s), also while the drag is held still, so snapping and anything resting on the mesh trail by at most that. The mesh distance field and the ray-tracing BLAS stay at the shape the gesture started from until release; the renderer's BLAS cache compares `GPUMesh::GetId()`, so the new meshes of the release rebuild never inherit the old structure even when they reuse a freed mesh's address.
+- **Not interactive** (drag end, any panel operation): a full rebuild, the collider (`colliderDirty`) and the distance field, and the interactive cache is dropped.
+
+So during a drag the GPU sees every move, physics trails by a quarter second at most, and the lighting data (distance field, ray-tracing geometry) catches up once, at release. `builtFingerprint` is a hash of the shape parameters, materials and collision flag; a mismatch asks for a rebuild without regenerating authored topology.
+
+## Undo format
+
+Every modelling history entry is an `FGeoMeshDelta` held by a `FEditorCommand` (`FModelingToolMode::PushMeshDelta`; the UV editor's `FGeometryToolController::PushSnapshot` does the same):
+
+- **Positions**: the moved vertex indices with their before and after positions, plus the vertex and face counts they apply to. A drag that only moves vertices and a sculpt stroke record this; one moved vertex is a few dozen bytes. Applying checks the counts only, so applying the same direction twice is harmless.
+- **Splice**: built from two codec blobs (`FromBlobs`): the common prefix and suffix lengths, the two differing middles, and the size and FNV-1a hash of each whole blob. Applying re-encodes the live mesh, checks it against the expected side, swaps the middle, and decodes into a scratch mesh before replacing the live one, keeping the UV editor's active channel. A mesh already at the destination is a success: `PushCommand` runs `apply` right away on the mesh the edit already produced.
+
+A history entry names the entity it touched and is not structural, so only that entity's root cell is marked dirty; the UV editor's entry also includes the entity's world box, so the cells a mesh reshaped past its own cell now reaches are dirtied too. A record that does not fit the mesh (something outside the history changed it) refuses and logs a warning instead of writing to the wrong vertices. `PushMeshSnapshot(before, after)` is kept as the call panel operations use; it reduces the two blobs to a delta first.
+
+## Sculpt, measures, bakes and export
+
+- **Sculpt** (`FGeoSculpt`): a stroke records each touched vertex's original position once; dabs gather vertices through `bvh.OverlapBox`, compute every move from a read-only view, and apply them sorted, so the result does not depend on hash order. Symmetry repeats the dab across the object's axis planes, skipping mirrored centres that coincide. `EndStroke` returns the positions delta. The mode converts the world-space radius to object space by the mean scale of the world matrix and spaces dabs a quarter radius apart.
+- **Measures** (`FGeoMeasure`) are plain functions over world points or a selection and its world matrix.
+- **Texture bakes** (`FGeoTextureBake`) rasterise UV triangles at texel centres and trace a Hammersley ray set rotated by a per-texel hash, so the same mesh gives the same bytes on every run (`FGeoBakeImage::Hash`). Dilation reads only the previous pass, so it is independent of scan order. The panel bakes a copy on the `JobSystem` background band and writes the PNG on the worker.
+- **Export** (`FGeoMeshExport`) splits vertices where position, normal and UV differ, writes OBJ (with a material library, V flipped), glTF (embedded base64 buffer) or GLB, and reads all three back with bit-identical positions welded; the tests use the readers for round trips.
+
+## Tests
+
+`GeometryModelingTests.cpp` (RuntimeTests) covers occlusion-aware picking and Select Hidden, the marquee, loop and ring, both delta kinds (including the one-vertex move under 1 KB and the already-applied case), the OBJ / glTF / GLB round trips, bake determinism for all three maps, sculpt symmetry and undo, the measures and the render-mesh diff. Run them with `./mbt.cmd test --filter geometry-modeling --target RuntimeTests`.

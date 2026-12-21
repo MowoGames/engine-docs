@@ -1,0 +1,122 @@
+---
+title: Garbage collector internals
+description: How FMObjectArray stores objects, runs the incremental mark and sweep, keeps the TObjectPtr write barrier cheap, and finishes destruction in two phases.
+order: 3
+sources:
+  - Engine/Modules/Core/Include/FMObjectArray.h
+  - Engine/Modules/Core/Source/FMObjectArray.cpp
+  - Engine/Modules/Core/Include/TObjectPtr.h
+  - Engine/Modules/Core/Include/FGCObject.h
+  - Engine/Modules/Core/Include/DeferredReleaseFence.h
+  - Engine/Modules/EngineLoop/Source/Engine.cpp
+  - Engine/Modules/Core/Include/GCClassSchema.h
+  - Engine/Modules/Core/Source/GCClassSchema.cpp
+  - Engine/Modules/Core/Source/FMObjectArrayMark.cpp
+  - Engine/Modules/Core/Source/FMObjectArrayClusters.cpp
+  - Engine/Modules/Threading/Source/JobSystem.cpp
+verifiedAt: d238bc5525
+---
+
+This page is for people changing the collector. The rules a game follows (use `TObjectPtr`, root what C++ owns) are in the user guide [Objects and garbage collection](/docs/programming/objects-and-gc/); here is how the collector keeps them true.
+
+## The registry
+
+`FMObjectArray` is a process-wide singleton. Every `MObject` registers in its constructor and unregisters in its destructor.
+
+- **Slots never move.** Storage is a table of up to `kMaxChunks` (4096) lazily allocated chunks of `kChunkSize` (16384) slots, published with release stores and never freed. A slot holds an atomic object pointer and an atomic serial.
+- **An object is named by (index, serial).** `Unregister` puts the index on a free list; the next `Register` reuses it with a larger serial. A `TWeakObjectPtr` captures both, so a weak pointer taken before a sweep can never alias the object that later takes the slot. `Resolve` and `GetSerial` are lock-free, so the weak pointer hot path never touches the registry mutex.
+- **Writers take one mutex** (`m_mu`, named "GC object array" on the Tracy lock timeline). Register, Unregister, root changes and every mark step serialize on it.
+- **Worklists hold packed ids**, `(serial << 32) | index`. Popping an id re-resolves it, so an object deleted mid-cycle simply stops resolving; `Unregister` never scrubs a list.
+
+Object deletion is main-thread only. Other threads may capture and test weak pointers but must not dereference one across a point where the main thread can delete the referent.
+
+## Roots and referencers
+
+`AddRoot` is counted: the object carries its own root-set index, so add and remove are O(1), and two owners rooting one object keep it rooted until the last lets go. A pending-kill root is not a reason to keep its object; destroying wins over rooting. `Unregister` also drops the object from the root set, so a C++-owned root cannot dangle there.
+
+`FGCObject` is the root for C++ owners. It registers a referencer; each mark asks every referencer for its references through an `FReferenceCollector`, and asks again before an incremental mark ends, because the owner may have stored a new reference since.
+
+## Marking
+
+An object is marked when its stamp equals the collection's epoch. Starting a collection bumps `m_markEpoch`, which unmarks every object at once. The earlier design cleared a flag on every slot up to the historical peak while holding the GC lock; the epoch removed that pass. The epoch is atomic because the write barrier compares against it without the lock.
+
+A mark pops an id, claims the object with one atomic exchange of its stamp, pushes its outer (an inner keeps its outer alive) and walks the references of its class. A traced reference to a pending-kill object is cleared instead of followed, through `TObjectPtr::ClearGarbageReference`, which stores null and is the one deliberately unbarriered write. The count of cleared references is reported as `eliminatedReferences`.
+
+### The flattened reference schema
+
+The walk is a per-class schema (`GCClassSchema.h`), not one generated trace function per class level. `GetGCClassSchema` builds it once per `MClass` from the property tables MowoHeaderTool already emits: a flat list of (offset, shape) for every `TObjectPtr` field and every `std::vector<TObjectPtr>` across the whole super chain. The classification is deliberately narrow. A field is "no reference" only for a kind the generated trace is certain to ignore (numbers, vectors, strings, enums, class references, non-template structs), and a reference only when the spelling is `TObjectPtr<T>` or a vector of it. Anything else (a raw `T*`, a map or set of references, a nested container, a table the codegen did not emit) makes that class level fall back to its generated `gcTrace`, which the walk calls after the flat entries. A schema with no fallback is "complete"; a cluster requires that of every member.
+
+The schema cache is a shared-locked table behind a per-thread front. It is dropped only by `RefreshGCSchemas`, which every collection step calls before any mark work, when the class registry's epoch moved (a module load, unload or reload), so a pointer a worker holds is never freed under it. The `schema-matches-the-generated-trace` case checks the schema against the hand-written trace for the same fields, including the cleared dead references.
+
+### Parallel mark
+
+`mowo.GC.ParallelMark` (default on) lets the mark fan out once the worklist holds `mowo.GC.ParallelMarkMinWork` ids. Core sits below Threading, so it cannot use the job system; `FGCParallelHook` is the seam. `JobSystem::Initialize` installs it (`GetWorkerCount`, `Submit`) and `Shutdown` removes it, and with fewer than two pool workers, an inline pool or no hook the mark is serial.
+
+`DrainMark` is the one drain loop, shared by the synchronous pass, the incremental trace stage and the final barrier drain. Past the threshold `RunParallelMark` seeds a shared pool with the worklist and submits up to `mowo.GC.ParallelMarkWorkers` (7 by default) helper jobs; the collecting thread runs the same worker itself. Each worker keeps a private stack, takes a chunk of the pool when empty, and gives the older half of its stack to the pool when another worker is idle. A section ends when the pool is empty and no worker holds work. The rules that keep it correct:
+
+- **Claim by exchange.** Exactly one worker sees the old stamp and traces the object. Workers write only into the object they trace (clearing dead references, erasing set entries), so trace functions need no lock; they must touch no shared state.
+- **A helper is an offer.** A helper that starts after the section ended finds `done` and leaves; the collector waits only for helpers that joined. A busy or empty pool slows the mark, it cannot stall it, and a section never takes the pool's wait path (no main-thread job pump runs under `m_mu`).
+- **Everything still runs under `m_mu`.** Register, Unregister, the sweep's lock use and the barrier's slow path wait for the step exactly as in the serial mark, so the sweep's lock is never re-taken from a worker.
+- **Bounded steps.** Each worker tests the deadline every 32 objects; on expiry it returns its stack to the pool and the leftover goes back to `m_gcWork` for the next step.
+- **The barrier is untouched.** `NotifyReferenceWrite` still early-outs on its seq_cst phase load and shades into per-thread grey buffers that only the collector drains, between stages; the collector's transition fence is unchanged. A worker holding `FGCScopeGuard` keeps a step off while it writes, parallel or not. `incremental-parallel-mark-keeps-what-the-barrier-shades` runs a writer thread and between-step writes against a parallel incremental mark and checks that nothing the final graph reaches was swept.
+
+### GC clusters
+
+`FMObjectArray::CreateCluster(root)` (`mowo.GC.CreateClusters`, default on; `FDataAssetStore` calls it for a loaded data asset) groups the root with every object it reaches through schema edges whose outer chain contains the root, when each has a complete schema, no root count and no async flag. Marking any member stamps the whole group with one claim and queues what it references outside, instead of resolving and tracing each member; a reference to any member keeps the group alive (UE's unit rule).
+
+UE dissolves a cluster from `Modify()` and the like. Mowo has no such hook: `NotifyReferenceWrite` receives the target, never the owning object, and any C++ code writes a `TObjectPtr` field. So a cluster does not trust itself. It records the external objects its members (and their outers) referenced, and every visit re-reads the members' reference fields through their schemas and compares: a reference to anything unrecorded, to a pending-kill object (the ordinary trace must clear it), a purged outer, a dead member or a different outer **dissolves** the cluster, and that cycle's mark queues its members individually, so a dissolve costs one ordinary mark and never a missed object. `MarkPendingKill`, `SetOuter` on a member, deleting a member and a class registry change dissolve it directly; `MarkPendingKill` out of `PurgeModuleObjects` goes around that path because it already holds `m_mu`. A request made while a collection marks is built when the cycle ends. Records a mark dissolved are freed after the drain, since another worker may still hold the pointer.
+
+## The incremental state machine
+
+`BeginIncrementalCollect` snapshots the live count and sets the phase to `Marking`. `StepIncrementalCollect(budgetMs, sweepBudget)` advances it. The mark is a stage machine so no step walks everything:
+
+<Flow steps={["SeedRoots", "SeedReferencers", "Trace", "RecheckReferencers", "Dead scan", "Sweep"]} highlight={2} caption="RecheckReferencers repeats until a pass finds nothing new." />
+
+Each step stops at its time budget or at `kStepScanCap` (8192) roots, referencers or slots, whichever comes first, so a frame never pays for a pass over every object. A step with no budget (`budgetMs <= 0`, or `FinishIncrementalCollect`) is unbounded. `GetLastStepScanCount` reports the slots, roots and referencers the last step scanned, and the bounded-step tests state the guarantee in those units rather than milliseconds.
+
+If a referencer is removed behind the cursor, an unvisited one slides into the visited range, so the pass restarts instead of missing it.
+
+The dead scan collects the unmarked objects. It stops once it has found `live - marked` of them and is skipped when that is zero. The sweep then deletes at most `sweepBudget` objects per step. `CollectGarbage` is the synchronous fallback: it abandons any in-flight incremental cycle (the dead set is unmarked, so the new pass re-collects it) and runs everything at once.
+
+`Engine::Run` drives it once a frame, before the game tick: step an in-progress collection, else begin one when `mowo.GC.IntervalSeconds` has passed; with `mowo.GC.Incremental` off it calls `CollectGarbage` on the same interval. It then calls `ProcessPendingFinishDestroy` and takes the finished collection's summary for the trace counters `GC.CollectorMs`, `GC.Freed` and `GC.Steps`.
+
+## The write barrier
+
+`TObjectPtr::Assign` stores the pointer, then calls `NotifyReferenceWrite(target)`. This is a Dijkstra-style barrier: a store into an owner the mark has already scanned would hide the target, so the target is shaded (queued for marking) instead.
+
+The idle path must cost one load, because every `TObjectPtr` store, including by-value copies, lands here. The order of checks:
+
+1. A sequentially consistent load of the phase; anything but `Marking` returns.
+2. Already marked, or purged by a module unload: return.
+3. Otherwise append to this thread's grey buffer under that buffer's own lock (capacity `kGreyBufferCap`). The collector drains the buffers into the worklist.
+
+<Callout type="danger">
+The seq_cst on the phase load and on the phase transitions is deliberate; do not weaken it to acquire. Acquire is free on x86 but does not forbid the reordering that matters: the mutator's store into the owner's field sitting in a store buffer while the load still reads Idle, against a collector that has just entered Marking and is about to read the old pointer. Nobody shades the target and the sweep frees a live object. The mutex the old barrier took was a full barrier and closed that window; seq_cst keeps it closed.
+</Callout>
+
+The collector moves to `Sweeping` and then drains every grey buffer, so a write is either in a buffer that drain takes or sees `Sweeping`. A pending-kill target is shaded too: the owner may already be black, so no later trace would clear the field, and an unmarked target would be swept with the field still pointing at it. It lives one more cycle, and that cycle's mark clears the field.
+
+## Two-phase destroy
+
+The collector never waits for the GPU. The sweep hands the dead ids to `DestroyBatch`, outside the mutex:
+
+1. `BeginDestroy` on every id.
+2. `FinishOrKeep` asks `IsReadyForFinishDestroy`. Ready objects get `FinishDestroy` and are deleted; the rest go on `m_pendingFinishDestroy`.
+
+An object is not finished while it is the outer, at any depth, of one that is not ready, so an inner never points at a freed outer. Waiters are pending kill and kept out of every later sweep: each mark seeds them, so their outers and what they reference stay allocated. `ProcessPendingFinishDestroy` polls them once a frame and at the end of every collection; its count is atomic so an empty list skips the lock.
+
+`FlushPendingFinishDestroy(timeoutMs)` is for shutdown and module unload: poll, then `FDeferredReleaseFence::Drain` (render side idle), then poll until the timeout. Whatever is still not ready is finished anyway, with an `ensure`, because the caller is about to pull the code or the device out from under it.
+
+## Module unload
+
+`PurgeModuleObjects(handle)` marks pending-kill and un-roots every live object whose vtable lies inside the module, so the caller's `CollectGarbage` sweeps them before the library is freed. Without it a rooted object (a subsystem, a registered asset) survives the unload and the next mark walks its `MClass` and vtable into freed pages. `CountModuleObjects` answers the live-unload question first: does anything still use this module's classes. See [Hot reload](/docs/programming/hot-reload/).
+
+## Diagnostics
+
+| Tool | What it does |
+| --- | --- |
+| `FindReferenceChain` / `mowo.GC.Refs` | The shortest chain from a root, referencer or the wait list to a target, over the mark's own edges; a reference reached through a nested struct is named `(traced)` |
+| `VerifyReferences` / `mowo.GC.VerifyNow`, `mowo.GC.Verify` | Checks, without dereferencing any referent, that roots and referencer targets are registered, that no reflected reference or outer points at a slot the registry no longer holds, that the root set agrees with itself and that the wait list holds only objects in `BeginDestroy` |
+| `TakeCollectSummary` | One `FGCCollectSummary` per finished collection: live before and after, freed, still waiting, eliminated references, collector time, steps and wall time. Core sits below Logging, so it records and the engine loop decides whether `mowo.GC.Log` prints |
+
+Run `RendererTests -tc=gc-selftest` after touching `MObject`, the collector or actor plumbing; the focused cases are in `Core/Tests` (`GCMarkEpochTests`, `GCTwoPhaseDestroyTests`, `GCToolingTests`).

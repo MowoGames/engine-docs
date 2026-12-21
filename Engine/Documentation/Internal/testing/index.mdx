@@ -1,0 +1,49 @@
+---
+title: Testing
+description: How the engine tests itself. Three Test targets under Tests/, a Null RHI host, a real-RHI GPU host and an end-to-end smoke host, all run by mbt test.
+order: 11
+icon: FlaskConical
+sources:
+  - Tests/NullTests/NullTests.Build.cs
+  - Tests/RendererTests/RendererTests.Build.cs
+  - Tests/SmokeTests/SmokeTests.Build.cs
+  - Tests/NullTests/Source/TestFramework.h
+  - Tools/MowoBuildTool/src/MowoBuildTool/Commands/TestCommand.cs
+  - Tools/MowoBuildTool/src/MowoBuildTool.Core/Targets/TargetRegistry.cs
+  - Tools/MowoBuildTool/src/MowoBuildTool.Core/Testing/TestSelection.cs
+  - Engine/Modules/MowoEditor/Source/AutomationRunnerPanel.cpp
+verifiedAt: 8f9eaa010d
+---
+
+Engine tests live under `Tests/` as three `Test` targets. `mbt test` builds them, asks each one for its cases through `--mowo-list-cases`, runs the selected cases, runs the build tool's C# unit tests, and writes one JUnit report and the Perf Trends store.
+
+## The test hosts
+
+| Executable | Covers | Execution model |
+|---|---|---|
+| `NullTests` | Pure CPU: core, Math/SIMD, memory, threading, data/serialization, filesystem, reflection, ECS, components/animation/physics/audio/particles/cameras/volumes, renderer CPU, render graph, Miri layout/replay, assets/cook, project, events, input, networking, media/video decode, scripting, plus contract/golden, stress/fuzz, soak and CPU perf rows | One in-process batch process on full Null RHI (`--cases-file`), no GPU, tags select subsets |
+| `RendererTests` | Real-RHI GPU layer: device capabilities and validation, swapchain clear/present, offscreen triangle readback and visual parity diff, render-target resize/clear, ray-tracing acceleration structures and pipeline gate, TAAU live resolve readback, upscaler and frame-generation backend matrix, vendor Reflex/frame-generation live gates | One process per device row through a hidden-window Engine; `backends` fans out across D3D12 and Vulkan on Windows and Metal on macOS |
+| `SmokeTests` | End-to-end product processes: headless editor project open and commandlet, headless MCP-driven editor/PIE session, headless game asset validation, asset import + cook roundtrip, packaged-player layout and boot when a package artifact is present | One process per case spawning the real product executable with a timeout |
+
+The shared fixtures and data files live under `Tests/NullTests/Data/`; the smoke fixture project lives under `Tests/SmokeTests/Data/TestProject/`. The tiny framework in `Tests/<Host>/Source/TestFramework.h` registers cases with `MOWO_TEST(name, tags)` and records checks with `TEST_CHECK`/`TEST_CHECK_EQ`/`TEST_CHECK_NEAR`; `TEST_REQUIRE` aborts the case on a failed precondition and `TEST_SKIP(reason)` reports a skipped case with the reason that is not covered.
+
+## Kinds of case
+
+- **CPU unit / integration / contract rows** run in `NullTests` and are tagged by area (`[core]`, `[integration]`, `[contract]`, `[renderer]`, `[miri]`, `[assets]`, `[networking]`, `[visualscript]`, ...).
+- **Stress and fuzz rows** (`[stress]`, `[fuzz]`) feed hostile YAML, cooked asset bytes and bitstreams to read-only decoders, churn the allocator across threads, and exercise MWorld spawn/tick/destroy/GC cycles; run them under `mbt test --asan`/`--ubsan` for sanitizer coverage.
+- **GPU rows** (`[gpu]`) live in `RendererTests` and never run in `NullTests`: Null RHI proves API contracts, not shader output, pixels or vendor backends.
+- **Smoke rows** (`[smoke]`, `[e2e]`) live in `SmokeTests`; the packaged-player cases skip unless a staged package or `MOWO_SMOKE_PACKAGE_DIR` is present.
+- **Perf rows** (`[perf]`) record measured milliseconds to `Output/TestResults/Perf/Trends.mbd`; `mbt perf report` and `mbt test --perf-gate` judge drift against `Engine/Config/BasePerfTrends.yaml` rather than failing on one noisy sample. Hard per-workload budgets live in `Tests/NullTests/Data/PerfBaselines.yaml`.
+
+## Running
+
+```bash
+./mbt.cmd test --no-build --cpp --target NullTests --filter math.mat4.multiply_matches_scalar_reference
+./mbt.cmd test --no-build --cpp --target RendererTests --tag gpu
+./mbt.cmd test --no-build --cpp --target SmokeTests --filter smoke.game_headless_asset_validation
+./mbt.cmd test --no-build --cpp --cpu-only --target NullTests
+```
+
+`mbt test` builds all test targets first unless `--no-build` is passed. Exit codes: 0 pass, 1 failure, 2 nothing selected, 77/0 on skips depending on `--allow-skips`; the runner exits 2 when rows were skipped without `--allow-skips` so a partial run never reads as a full pass.
+
+See [Running tests](/docs/testing/running-tests/) for the options, and [Writing tests](/docs/testing/writing-tests/) for adding cases.

@@ -1,0 +1,49 @@
+---
+title: The GPU vertex format
+sidebarTitle: GPU vertex format
+description: The packed 44-byte lit and 56-byte skinned mesh vertex, how it is packed on upload, what the cooked .mmodel keeps, and every mirror of the layout.
+order: 18
+sources:
+  - Engine/Modules/Renderer/Include/GPUMesh.h
+  - Engine/Modules/Renderer/Include/VertexPacking.h
+  - Engine/Modules/Renderer/Source/GPUMesh.cpp
+  - Engine/Modules/RHI/Include/RendererTypes.h
+  - Engine/Shaders/Public/LitVertex.hlsli
+  - Engine/Shaders/Public/LitVertexFetch.hlsli
+verifiedAt: e80697f4b4
+---
+
+# The GPU vertex format
+
+`LitVertex` (72 bytes) and `SkinnedVertex` (104 bytes) are the float *authoring* form: import, the cook, meshopt, collision and every CPU geometry tool read and write them. A GPU vertex buffer never holds them. It holds the packed record, `FLitVertexGPU` (44 bytes) or `FSkinnedVertexGPU` (56 bytes), and `Renderer/VertexPacking.h` converts on every upload.
+
+| Field | Format | Offset | Notes |
+|---|---|---|---|
+| position | float3 | 0 | The BLAS build reads float3 at offset 0 |
+| normal | snorm16x4 | 12 | xyz; w unused |
+| tangent | snorm16x4 | 20 | xyz; w is the bitangent handedness, stored as exactly +1 or -1 |
+| texCoord | float2 | 28 | Tiled UVs run far past half precision |
+| texCoord1 | half2 | 36 | The lightmap channel, in [0, 1] |
+| color | unorm8x4 | 40 | Clamped to [0, 1] |
+| boneIndices | uint16x4 | 44 | Skinned only; `Animation::MaxBones` is 65536 |
+| boneWeights | unorm8x4 | 52 | Skinned only; the four sum to exactly 255, the remainder folded into the largest |
+
+A skinned record starts with the lit record, so a lit-layout pipeline reads a skinned buffer at the skinned stride.
+
+## Who decodes it
+
+- **Vertex shaders** keep their float inputs. `FVertexLayouts::Lit()` and `Skinned()` declare the attribute types and the input assembler expands them: `SNorm16x4`, `Half2`, `UNorm8x4` and `UInt16x4` map to the matching DXGI, Vulkan and Metal vertex formats in each backend's pipeline file. A `float3 Normal` input takes the first three lanes of the snorm16x4.
+- **Raw-fetch shaders** (ray-traced hit shading, morph, pre-skin, surface displacement, the meshlet gather, the skinned meshlet mesh stage) include `LitVertexFetch.hlsli`, which reads and writes the fields as 32-bit words. A compute that writes a vertex buffer (`MowoStoreLitVertex`) writes the packed record.
+- **The constants live once** in `LitVertex.hlsli`. `FLitVertexGPU` / `FSkinnedVertexGPU` carry `static_assert`s on every size and offset, repeated in `SceneRendererRayScene.cpp` and in `VertexPackingTests.cpp`, so a change on one side fails the build instead of reading garbage.
+
+## What the cook keeps
+
+The cooked `.mmodel` still stores the float record (72 / 104 bytes). The cooked span is also what the CPU re-read, collision, SDF and meshlet cooks consume, so keeping it float means no version bump and no second decode path. A level restore (`RestoreLitLODFilled`) reads the span into scratch and packs it straight into the staging the buffer uploads from.
+
+## Precision
+
+Normals and tangents round to nearest and stay within 1e-4 after renormalizing; the shaders that need a unit vector already normalize. Colour is exact on the 8-bit grid. A UV1 outside [0, 1] loses precision to half's spacing. A bone index above 65535 clamps.
+
+## Pipeline cache
+
+The PSO prewarm record version moved to 7: a record carrying the old float lit layout would warm a pipeline no mesh buffer matches.

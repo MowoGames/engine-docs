@@ -1,0 +1,62 @@
+---
+title: Source lint
+description: What mbt lint checks over the engine's own files (copyright, designated initializers, mojibake, reflection lookups, clang-tidy), and how to narrow it.
+order: 10
+sources:
+  - Tools/MowoBuildTool/src/MowoBuildTool/Commands/LintCommand.cs
+  - Tools/MowoBuildTool/src/MowoBuildTool.ProjectGen/CompileCommands/CompileCommandsGenerator.cs
+  - Tools/MowoBuildTool/src/MowoBuildTool.Core/Utils/SourceStyle.cs
+  - Tools/MowoBuildTool/src/MowoBuildTool.Core/Utils/MojibakeLint.cs
+  - Tools/MowoBuildTool/src/MowoBuildTool.Core/Utils/ReflectionLookupLint.cs
+  - Tools/MowoBuildTool/src/MowoBuildTool.Core/Utils/TidyRatchet.cs
+  - Tools/MowoBuildTool/src/MowoBuildTool.Tests/Utils/TidyRatchetTests.cs
+  - Tools/MowoBuildTool/src/MowoBuildTool.Tests/Utils/MojibakeLintTests.cs
+  - Tools/MowoBuildTool/src/MowoBuildTool.Tests/Utils/ReflectionLookupLintTests.cs
+verifiedAt: 7ad1166f3f
+---
+
+`mbt lint` checks the engine's own files; ThirdParty and generated files are left out. So is the MowoProtection SDK (`Engine/Source/Security/Protection`, `ProtectionPackBoot`, `Tools/MowoProtect/Impl`): it is imported from its own repository and kept byte-identical to upstream, so it carries upstream's header, not ours (`SourceStyle.sm_importedSourceDirectories`). It exits 1 when any check fails.
+
+```bash
+./mbt.cmd lint                     # the whole tree
+./mbt.cmd lint --changed           # what this branch changed against dev, plus uncommitted files
+./mbt.cmd lint --no-tidy Engine/Source/Editor   # skip clang-tidy, only under a path
+./mbt.cmd lint --fix               # stamp missing copyright lines, apply clang-tidy fixes
+```
+
+| Check | Files | Fails on |
+| --- | --- | --- |
+| Copyright line | C and C++ sources, shell, PowerShell and Python scripts | A file that does not open with the copyright line (`--fix` stamps it) |
+| Designated initializers | C and C++ sources | `{ .Field = value }`; default-initialise the variable and assign each field on its own line |
+| Test cases | Test files | A malformed tag string or a new real sleep; a description that repeats the case name is a warning (see [Writing tests](/docs/testing/writing-tests/)) |
+| Mojibake | C and C++ sources, C#, HLSL, Markdown, MDX and INI | UTF-8 text that was read as Latin-1 or Windows-1252 and saved again |
+| Reflection lookups | C and C++ sources | A direct registry lookup by name outside `FReflectionLookup` (see [Reflection lookups](#reflection-lookups)) |
+| clang-tidy | C and C++ translation units in `compile_commands.json` | A whole-tree run: more distinct findings than `Engine/Config/ClangTidyBaseline.txt`. A narrowed run (`--changed`, a path): any finding in the selected files. Either: a unit clang-tidy failed on |
+
+## clang-tidy and its baseline
+
+`.clang-tidy` encodes the house style: private and protected members `m_`, static data members `sm_`, constants `kPascalCase`, enums `E`. Two kinds of name are accepted as they are: UPPER_CASE constants that mirror a file-format magic or C API value, and names a foreign API fixes (the `MOS_*` C API, miniaudio `ma_*`, Detour `dt*`, `mowo_*` linker symbols, std-shaped `begin`/`swap`/`lock`). Plain PascalCase or lower-case constants, `s_`/`sk` prefixes and enums without `E` are findings.
+
+The tree still carries a backlog of findings (public headers mostly), so a whole-tree run does not fail on any single one. It counts the distinct finding lines (a header's finding is counted once, not once per translation unit that includes it) and fails when the count is above the number in `Engine/Config/ClangTidyBaseline.txt`. The ratchet only turns one way: after fixing findings run `./mbt.cmd lint --update-tidy-baseline` to lower the number; raising it to make a run pass defeats the check. A narrowed run (`--changed`, a path) has no baseline: it fails on any finding in the translation units it selected. A whole-tree run without a readable `ClangTidyBaseline.txt` fails too (only `--update-tidy-baseline` creates it).
+
+A translation unit that clang-tidy exited non-zero on, or that printed an `error:` line (a parse failure, a stale `compile_commands.json`, a crash), makes the run fail naming the unit, whatever the count: an unanalysed unit has no findings and would otherwise look like progress. `--update-tidy-baseline` refuses to write in that case.
+
+`compile_commands.json` carries what the build forces into every source of a module (its precompiled header and any `/FI` flag its `.Build.cs` declares). A file that leans on `stdafx.h` for `MOWO_LOG_INFO`, `Scope<T>` or `<algorithm>` parses only with it, and clang-tidy reads that database rather than the build. Only a line shaped `file:line:column: error:` fails a unit, so a source excerpt that contains the text `: error:` does not.
+
+The count is host-dependent: it covers only the translation units in the local `compile_commands.json` (regenerate it with `./mbt.cmd generate compile-commands`), and the committed number was measured on Win64, so a run on another host or with a partial database counts a different set.
+
+`./mbt.cmd lint --fix` applies clang-tidy's fix-its, which rename a symbol in every file of the translation unit being checked. A rename of a symbol declared in a header only reaches the files that translation unit compiles, so apply it to file-local names, and keep `extern "C"` names, names inside macro arguments and vendored code out of it.
+
+## Reflection lookups
+
+The shipping name strip (Security ROADMAP phase 2) leaves the class, function, property and enum registries only hashes, so a lookup made by name directly at a registry returns null in a stripped player. Runtime code goes through `FReflectionLookup` (`Core/ReflectionLookup.h`), which decides name or hash in one place. The check reports `file(line)` for `MClassRegistry::Get().FindByName`, `FEnumRegistry::Find`, `FindFunction` or `FindProperty` called with a literal `FName` or after `GetClass()` / `StaticClass()`, the same calls on a variable the file declares as `MClass*` or `MClass&`, `FindByName` on a variable declared as an `MClassRegistry&`, and `FindByName` on an `EnumDescriptor*` or a property's `enumDesc`.
+
+It reads text, not types. A variable name the file also declares as some other pointer or reference type (a `VisualScriptClass& cls` beside an `MClass* cls`) is left alone rather than guessed at. The registries and the entry point are exempt (`ReflectionLookupLint.ExemptFiles`); any other line that must make the direct call, such as the audit's own probe, ends with `// reflection-lookup: allow` and a reason. The xUnit `ReflectionLookupLintTests.TheCheckoutHasNoDirectLookup` runs the check over every C++ tree, so a whole-tree finding fails the MBT tests as well.
+
+## Mojibake
+
+A character outside ASCII that is opened in an editor as Latin-1 or Windows-1252 and saved as UTF-8 again is encoded twice. The text still compiles and the file still looks like UTF-8, so nothing complains until the string is drawn: `…` comes out as three garbage characters. This reached the Content Browser's menu, the viewport's upscaler chip, the status bar, the launcher's sign-in line and the main-window guide before the check existed.
+
+The check looks for the byte pattern a doubly encoded character leaves: `C3` followed by `82`, `83`, `A2` or `A3`, then either a `C2` continuation or the UTF-8 encoding of a Windows-1252 character in the `80` to `9F` range. It reports `file(line)` for each hit. Correct UTF-8 never contains that pattern in ordinary text. To fix a hit, type the character again in an editor that saves UTF-8, or write it in C++ as an escape such as `\xE2\x80\xA6`.
+
+`--changed` skips a file that was only moved or renamed, as the other checks do, so a hit in a moved file belongs to the base and is reported there.

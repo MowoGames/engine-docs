@@ -1,0 +1,108 @@
+---
+title: Lightmap baker internals
+description: How Build Lighting turns a level into BC6H lightmap atlases and a .lightmap file, how the renderer applies them on the Low tier, and where each stage lives.
+order: 10
+sources:
+  - Engine/Features/LightmapBaker/Source/LightmapBaker.cpp
+  - Engine/Features/LightmapBaker/Source/LightmapBakerModule.cpp
+  - Engine/Features/LightmapBaker/Include/LightmapBakeSettingsComponent.h
+  - Engine/Modules/AssetFormats/Source/LightmapBvh.cpp
+  - Engine/Modules/AssetFormats/Source/LightmapIntegrator.cpp
+  - Engine/Modules/AssetFormats/Source/LightmapAtlasPacker.cpp
+  - Engine/Modules/AssetFormats/Include/LightmapFormat.h
+  - Engine/Modules/SceneRenderer/Source/SceneRendererLightmaps.cpp
+  - Engine/Shaders/Private/Lightmap/LightmapApply.hlsl
+  - Engine/Shaders/Private/GBuffer/GBufferFill.hlsl
+  - Engine/Shaders/Private/Lighting/DeferredLighting.hlsl
+  - Engine/Modules/AssetFormats/Include/LightmapBakeTypes.h
+  - Engine/Modules/AssetFormats/Include/LightmapSectorResidency.h
+  - Engine/Modules/AssetFormats/Include/BakedProbeVolumeFormat.h
+  - Engine/Modules/SceneRenderer/Source/SceneRendererProbeVolumes.cpp
+  - Engine/Shaders/Private/Lightmap/BakedProbeSample.hlsl
+  - Tools/MowoBuildTool/src/MowoBuildTool/Commands/BakeLightingCommand.cs
+  - Engine/Features/LightmapBaker/Include/BakedProbeVolumeComponent.h
+  - Engine/Modules/EditorFramework/Include/EditorExtensionRegistry.h
+verifiedAt: d6595b8426
+---
+
+Author-facing behaviour is in the [Baked lighting guide](/docs/rendering/baked-lighting/). This page is the map for people changing the code.
+
+## Base-pass sampling
+
+With `r.Lightmap.ProxyPass 0` (the default), `FLightmapScene::Gather` submits one `FLightmapInstance` (entity, submesh, atlas, scale-bias, intensity) per fresh plain-atlas entry through `SceneRenderer::SubmitLightmapInstance`. The instancing plan (`BuildInstancingPlan`) is where every draw's GPU-scene slot becomes known, so it writes a two-vec4 record per slot into a region at the tail of the `MaterialGraphParams` buffer (`kLightmapRecordBaseVec4`, pinned by a `static_assert` against `MOWO_LIGHTMAP_RECORD_BASE` in `GBufferFill.hlsl`): the atlas scale-bias, then the atlas' bindless slot plus one and the intensity. The atlas is registered in the same bindless table the material textures use. No pipeline layout changed and the push block stays at 80 bytes.
+
+The LIGHTMAP permutation of `GBufferFill.hlsl` (classic and instanced uber only; the define stays inert for skinned, foliage, terrain, graph, meshlet, software-resolve and no-bindless builds) carries the slot from the vertex stage as a flat value and adds `albedo * (1 - metallic) * baked` to the emissive output. A draw takes the LIGHTMAP pipeline when its slot has a record; an instanced group takes it when any member does (`InstanceGroup::lightmapped`, part of the MDI run key), and members without a record read a zeroed one. `FMeshletEligibility` refuses a lightmapped draw. A lightmapped Default Lit pixel with no coat is marked `RT3.R = 0, RT3.G = 1/255`, which `DeferredLighting.hlsl` reads as `precomputedLighting` and so gates the diffuse ambient off, through the same flag DDGI uses. `lightmap-basepass-test` pins the colour across the classic, instanced and GPU-driven indirect paths and the ambient skip.
+
+## Where things live
+
+The split follows the DAG: what a packaged game needs sits in the engine, what only the editor needs sits in the `LightmapBaker` Feature (an `Editor`-type module, so it never ships).
+
+| Piece | Home | Why there |
+|---|---|---|
+| `.lightmap` container, atlas packer | AssetFormats | The renderer reads the container and the tests link both. |
+| BVH, path integrator, texel rasteriser, dilation, denoise | AssetFormats (`LightmapBvh`, `LightmapIntegrator`) | Plain CPU code with no engine dependency, so RuntimeTests link it without the Feature. |
+| Apply pass, set loader, staleness per entry | SceneRenderer (`FLightmapScene`) | A packaged Low-tier game samples a bake with no editor. |
+| Scene snapshot, unwrap, atlas encode, menu, toolbar, panel, settings component | LightmapBaker Feature | Editor only. |
+
+## The bake
+
+`FLightmapBakeRun::Execute` runs on a worker (`FLightmapBakeJob`); the scene is snapshotted on the main thread first (`FBakeRequest`), so the worker never touches the world.
+
+1. `BuildInstances` loads each source: a `.mmodel` submesh (static or skinned, rest pose), or the CPU geometry of a primitive. Vertices are transformed to world space. A mesh whose second UV set passes `IsUsableLightmapUv` (in range, different from UV0, under 2% overlap on a 128 grid) keeps it; every other instance is unwrapped by `FUvUnwrap`.
+2. The tile edge comes from `ResolveResolution` (world surface area times density, multiple of 4, clamped).
+3. `FLightmapAtlasPacker::Pack` places tiles with a gutter, deterministically.
+4. Worker threads take tiles from an atomic counter; each tile is rasterised to world position and normal per texel, shaded by `FLightmapIntegrator::Shade`, optionally denoised, then dilated.
+5. Atlases are written as BC6H `.mtex` (and `.dirN.mtex` when directional) beside the `.lightmap`.
+
+`Shade` stores B = E / pi for a white Lambertian surface: direct light with shadow rays, cosine-sampled indirect with the sky as the miss colour, emissive surfaces as light. A light with `FBakeLight::BakeDirect` off adds its light only at the bounce hits, never at the texel itself, because the renderer lights the texel with that light every frame. `ResolveBakeLight` (LightmapBakeTypes.h) maps a light's mobility and the level's lighting mode to `BakeDirect`, `Stationary` and whether the light is baked at all; the set header records the mode. The albedo multiplies at draw time, so material colour changes need no rebake. Photometric units are converted exactly as the renderer does; specular, cookies, IES and light functions are not baked.
+
+## The file
+
+Entries carry the proxy geometry in world space plus a signature of the world matrix, mesh key and density they were baked with. The header stores a hash of the scene (sky, lights, Static mesh placement and material colours); the editor recomputes it every 15 frames and warns when it differs. Changing the container layout needs a `kLightmapVersion` bump. Version 3 adds a flags word (bit 0: a shadow-mask atlas accompanies each atlas), a streaming sector on every atlas and entry, and keeps the version 2 lighting mode. Version 4 appends the table of mask lights (`FLightmapMaskLight`: entity id and channel). Version 5 appends the baked probe volumes, each a serialized `FBakedProbeVolumeData` (size-prefixed). A version 1 or 2 file loads with the missing fields at their defaults (DynamicGI, no flags, sector 0, no mask lights); `lightmap-format-test` pins each older layout. `FLightmapAtlasPacker::Pack` packs each sector into its own atlases (`AtlasSectors`), and `FLightmapSectorResidency` is the bookkeeping that says which atlases a loaded set of sectors needs.
+
+A baked probe volume is its own container, saved inside the set's version 5 tail, `FBakedProbeVolumeFormat` (`BakedProbeVolumeFormat.h`): the DDGI irradiance and depth tiles for a regular grid of probes, validated against the declared grid on load. `AssignShadowMaskChannels` (LightmapBakeTypes.h) gives each Stationary light a shadow-mask channel, with -1 for the fifth overlapping light.
+
+## Probe volumes
+
+`FLightmapIntegrator::BakeProbe` traces `rays` evenly spread directions from a probe (the scene's bounces, the sky as the miss colour, direct light at every hit) and folds them into the DDGI layout: an octahedral irradiance tile (B = E / pi over the cosine lobe of each texel's direction, plus the analytic direct term of lights that bake direct) and a depth tile (the cos^50-weighted mean and mean-square first-hit distance, clamped to 1.5 diagonals of a cell). `BakeProbeVolume` runs it over the grid and polls cancel between probes; `FLightmapBakeRun::Execute` bakes each `FBakeProbeVolume` of the request after the atlases and stores the bytes in the set. `baked-probe-volume-bake-test` pins a probe against `Shade` at the same point (within 10 %) and a red wall's bounce.
+
+At runtime `FLightmapScene` hands a loaded set's volumes to `FBakedProbeVolumeScene` (SceneRendererProbeVolumes.cpp), which re-tiles each volume into two RGBA16F atlases (tiles of the volume, 128 per row) and registers the `BakedProbeVolume` extension at `AfterLighting`. `BakedProbeSample.hlsl` draws a full-screen quad per volume with additive blending: it rebuilds the world position from depth, skips pixels whose `GBufferD` carries the precomputed-lighting marker (RT3 r = 0, g = 1/255), and does the DDGI 8-probe trilinear fetch with the wrap term and the Chebyshev visibility test, multiplied by albedo and faded over one probe spacing outside the box. `ESceneTexture::GBufferD` is the RT3 image the marker lives in. `baked-probe-volume-sample-test` (GPU) feeds a uniform red volume through `SetVolumes` and checks the gain inside the box, none outside and that clearing the volume restores the baseline.
+
+## Quality presets and batch bakes
+
+`EBakeQualityPreset` (LightmapBakeTypes.h) maps Preview, Medium, High and Production to samples, bounces, a density scale (applied to each instance's density before unwrapping, never to the signature) and probe rays; `ApplyBakeQualityPreset` is shared by the Feature and the tests (`lightmap-quality-preset-test`). The settings component's `qualityPreset` applies it in `BuildRequest`, and a batch override beats the component.
+
+`--bake-lighting` on the editor command line makes the Feature's scene system start a bake once the `--scene` level has a path (`--bake-quality=<preset>`), save the level when it finishes and stop the engine, writing `ok` or `failed` plus a message to `--bake-result=<file>`. The Features panel's combo sets `s_panelPreset`, applied between the level component and the batch override. `FLightmapScene::EffectiveDensity` takes the instance's density, else the mesh asset's sidecar `lightmap_density`, else `r.Lightmap.DefaultDensity`; the sidecar's older `lightmap_resolution` is the GI surface-cache card cap and is labelled "GI Card Resolution" in the property matrix.
+
+The stale state reaches the viewport through `FEditorExtensionRegistry::AddViewportBadge` (id, text callback, severity): the editor holds only ids and asks `DescribeViewportBadge`, and `EditorViewportPanel::PaintExtensionBadges` stacks a pill per badge with text in the bottom-left corner, so no Feature code is held by the viewport. The Feature registers `LightmapBaker.Stale`.
+
+`mbt bake-lighting` (`BakeLightingCommand.cs`) launches `MowoEditor --headless` with those switches and judges the result file, not the exit code.
+
+## Shadow mask
+
+`FLightmapIntegrator::BakeTile` fills `FBakedTile::ShadowMask` (four visibility floats a texel) when any light has a channel: `ShadowVisibility` casts one ray to a point or directional light, a 16-ray fan to an area light, and returns 1 for a texel facing away from or beyond the reach of the light so the mask never darkens what the light does not touch. `Dilate` grows the mask with the irradiance. The baker writes it as an uncompressed RGBA8 `.maskN.mtex` per atlas (it moves with the atlas through sector streaming) and stores `kLightmapFlagShadowMask` plus the entity-to-channel table in the set. The light's own entity (`DirectionalLight::sourceEntity`, `PointLight::shadowId`, `SpotLight::shadowId`) names its channel: the deferred pass reads it from `u_DirLightCookie.z` for the sun and from `CookieChannel.w` (the legacy arrays) or `ClusterLightGPU.Extra2.y` (the clustered path) for point and spot lights, and `LocalLightVisibility` multiplies the light by `1 - mask` on every pixel that receives shadows. `lightmap-shadowmask-local-test` pins both light types, against the ambient-only value.
+
+At runtime `FLightmapScene::Gather` collects a proxy draw per fresh entry with its mask atlas and the channel table. The `LightmapShadowMask` pass (an extension at `BeforeLighting`, the `SHADOW_MASK` permutation of `LightmapApply.hlsl`) redraws those proxies with the same depth-match test as the apply pass into a screen RGBA8 target, writing one minus visibility, so black means unshadowed and every pixel no proxy covers is unchanged. `DeferredLighting.hlsl` binds it at set 1 binding 26 (black while no mask exists) and multiplies the sun's `shadow` by `1 - mask[channel]` on a surface that receives shadows; the channel rides in `u_DirLightCookie.z` (channel plus one, 0 for none) and the light is matched through `DirectionalLight::sourceEntity`. The dynamic cascades still run for the sun, so the two terms multiply. `lightmap-shadowmask-test` covers the runtime half (a baked wall shadow, a movable cube's cascade shadow, a wrong channel, clearing the mask); the bake half is `lightmap-shadowmask-bake-test`.
+
+## Applying it
+
+`FLightmapScene::Gather` runs once a frame from `FSceneRenderBridge`. It skips entries whose signature no longer matches, uploads GPU data only when something will be drawn, and publishes the draw list to a pass registered at `ERenderPassPoint::AfterLighting`. The pixel shader rejects pixels whose scene depth differs from the proxy depth, so no GBuffer or vertex layout changed. Directional atlases re-weight B with the pixel normal against the proxy normal.
+
+## Sector streaming
+
+The baker puts each instance in the streaming cell of its world position (`LightmapSectorOfPosition`, using the default grid's cell size when the `StreamingManager` has sectors, else sector 0) and the packer packs each sector into its own atlases; `entry.Sector` and `atlas.Sector` record the cell as `1 + (x + 16384) * 32768 + (z + 16384)`, 0 being the always-resident group. In the renderer `FLightmapLoadedSet` keeps a `FLightmapSectorResidency` and per-atlas and per-entry upload flags. `SyncSetResidency` runs once a frame per set: it asks the provider (default: a cell is resident when its streaming sector, matched on x and z of the default grid, is loaded, and also when the manager has no sector for it; the bake request warns about such cells) about each sector, loads the ones that became resident and, for the ones that stopped, releases their atlases (irradiance, direction, SH and mask) and entry geometry. Atlases upload lazily on the first entry that needs them (`EnsureEntryGpu`), unless `r.Lightmap.StreamingBudgetMB` would be exceeded, in which case the entry is skipped and `DeferredEntryCount` rises. `lightmap-streaming-test` covers the bookkeeping and the id packing on the CPU, `lightmap-sector-residency-test` the GPU upload, release, reload and budget through `FLightmapScene::SyncSetResidencyForTest`.
+
+## Verifying
+
+| What | How |
+|---|---|
+| Packer, container, signature | `./mbt.cmd test --filter lightmap-packer-test --no-build`, then `lightmap-format-test` |
+| BVH and integrator, analytic scenes | `./mbt.cmd test --filter lightmap-tracer-test --no-build` |
+| Shadow mask | `lightmap-shadowmask-bake-test` (CPU), then `lightmap-shadowmask-test` and `lightmap-shadowmask-local-test` (GPU, d3d12 and vulkan) |
+| Sector streaming | `lightmap-streaming-test` (CPU), then `lightmap-sector-residency-test` (GPU, d3d12 and vulkan) |
+| Probe volumes | `baked-probe-volume-bake-test` (CPU), then `baked-probe-volume-sample-test` (GPU, d3d12 and vulkan) |
+| Quality presets | `lightmap-quality-preset-test` |
+| A bake end to end, the Feature's menu entry and viewport badge | `lightmap-bake-e2e-test`, then `build-lighting-menu-smoke` (MowoEditorTests) |
+| Import lightmap UVs | `uv-import-lightmap-test` |
+| Apply pass on the GPU | `./mbt.cmd test --filter lightmap-apply-test --no-build` |
+| End to end | enable the Feature, `Build > Build Lighting`, then `r.Lightmap.Mode 2` |

@@ -1,0 +1,124 @@
+---
+title: Authoring templates
+description: Git LFS rules, glTF as .glb, the pack folder layout, animation sets, shared content packs, mbt templates sync, licence tables, packs.yaml and integrity test.
+order: 20
+sources:
+  - .gitattributes
+  - .gitignore
+  - Samples/TemplateAssets/packs.yaml
+  - Samples/TemplateAssets/README.md
+  - Samples/TemplateAssets/tools/fetch_packs.py
+  - Samples/TemplateAssets/tools/gltf_to_glb.py
+  - Samples/TemplateAssets/tools/mowo_scene.py
+  - Samples/TemplateAssets/tools/mowo_yaml.py
+  - Samples/TemplateAssets/tools/build_animations.py
+  - Samples/TemplateAssets/tools/build_monster_animations.py
+  - Samples/TemplateAssets/tools/split_car.py
+  - Engine/Modules/AssetSystem/Include/TemplateDefs.h
+  - Tools/MowoBuildTool/src/MowoBuildTool/Commands/TemplatesCommand.cs
+  - Tools/MowoBuildTool/src/MowoBuildTool.Core/Templates/TemplatePacks.cs
+  - Tools/MowoBuildTool/src/MowoBuildTool.Core/ThirdParty/ContentAssetCatalog.cs
+verifiedAt: 14c65877b8
+---
+
+A template is a complete project under `Templates/TP_<Name>/` that opens and plays on its own. This page is what keeps that true after a fresh clone: where its binaries live, how shared art is kept in step, and which tests fail when it is not.
+
+## Binaries and Git LFS
+
+`.gitattributes` sends `Templates/**` and `Samples/ContentExamples/**` `.glb`, `.png`, `.jpg`, `.hdr`, `.exr`, `.ogg` and `.wav` files to Git LFS (and `Templates/**` `.fbx`, for packs that have no glTF export), outside the generated file-types block; `Samples/TemplateAssets/**` adds `.bin` and `.fbx`. A project created from a template copies the files as they are in the working tree, so a template whose files are LFS pointers (a clone without `git lfs pull`) produces a project of pointer files; the integrity test below says so by name.
+
+- **A template ships `.glb` only.** A `.gltf` names an external `.bin`, and `.gitignore` drops `*.bin` repo-wide, which left the Third Person props without geometry after a clone. Convert with `python -I Samples/TemplateAssets/tools/gltf_to_glb.py <folder> --delete`; textures stay beside the `.glb` with their own sidecars. `.gitignore` also un-ignores `Templates/**/*.bin` so a stray buffer is never dropped silently, and the integrity test refuses an external `.bin` anyway.
+- **Existing raw blobs stay in history.** Files committed before the rule remain raw in old commits and in their current blobs until someone rewrites history. The migration is a deliberate, coordinated step, never part of a normal commit: `git lfs migrate import --include="Templates/**/*.glb,Templates/**/*.jpg,Templates/**/*.png,Templates/**/*.ogg" --everything`, then a force push every checkout has to follow.
+
+## Where content goes
+
+Every third-party file sits in a folder named after the pack it came from, with that pack's licence copied verbatim beside it, so a pack copied out of a project takes its licence along:
+
+| Kind | Folder |
+| --- | --- |
+| Models (`.glb`, `.gltf` with embedded buffers, `.fbx` from a pack with no glTF export) and the textures their uris name | `Assets/Models/<Pack>/` |
+| Materials (`.mat`, `.matinst`) and the textures they name by UUID | `Assets/Materials/<Pack>/` |
+| Animation graphs, blend spaces, montages, and animation-only model files a character borrows clips from | `Assets/Animations/<Pack>/` |
+| Sprites, flipbooks, sprite atlases and their sheets | `Assets/Sprites/<Pack>/` |
+
+Each pack folder has a `LICENSE.txt` at its top (plus any other licence file the pack has, such as `LICENSE_UAL2.txt`). Content made in this repository goes in a `Mowo` pack folder whose `LICENSE.txt` is the short CC0-1.0 note. A glTF's texture uris must stay inside the model's own folder: the importer drops a leading `..`, so a texture in `Assets/Materials` named from a model in `Assets/Models` is not found. Scenes, prefabs, scripts, audio, input and UI keep their own folders.
+
+Primitive meshes (`mesh_type: "cube"`) are only for what nobody sees: collision volumes (`MeshRenderer` disabled, `Mesh` component hidden) and editor helpers. Floors, walls and props are pack models.
+
+## Character animation sets
+
+Every character a template ships (players, enemies, NPCs, squad units) has one folder under `Assets/Animations/<Pack>/<Character>/` holding:
+
+- an animation graph (`.animgraph`) whose state machine has Idle, a Move state blending its locomotion clips over `Speed`, the jump states (start, loop, land) where the character jumps, Crouch where it crouches, and a Death state entered from any state when `IsDead` is set; the state machine feeds a Slot node named `DefaultSlot`, so a montage plays over whatever state runs;
+- a 1D locomotion blend space (`.blendspace`) over `Speed` with the same samples as the Move state, for graphs and tools that sample it as an asset;
+- montages (`.montage`) for the one-shots, on slot `DefaultSlot`, named `Attack`, `HitReact`, `Death`, `Interact`, `Reload` and `Fire` where the character has the clip (the Mannequins add `PickUp` and `Push`, the Monsters pack's flyers `Attack2` and its Skeleton `Spawn`; the Third Person Combat hero adds the heavy attack and dodge clips `Sword_Heavy_Combo` and `Sword_Dash`, and the Top Down template's Strategy squad gets a `Punch` montage built from the jab clip inside `Hero_Male.glb`, because an Animator samples only its own model's clips).
+
+The parameters are `Speed` (m/s), `Direction` (degrees), `IsInAir`, `IsCrouching` and `IsDead`. The engine character still feeds `Airborne` and `Crouched`, so each graph declares both names and every transition on one has a twin on the other. Locomotion is in place: the capsule moves the character, so no clip's root motion is extracted. Every clip plays on the rig it was authored for, so no `.retarget` asset is needed; the Mannequins borrow their pistol, sword, push and pick-up clips from `Assets/Animations/QuaterniusAnimations/UAL1_Hero.glb` and `UAL2_Hero.glb` (subsets of the Universal Animation Library on the same skeleton) through the character's `externalClips`. An Animator entity (the Top Down zombies and squad, the Third Person mannequin and watchman) lists in `montage_assets` only the montages whose clips its own model carries: the Animator resolves each montage once against its clips and drops one it cannot play, which is why the Ribcage zombie (no `Punch`) has no `Attack`. A montage section that names its own clip spans that clip from 0, because the player samples a section's clip at the montage time. The graph file lists no montages; its Slot node composes whatever montage runs on `DefaultSlot`. A player built on the engine character has no field to list montages yet, so its montages are reachable only by path. `python -I Samples/TemplateAssets/tools/build_animations.py` writes every graph, blend space, montage and clip subset; edit the specs there, not the files. The `Monsters` pack's sets (`Assets/Animations/QuaterniusAnimatedMonsters/<Monster>/`) come from `build_monster_animations.py` beside it, which reuses those generators on the FBX rigs: an FBX clip is named after its animation stack, armature prefix included (`SkeletonArmature|Skeleton_Attack`).
+
+## Shared content packs
+
+The source of truth for art several templates use is `Templates/TemplateResources/Packs/<Pack>/Assets/`, laid out as above. A template lists the packs it carries in `Config/TemplateDefs.yaml` (the packs are in the table below):
+
+```yaml title="Config/TemplateDefs.yaml"
+SharedContentPacks: !add [Mannequins, Input]
+```
+
+`FTemplateDefs` parses the list (`SharedContentPacks`); nothing in the launcher shows it and nothing mounts a pack at run time, so every template stays a project you can open and author in place. `./mbt.cmd templates sync` copies each pack's files over the template's own `Assets/`; `--check` writes nothing and exits 1 on drift, `--template TP_X` limits it to one template. A file the template has and the pack lacks is the template's own and is never touched. The xUnit `TemplatePackDriftTests` runs the check, so editing a template's copy of pack art fails the gate until the pack (or the copy) is fixed. The same holds the other way: a file added to a pack a template lists is `missing` in that template until `mbt templates sync` copies it, so extend a listed pack and sync in one change.
+
+| Pack | Holds |
+| --- | --- |
+| `Mannequins` | the Quaternius heroes and their animation set |
+| `Input` | the shared input actions and mapping context |
+| `CoreAudio` | footsteps, impacts and UI sounds |
+| `Weapons` | four hitscan `.weapon` assets, their gun meshes and sounds |
+| `ZombieKit` | Zombie Apocalypse Kit street props |
+| `CityProps` | the Downtown City floor slab and brick piece |
+| `Racing` | three Car Kit bodies, two wheels, 39 Racing Kit pieces |
+| `ZombieKitCharacters` | the kit's zombies and survivors with their clips |
+| `Skies` | HDRI skies |
+| `LevelPrototyping` | grid blocks, their materials and textures |
+| `GameUI` | the HUD, pause, settings and result screens |
+| `PlatformerKit` | all 74 Kenney Platformer Kit 1.1 pieces (blocks, platforms, crates, button, lever, door, spikes) |
+| `Monsters` | the Quaternius Animated Monster bat, dragon, skeleton and slime (FBX, own clips) with an animation set each; its `README.md` maps the Skeleton's arm and leg chains |
+| `MedievalWeapons` | 24 Quaternius medieval weapons and shields (FBX) |
+| `CarKit` | the other 22 Car Kit bodies (cars, trucks, tractors, karts) and seven wheels (the kart wheel cut from a kart); same folder as `Racing`, no name repeated |
+| `RacingExtras` | the other 32 Racing Kit pieces (bordered corners, pit lane, ramps, bridge) |
+| `Nature` | 48 Stylized Nature trees, rocks, pebbles, path stones and grass |
+| `FantasyProps` | all 94 Fantasy Props pieces (chest, loot, furniture, dummy, lights) |
+| `PlatformerRedux` | the 2D Platformer's missing Platformer Pack Redux frames (beige alien hit, duck, climb, swim; green slime hit and dead; HUD hearts, coin, digits) |
+
+The whole downloads behind the packs, trimmed to one model format, are the source copies in `Samples/TemplateAssets/<Pack>/` (`README.md` there says which pack fills which gap). The Racing Kit keeps its `.gltf` + `.bin` form: run a piece through `gltf_to_glb.py --embed-images` (and `zero_node_translation.py`) before it enters a pack. A Car Kit car goes through `split_car.py`, which keeps every node but the four wheels. The Quaternius kits are `.glb` naming shared 1024 px maps as `../Textures/<name>`; the `Nature` and `FantasyProps` packs keep that layout (`Assets/Models/<Pack>/Models` and `Textures`), because embedding the maps copies them into every piece.
+
+## Licences and the catalog
+
+Only CC0 content ships (Kenney, Quaternius, Poly Haven, ambientCG, and OpenGameArt entries that state CC0 on their page). Every template with third-party files has an `ASSET_LICENSES.md`: one table row per source with asset, author, source page, licence and the files it covers. That table is the single record; `ContentAssetCatalog` reads it (`TemplateRows`) and the shipped ThirdPartyNotices include a section built from it. `ContentAssetCatalogTests` fails when:
+
+- a binary under a template's `Assets/` is named by no row (by file path, an enclosing folder, or file name);
+- a row is not CC0, or has no author or source page.
+
+`./mbt.cmd templates catalog [--check]` lists the uncatalogued files by hand. A template made only of original art (the 2D Platformer's generated sheets) still gets a table, with `Mowo Games` as the author.
+
+## The generators write the Data module's YAML
+
+The `build_*.py` scripts under `Samples/TemplateAssets/tools` regenerate the template and sample levels, prefabs, input contexts, animation graphs, montages and sidecars. A script composes an asset in a row notation that exists only inside these files (`Type "Name" { key: value }`, `vec3(x, y, z)`, `uuid("...")`, `@"asset"`); `mowo_scene.write` hands it to `mowo_yaml.py`, which spells the YAML node document the way `DataYamlWriter.cpp` does: `- Type: Name` nodes, `$children:`, the `!vec2` `!vec3` `!vec4` `!quat` `!uuid` `!asset` tags, `FDataYaml::NeedsQuotes` quoting and `DataYamlScalar` float spelling. A manifest (`.mproject`) is a plain YAML mapping written with `mowo_yaml.emit_plain`. A script that patches an asset in place reads it back with `mowo_scene.read_rows` (the row notation of the YAML file) and writes it again through `write`. Rerunning a script reproduces the committed files; when a diff appears, the script and the committed file disagree about a hand edit, so settle which is right and fix the script rather than the output. Changing the writer: the reader in `mowo_yaml.py` must still read every committed node document and write it back byte for byte.
+
+## Raw packs: packs.yaml
+
+The processed content is committed, so creating a project works offline. The raw downloads behind it are recorded in `Samples/TemplateAssets/packs.yaml`: id, author, page, how it is fetched (`ambientcg`, `polyhaven-hdri`, or `manual` for itch.io and kenney.nl, which hand out zips from a page), the licence, the quote or file that is the evidence, the download date and a digest of the committed folder, plus under `sharedPacks` the digest of each shared pack made from it. `python -I Samples/TemplateAssets/tools/fetch_packs.py verify` re-checks the licence fields and every folder digest; `fetch <id> --out <new empty dir> [--archive <zip>] [--record]` puts a raw download in a fresh directory and pins its sha256 the first time. Run downloaded archives only through that script: they are untrusted data and never go next to a script or into the repo.
+
+## The content integrity test
+
+`template-content-integrity-test` (`runtime`, RuntimeTests) creates every template and every variant in a temporary directory and checks the copy:
+
+- no binary asset (models including `.fbx`, textures, audio) begins with the Git LFS pointer header;
+- every `Assets/...` path a scene, actor, material, graph or other text asset names exists in the copy (a variant that deletes a folder another folder still names fails here);
+- every texture a material names by UUID has a sidecar;
+- every `.gltf` and `.glb` uri resolves and no buffer is an external `.bin`;
+- every Feature `Config/Features.yaml` enables exists under `Engine/Features`;
+- (templates only, not Content Examples) every model sits under `Assets/Models/<Pack>` or `Assets/Animations/<Pack>`, every material under `Assets/Materials/<Pack>`, every graph, blend space and montage under `Assets/Animations/<Pack>`, every sprite, flipbook and atlas under `Assets/Sprites/<Pack>`, and no file lies loose in one of those four folders;
+- every pack folder under those four folders has a `LICENSE` file at its top;
+- every animation graph has a blend space in its folder.
+
+The test walks only `Assets/`, so a template's `Prebuilt/<Platform>/<EditorFolder>/` game-module binaries are never judged. `template-content-integrity-test-mutations` plants one defect of each kind in a fixture template and fails if a check lets it through.
+
+`template-shared-packs-defs-test` covers the `SharedContentPacks` parse. Neither is a replacement for `template-matrix-test`, which checks the defs, manifests and start scene.

@@ -1,0 +1,52 @@
+---
+title: The installed mbt command surface
+description: Which mbt commands and options an installed build offers, the one table behind that tree and the published CLI reference, and why they are not compiled out.
+order: 7
+sources:
+  - Tools/MowoBuildTool/src/MowoBuildTool.Core/Config/CliSurface.cs
+  - Tools/MowoBuildTool/src/MowoBuildTool.Core/Docs/PublishedReference.cs
+  - Tools/MowoBuildTool/src/MowoBuildTool/Commands/RootCommandFactory.cs
+  - Tools/MowoBuildTool/src/MowoBuildTool/Commands/CliSurfaceExtensions.cs
+  - Tools/MowoBuildTool/src/MowoBuildTool/Commands/InstalledSurfaceGuard.cs
+  - Tools/MowoBuildTool/src/MowoBuildTool/Commands/CryptoCommand.cs
+  - Tools/MowoBuildTool/src/MowoBuildTool/Program.cs
+  - Tools/MowoBuildTool/src/MowoBuildTool.Tests/Docs/CliSurfaceTests.cs
+  - Engine/Modules/MowoEditor/Source/ModuleCompiler.cpp
+verifiedAt: d6595b8426
+---
+
+An installed build ships one self-contained `mbt` for people who make games. It does not offer the commands that only make sense in an engine source checkout: `mbt --help` does not list them and running one prints `mbt <command>: this command is only available in an engine source checkout` and exits 2.
+
+## One table
+
+`CliSurface` is the only list <Source path="Tools/MowoBuildTool/src/MowoBuildTool.Core/Config/CliSurface.cs" />. Three views read it, so they cannot drift apart:
+
+| View | Reads |
+|---|---|
+| The installed command tree (`RootCommandFactory.Create(CliSurface.Installed)`) | the game commands, plus `shader-compile-worker` |
+| The published CLI reference (`cli.json`, through `PublishedReference`) | the game commands, minus the engine options and the `crypto module-key` subcommand |
+| A source checkout (`CliSurface.Source`) | everything |
+
+A command is a game command when a project of the installed build uses it: build, cook, package (and the platform packagers), shaders (`--project`), crypto (the project's keys), init, newclass, clean, info, doctor, generate, open, patch, symbols, data, asset, ddc, localize, mod, package-mod, vcs, visual-scripts, bake-lighting, the store uploads and the rest of the list in `CliSurface.GameCommands`. `shader-compile-worker` is hidden and stays because the shader worker pool starts mbt itself.
+
+Not offered when installed: `test`, `newtest`, `thirdparty`, `format`, `lint`, `lint-ui`, `tokens`, `components`, `specifiers`, `templates`, `content`, `new-program`, `fuzz`, `package-editor`, `perf`, `docs`, `crypto module-key`, and from `build` the options `--asan`, `--ubsan`, `--tsan`, `--coverage`, `--analyze`, `--memtrack`, `--no-mimalloc`, `--expect-noop`, from `package` `--unsigned-modules`.
+
+A new command is engine-only until it is added to `GameCommands`. Adding it there publishes it in the CLI reference too (rerun `mbt docs`).
+
+## How the installed mode is detected
+
+`CliSurface.ForCurrentTool()` looks for `InstalledBuild.txt` in the folder of the running `mbt` and every folder above it. The shipped mbt sits at `Output/Mbt/` inside the install, so it finds the marker at the install root; the checkout's own mbt never does. The decision is about the tool, not the working directory: an installed mbt run from a source checkout is still the installed tool.
+
+## Not registered, not compiled out
+
+The engine commands are never added to the installed root command, so help, completion and the parser do not know them. `InstalledSurfaceGuard` runs before the parser and turns an unknown-but-real engine command, option or `crypto module-key` into the message above instead of System.CommandLine's generic "Unrecognized command".
+
+Compiling them out of the shipped binary would also remove the code, but the same `mbt` source tree builds both binaries, the commands share their implementation with the game commands (`build` and `package` are the same classes with and without sanitizer options) and `package-editor` publishes the checkout's own mbt, so a separate define would mean a second publish of the tool with its own cache and test matrix. The gain is a smaller binary, not a smaller surface: a user cannot run what is not registered. If the engine commands ever need to be absent from the bytes (for example to keep their strings out of the shipped file), the place to cut is a `MBT_INSTALLED` define in `MowoBuildTool.csproj` around `RootCommandFactory`'s engine list; the tests below already describe the tree that define must produce.
+
+## One engine option stays, hidden
+
+`mbt build --frozen-engine` is accepted by the installed tool and hidden from help. The editor's module compiler passes it on every build it starts <Source path="Engine/Modules/MowoEditor/Source/ModuleCompiler.cpp" />, and an installed build is frozen anyway, so the option changes nothing there; removing it would break compiling a game module from the installed editor. Everything else on the list is absent.
+
+## Tests
+
+`CliSurfaceTests` <Source path="Tools/MowoBuildTool/src/MowoBuildTool.Tests/Docs/CliSurfaceTests.cs" /> check that the installed root lacks each engine command and option while the source root has it, that the installed root offers every game command and the worker, that the published reference built from the installed tree equals the one built from the source tree, and the guard messages. They run with `dotnet test` in `Tools/MowoBuildTool`.

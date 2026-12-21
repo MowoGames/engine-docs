@@ -1,0 +1,175 @@
+---
+title: Render graph and passes
+description: How RenderGraph schedules passes, derives barriers, aliases transient memory and forks async compute, and how frame phases declare their resources to it.
+order: 21
+sources:
+  - Engine/Modules/RHI/Include/RenderGraph.h
+  - Engine/Modules/RHI/Include/RenderGraphExecutor.h
+  - Engine/Modules/SceneRenderer/Include/FramePhaseSchedule.h
+  - Engine/Modules/SceneRenderer/Source/SceneRendererFrameGraph.cpp
+  - Engine/Modules/SceneRenderer/Source/SceneRendererGiAsync.cpp
+  - Engine/Modules/SceneRenderer/Source/SceneRenderer.cpp
+  - Engine/Modules/RHI/Source/Renderer.cpp
+  - Engine/Modules/D3D12RHI/Source/D3D12RenderCommandBuffer.cpp
+  - Engine/Modules/RHI/Include/GpuTimings.h
+  - Engine/Modules/RHI/Include/GpuPipelineStats.h
+verifiedAt: cba74eb80b
+---
+
+`RenderGraph` is a declaration of passes and the resources they touch; `RenderGraphExecutor` realizes it on a device. The graph never records a GPU command itself. It decides the order, the barriers, which transient images may share memory, and which passes may run on the async-compute queue. The pass callbacks, supplied by the renderer, record the work.
+
+## Declare
+
+A graph has resources and passes.
+
+- `CreateTexture` and `CreateBuffer` declare **transient** resources by default. The executor allocates their backing, and two transients whose lifetimes do not overlap may share memory.
+- `ImportTexture` declares an **imported** resource: a swapchain target, a history image, a persistent buffer owned elsewhere. It is never aliased. Its image is bound by the executor with `SetImported` before the graph runs, and rebound with `RebindImported` when the image is only known at the slice that uses it (which TAA history buffer, which presentable target). Buffers and 3D volumes are imported with `SetImportedBuffer` and `SetImported3D`.
+- `MarkExtracted` marks a transient that the graph's owner reads after the graph has run. Its lifetime runs to the end, its last write is stored, culling keeps its writers and validation does not call it unused.
+- `AddPass(name, reads, writes, execute)` adds a pass. Each access is a resource plus the `RGState` the pass needs it in: `RenderTarget`, `DepthWrite`, `DepthRead`, `ShaderRead`, `UnorderedAccess`, `TransferSrc`, `TransferDst`, `Present`. The order of the `AddPass` calls is the registration order and the stable tie-break of the scheduler.
+
+A pass callback runs after its barriers. It fetches physical images from the executor (`GetImage`, `GetBuffer`, `GetImage3D`) and records with the ordinary `Renderer::` API.
+
+## Compile
+
+`Compile()` does four things and returns false only when the dependencies form a cycle (the order is then left empty).
+
+1. **Schedule.** Passes are ordered by their read and write dependencies, with registration order breaking ties.
+2. **Barriers.** For every resource, a barrier is emitted before the first pass that needs it in a different state than the last pass left it. The first barrier of every resource comes out of `Undefined`; for a placed transient that barrier is its activation, which discards what the previous occupant left in its bytes. A resource that stays in `UnorderedAccess` gets a same-state barrier on every touch by a different pass, whether the earlier pass declared a write or only listed the buffer among its reads: a UAV is read-write by construction, and a pass that increments a counter it declared as a read (the screen-probe adaptive pass) left its reader unordered. The executor realizes it as one compute-to-compute barrier per pass. On the graphics queue the unordered passes happened to serialize; on the Vulkan async-compute lane they overlapped and the GI gather flickered (`gi-static-flicker-test`, `rdg-uav-reread-barrier`).
+3. **Split barriers.** When other passes lie between the last toucher and the next, the transition may begin right after the first and end before the second. Only transient textures split, never out of `Undefined` or `UnorderedAccess`, and never around an async pass.
+4. **Aliasing.** Transients whose inclusive lifetimes in execution order do not overlap are put into one alias group. `TransientBytes` reports the logical size against the aliased size, and the difference is the memory aliasing reclaims.
+
+Two derived answers matter to raster passes: `StoreOp` and `LoadOp`. A transient whose last touch is this pass is not stored (`DontCare`), an imported resource always is, and a transient's first touch has nothing to load (`Clear`). A tile GPU keeps such a target on chip. Inside a pass callback `GetStoreOp` and `GetLoadOp` give the answer for the running pass; the inference sees only the graph, so an image a non-graph pass touches after a slice must not be wrapped this way. Outside a callback the answer is the safe one, store and load.
+
+## Execute
+
+The executor has two modes.
+
+- `Execute(graph)` resolves the images and runs every pass in order, between `BeginFrame` and `EndFrame`.
+- **Phased execution** is what the scene renderer uses: `Resolve(graph)` once per frame allocates and binds the images, and `RunPasses(graph, begin, end)` runs a slice against them. Transients alias even though non-graph code runs in the gaps between slices.
+
+Transient images are cached across frames, keyed by alias group. A graph that runs every frame keeps the same groups and specs, so the backing images are allocated once. A change in a spec key, a viewport resize for instance, reallocates that group.
+
+Five switches change how the executor realizes the compiled graph, each following a cvar and forcible per executor in tests.
+
+| Switch | Cvar | Effect |
+|---|---|---|
+| Batched barriers | `r.RDG.BatchBarriers` | Issues a pass's image transitions as one barrier call (one `ResourceBarrier` on D3D12, one `vkCmdPipelineBarrier2` on Vulkan), split where an image repeats |
+| Placed aliasing | `r.RDG.PlacedAliasing` (on by default) | Packs transient images of different formats into shared heaps (`PackPlacements` places the larger items first at the lowest offset that clears every live conflict) |
+| Buffer aliasing | `r.RDG.BufferAliasing` | The same for transient buffers; without it, buffers of one exact size share a buffer object in lifetime order |
+| Split barriers | `r.RDG.SplitBarriers` | Begins a transition early and ends it where the second pass needs it |
+| Async compute | `r.RDG.AsyncCompute` | 0 off, 1 opt-in passes, 2 every compute-shaped pass (testing) |
+
+`SetInitialState` declares the state an imported image is in when the graph starts, so its first access gets a real transition out of it; the declaration is a proof obligation, because a matching first access then emits no barrier. `AddHandoffPass(name, accesses)` adds a body-less, never-culled pass that leaves resources in the states code outside the graph needs next, so that consumer's transition is a graph barrier (`Renderer::GetTransitionCounters().Graph`) instead of a hand-written one (`.Manual`). Hand-written transitions stay where the image's state between slices is changed by code the graph does not see (the Hi-Z pyramid is moved to `ShaderRead` by the culling passes between the two Hi-Z phases), until that code declares its accesses. The first `SetParallelSafe` passes in the renderer are the VSM page mark and bounds-invalidate passes.
+
+`PlanPlacedBuffers`, `PackPlacements` and `ActivationOrder` are pure static functions: the executor realizes their answer and the tests check it without a device.
+
+## Regions, subresources, merged raster passes and parallel groups
+
+- **Async regions** (`r.RDG.AsyncRegions`, default 1). An async pass joins the open region of an earlier one when no graphics pass between the region's fork and it writes what it reads or touches what it writes (`AsyncRegion`, `AsyncRegionMembers`). The region joins once, at the earliest join of its members, and the executor keeps the lane bracket open across it: member bodies are recorded at the leader's fork. `Order()` is never reordered, because frame-graph slices index it. ALU-heavy and side-effect passes never join a region.
+- **Subresource ranges.** `RGAccess` may carry a mip and slice range after `SetSubresourceCount(texture, mips, layers)`; barriers are tracked per mip-slice cell and come out as ranged `RGBarrier`s (`IsWhole()` tells). The backends hold one layout per image, so the executor realizes a ranged barrier as a whole-image transition; the ranges exist for validation and for the backend that can use them.
+- **`RGState` is an access mask.** The `ERHIAccess` of this graph: `RenderTarget`, `DepthWrite`, `DepthRead`, `SRVCompute`, `SRVGraphics` (`ShaderRead` is both), `UnorderedAccess`, `TransferSrc`, `TransferDst`, `Present`, `IndirectArgs`, `VertexIndex` are bits. `RGMergeState(current, wanted, isBuffer)` is the one rule Compile and the validator share: an access the state already holds needs no barrier, and a buffer's read accesses merge into their union (one transition into `ShaderRead | IndirectArgs`, a later pass of either finds it ready). A texture holds one layout, so its reads never merge beyond a subset. `EBufferAccess` is a mask the same way. `RGStateName` prints a mask.
+- **Scoped UAV barriers** (`r.RDG.ScopedUavBarriers`, default 1). A buffer transition after its first use is a `Renderer::BufferBarrier` on that buffer (a UAV-to-UAV re-touch is a `UavBarrier` naming it on D3D12); a texture's UAV hazard is `Renderer::UavBarrier(image)` (a UAV barrier on the resource on D3D12, a same-layout barrier on the image on Vulkan) and a UAV-to-read transition rides the layout transition, so the global compute-to-compute and compute-to-graphics barriers remain only for volumes and unbound resources. `Renderer::UavBarrier(buffer or image)` is the call for code recording outside the graph that knows what it wrote. `RenderGraph::SetNoUavBarrier(pass)` (UE's `NoUAVBarrier`) skips the same-state barrier for a pass whose writes are disjoint from every earlier touch; the validator honours it.
+- **Buffer states.** `RGState::IndirectArgs` and `VertexIndex` join the buffer states. A transition into or out of them is a `Renderer::BufferBarrier(buffer, before, after)` (`EBufferAccess`): a state change plus UAV barrier on D3D12, a `VkBufferMemoryBarrier2` on Vulkan, an encoder end on Metal.
+- **Raster merge** (`r.RDG.MergeRenderPasses`, default 1). Consecutive raster passes that write exactly the same attachments with no barrier between them are reported by `MergesWithPreviousRaster`; the executor exposes `PassContinuesRenderPass()` so a body that opts in keeps the render pass open instead of ending and reopening it (`GetMergedRasterPassCount`). Compile only marks candidates, so the default changes nothing for a body that never asks. A pass is never marked when anything could cut the render pass between the two bodies: a barrier, a split-transition begin after the first, the async lane, or a `SetParallelSafe` pass on either side (its body records into a list of its own).
+- **Transient heap cache** (`FTransientHeapCache`, `r.RDG.TransientHeapSizeMB`, default 128; `r.RDG.TransientHeapIdleFrames`, default 60). Heaps have a fixed size per category. An executor's placement takes one block (an offset range) out of them by first fit, aligned to the widest item it holds, and places its transients at the block's offset plus the offsets `PackPlacements` chose. Graphs of every size share the same heaps, and a resize returns its block and takes another. A placement larger than the heap size gets a heap of its own size. A block the async lane touched is not reused before the lane joins. Heaps that hold no block for more than the idle window are freed. A placement that replaces a standing one (a viewport resize, fullscreen toggle, render-scale or quality change) opens a 16-frame window in which an empty heap is freed after 4 frames instead of the idle window, and a request no larger than the heap size never takes an oversized heap, so the previous resolution's oversized heap is not pinned by a small block. A failed placement falls back to the alias groups until the graph's transients change shape, then placement is tried again.
+- **Parallel pass groups** (`r.RDG.ParallelExecute`, default 1). Passes marked `SetParallelSafe` that are independent form a group (`ParallelGroupEnd`); each records its compute or copy body on a worker into its own command list or secondary, and the lists run in pass order, so the GPU stream equals the serial one. Raster passes never qualify (`Renderer::BeginRenderPass` keeps global state). Metal records serially. Per-pass GPU timing is not taken inside a group. A group is wrapped in one marker scope (`ParallelGroup <leader> +<n>`), so a fault inside a body that records on a worker still names the group in the breadcrumb tree. Split barriers and parallel recording are mutually exclusive: a pass that moves to another list cannot sit between the halves of a split transition, so the executor records serially while `r.RDG.SplitBarriers` is on.
+
+## Pass timings and counters
+
+The executor wraps each pass body in a GPU scope named after the pass. By default that scope is a marker only (`r.RDG.PassScopes`, on in builds that carry asserts): captures and the breadcrumbs name the pass, and no timestamps are taken. While `GpuTimings::ArePassTimingsWanted` says so, the scope is timed instead (`trace.GpuPassTimings`: 0 never, 1 always, 2 while a Trace capture or the Profiler panel records, the default). Before a timed body the executor notes the pass's live transient bytes (`LiveTransientBytes`) and its traffic (`PassTrafficBytes`). The traffic is an **estimate**: the whole size of every resource the pass reads and writes, with no mips, compression or cache reuse modelled.
+
+A timed pass scope can also take a hardware **pipeline-statistics query** (`trace.GpuPipelineStats`: 0 never, 1 with every timed pass, 2 while the Profiler or a trace records, the default). Only pass scopes ask for one, because a query of this type cannot nest, and pass scopes never nest each other. The query counts vertex, pixel, compute and mesh shader invocations, the primitives that reach the clipper and the primitives it passes on (`GpuPipelineStats`, decoded by `FGpuPipelineStatsLayout`).
+
+| Backend | Query | Mesh invocations |
+|---|---|---|
+| D3D12 | `D3D12_QUERY_TYPE_PIPELINE_STATISTICS1` where `OPTIONS9.MeshShaderPipelineStatsSupported`, else `PIPELINE_STATISTICS` | With `PIPELINE_STATISTICS1` only |
+| Vulkan | `VK_QUERY_TYPE_PIPELINE_STATISTICS`, when the device has `pipelineStatisticsQuery` | With `meshShaderQueries` of `VK_EXT_mesh_shader` |
+| Metal, D3D11 | None | |
+
+A query must end in the command list it began in, so a pass is counted in parts and its row is their sum (`FGpuPipelineStatsSum`):
+
+- A pass that stays in one list takes one part.
+- On D3D12, a list that closes under the pass (a segment swap) ends the current part, and the next segment begins a new one.
+- A parallel-recorded pass (the G-Buffer, the shadow cascades, velocity) ends the frame list's part before its chunks. Each chunk list, or Vulkan secondary command buffer, then begins and ends a query of its own, and the frame list takes a new part after the chunks. This applies on D3D12, and on Vulkan without `inheritedQueries`. With `inheritedQueries`, the secondaries run under the primary's query and the pass stays one part.
+
+The parts' query slots are reserved on the recording thread before the chunks start (`FGpuTimestampRing::BeginStatsParts` on Vulkan, the timers' own part list on D3D12). A worker thread only begins and ends the query of its own chunk. A slot holds twice as many parts as pass scopes.
+
+The results resolve the way the timestamps do and arrive with the same frame, never stalling the CPU. A pass shows no counters when none of its parts landed. When only some landed (a chunk that never ended its query, or a frame out of part slots), the row is the landed parts' sum with `GpuPipelineStats::complete` false. The Profiler shows that sum as a lower bound, never as the pass's total. Some passes take no query at all:
+
+- An async-compute lane pass never takes one.
+- On Vulkan, a scope opened inside a render pass instance takes none.
+
+`GpuTimings::PipelineStatsSupport` says what the device counts and why it cannot. The Profiler shows that reason beside its n/a columns.
+
+## Dead-pass culling
+
+`SetCullDeadPasses` drops a pass whose writes never reach an imported resource, transitively. It is on by default (`r.RDG.CullDeadPasses` for the graphs that opt in, through `SetCullDeadPassesFromCvar`); a callback with effects the resource model cannot see is marked with `SetSideEffect`, and a UAV declared among a pass's reads counts as a write. `SetSideEffect` marks a pass as one that culling must keep, and a pass that declares no writes is treated as side-effect-only.
+
+A graph that is run in slices needs `SetCullInPlace`. A culled pass then keeps its slot in `Order()` so the slice indices recorded while registering still name the same passes, but it touches no resource (no barrier, no lifetime, no join point) and the executor skips it. Without it the indices a slice holds would shift.
+
+## Async compute
+
+`SetAsyncCompute(pass, true)` allows the executor to record that pass on the async-compute lane. The rules are fixed by the graph, not by the callback.
+
+- The body must record compute or copy work only, and every image it touches must be reachable from the compute queue: no attachment usage, or an attachment it only reads that was created `AsyncComputeShared` (`ImageSpecification` and `FramebufferSpecification`). Otherwise, and on a backend without a lane, the pass runs inline with identical results (`LaneEligible`).
+- A shared attachment is read **in place**, UE RDG's shared resource across pipelines. A compute queue may not transition an attachment (a D3D12 compute list cannot name a render-target or depth state, and on Vulkan the graphics queue keeps sampling it through the overlap), so the executor records the fork's transitions (`LaneForkTransitions`) on the graphics queue before the lane's hand-off signal and records no barrier for those images on the lane. Nothing is needed at the join, because the lane changed no state. Vulkan creates a shared attachment `CONCURRENT` across the graphics and compute families, which can cost the driver its compression of that image; D3D12 and Vulkan backends log (four times at most) a lane transition on one that would have changed its state.
+- `SetAsyncCrossings(pass, true)` asks the executor for the rest of the queue handoff, the images and volumes (non-attachments) a lane region's passes declare. In front of the hand-off signal it records on the graphics queue a release (a transition into the read state) of every image the lane only reads and of every image it writes that a later pass reads; first thing on the lane an acquire of every one of them; at the lane's end a release of each image the lane wrote; and, after the join's wait, an acquire on the graphics queue of each of those a later pass reads (`PlanLaneCrossings`, `RecordLaneCrossings`). The backend turns each into its hand-over (D3D12 takes the resource out of COMMON at the lane's first barrier on it and returns it at the close; Vulkan's non-attachment images are `CONCURRENT`, so the layout change and the queue semaphore are the whole crossing). A pass that does not ask records none, as before. Split transitions are completed before the fork and before the join (`EndPendingSplits`), so a crossing never sits between the halves of one, and `r.RDG.SplitBarriers` already leaves imported textures, `Undefined` and `UnorderedAccess` activations and anything touching an async pass whole.
+- The lane forks **with the graphics hand-off**, so it sees everything recorded before it. `SetAsyncWithoutHandoff` is for a pass that reads nothing this frame's graphics queue produced; it forks at once and the overlap window opens earlier. A pass that reads anything the graphics queue rewrites in the frame must not use it: the Global Illumination volume update once did, and its trace read the shadow atlas while the shadow depths rewrote it.
+- The lane joins right before the first later pass that conflicts with it (`AsyncJoinOrder`): one that reads or writes what it writes, writes what it reads, reads what it reads in a state the lane's read does not hold (its barrier would move the image under the lane), first uses a transient the lane's pass shared memory with, or is itself async. A graphics pass that reads the same image in the same state overlaps the lane. On D3D12 that read is a shared read: neither queue records a barrier for an image the lane only reads, it stays in COMMON and is promoted into its read state on each queue (the way a shared read buffer is), because a lane transition under the graphics pass's enhanced layout change raced the lane's legacy return to COMMON (`GiPrevHdr` and `HistoryValidity` in the debug layer every frame). A phase that binds what the lane writes without the graph knowing (the translucency lighting volume inside `Phase_ClusterCull` samples the probe field) must declare it (`FFramePhaseSchedule::Declare`), or the lane audit joins it mid-body in a GPU scope, a folded wait that stalls everything recorded since the fork. When nothing conflicts, the executor joins at the end of the slice.
+- `SetAluHeavy` marks a pass the lane must join before even when it reads nothing the lane wrote. Async work belongs beside raster or ROP-bound graphics (shadow depths, the prepass, the G-Buffer), not beside ALU-heavy compute or full-screen shading, where the two queues only fight over the same units.
+
+By default a slice joins its own lane at its end, because the code between slices could touch what the lane writes. A graph that owns the whole frame turns this off (`SetLanesSpanSlices`), so a lane forked in one slice stays in flight across the code between slices and joins at its graph join point; `FinishLanes` joins a lane still open where the frame graph's last slice ran. The async log (`GetAsyncLog`) records, per async pass, whether it went to the lane and where the graphics queue waited, which is what the smokes read.
+
+## The frame phases
+
+The scene renderer puts one pass per frame phase into one graph per view. `FFramePhaseSchedule` in `FramePhaseSchedule.h` is the single place that registers them, and the renderer and the CPU schedule tests both call it, so where a lane forks and joins is tested against the code the frame runs.
+
+`EFramePhase` lists the phases in frame order. In groups:
+
+- **Before the G-Buffer.** Foliage compute, the ray scene (TLAS build and the audio occlusion trace on it), the Hi-Z carry-over, shadow caster prep, the wind field, shadow depths, the Global Illumination volume update, rain shelter, light functions, the cluster cull, sky atmosphere, sky light capture, reflection probes, planar reflections, cloud shadow, and Virtualized Geometry streaming.
+- **In and after the G-Buffer.** The Virtualized Geometry cull sits between the draw plan and the raster (`AddGBufferSlice`); then custom depth, the debug view, velocity, history validity, the virtual shadow map pages, shadow and resolve, local VSM marking, screen shadows, the GI specular environment, Hi-Z, and the ray-traced local shadows.
+- **Lighting and GI.** MegaLights, the async GI card copy and gather, the GI gather, denoise and composite, the previous-HDR capture and the GI debug.
+- **Late.** Virtual texture feedback, VDB volumes, the path tracer, light coronas, the translucency front layer, world widgets and the SDF debug.
+
+Each phase declares to the graph only what its body first needs in a given state, and the graph emits the barriers ahead of the body and the hand-off to the next declared reader. A phase whose outputs are private (buffers, its own caches) declares nothing and is kept as a side-effect pass. `Add` marks every phase as a side effect, because each one maintains state the resource model cannot see: caches other views read, CPU-visible results, persistent histories. What culling can still drop is a graph pass whose only output is an unread transient.
+
+Imported resources of the phases (shadow map, local shadow atlas, Hi-Z, planar reflection, cloud shadow, custom depth, debug view, history validity, VSM shadow, capsule and contact shadows, the GI targets) are created in `CreateFramePhaseImports` and rebound each frame by `BindFramePhaseImports`. Two imports are **dependency tokens**, never bound to an image: the GI volumes and the G-Buffer slice's draw plan and visible lists. They order the passes that must run in that sequence (plan, cull, raster; volume update, then the first reader of the volumes) whatever else the graph moves.
+
+### The async GI lane
+
+Global Illumination is the frame's async-compute feature (`r.GI.AsyncCompute` under `r.RDG.AsyncCompute`). Two phases fork:
+
+- `GiVolumeUpdate` (the SDF build, terrain edits and probes) is scheduled **after** the shadow depths and forks **with** the graphics hand-off: the probe trace samples the shadow atlas, so the lane must see this frame's depths, not the previous frame's. The atlas is a depth attachment, so declaring it would keep the pass off the lane (`LaneEligible` refuses attachment-capable images); the frame code instead moves it to shader read on the graphics queue just before the fork.
+
+### Lane audit
+
+In non-release builds `Renderer` records every resource the lane writes (storage bindings, attachment and general transitions) and checks each graphics-side bind and transition against that set until the join. A conflict is counted (`Renderer::AsyncLaneHazardCount()`, asserted zero by `gi-tint-test`), logged with the graph pass that bound it, and, with `r.AsyncCompute.AutoJoin` on (default), the frame joins the lane at that point. The audit is a safety net for a missing declaration; a hit is a bug to fix in the schedule, not behaviour to rely on. On D3D12 a folded lane join (the wait that rides the next submit) is issued ahead of every split submit of the frame, deferred ones included, and Vulkan carries it on split submits the same way; without that the join rode only the frame's last submit and later passes ran beside the lane.
+
+### The async GI gather
+
+`GiAsyncGather` forks **with** the hand-off after MegaLights (an ALU-heavy pass would join it at once) and after `GiCardLaneCopy`, which copies the surface cache's rewritten tiles into the storage twin the lane samples. The atlas is rewritten a budget of cards at a time, so the twin costs less than sharing that attachment. The gather reads the G-Buffer itself: depth, normals, albedo and velocity are created `AsyncComputeShared`, declared as `ShaderRead` on the frame graph's own `Depth`, `Normals`, `Albedo` and `Velocity`, and moved into that state on the graphics queue at the fork. Lighting samples them in the same state on the graphics queue while the lane does, so it overlaps the lane, and `GiDenoiseComposite`, the lane's first reader, is where the graph joins. No G-Buffer copy pass exists, which removed four full-resolution storage images and their per-frame copy (about 103 MB of traffic a frame). `gi-async-schedule` and `rdg-split-async-schedule` hold this. The queue crossings of the images and volumes the gather pass declares are recorded by the executor (`SetAsyncCrossings`, `r.GI.AsyncCompute.GraphHandOver`, default 1, latched when the frame graph is built); `RecordGiLaneHandOver` records only what the gather's sub-graphs alone touch, or every crossing when the cvar is 0. An image counts as the graph's only when the sub-graphs do not change whether the lane writes it.
+
+### Frame-local view targets as transients
+
+A target that lives within one frame and is only touched through graph handles belongs to the graph as a transient (`CreateTexture`), so placed aliasing can share its bytes with the passes outside its lifetime; a target another frame reads (TAA, SSR, SVGF, GI and AO histories, the Hi-Z pyramid, the upscaler output) stays an import. `r.RDG.TransientViewTargets` moves the CoC, the motion-blur maps, the bloom chain, the reactive pair, the local-exposure base and scratch (`FPostChainGraph::TransientLocalExposure`), the tonemap's LDR image (`TransientLdr`) and the GI denoise's a-trous ping-pong pair, full and half resolution (`TransientGi`). A view with no post graph, `r.RDG.PostChain 0` or `r.RDG.TransientViewTargets 0` keeps the persistent targets.
+
+Two mechanisms carry a transient to code that still takes a Framebuffer or a bare image. The LDR image is read through other handles (TAA source, Final source), which the graph cannot see, so the Final pass declares a read of the LDR handle to hold its bytes to the end of the chain. The GI ping-pong pair is only touched by the denoise-composite phase (the sub-graph runs inside its pass body): the phase declares both as writes, the view's Framebuffer slots wrap the executor's images after each resolve (`RefreshTransientViewTargets`), and the pair is created persistent in the prologue (`EnsureGiPersistentTargets`) when the graph does not own it. Still persistent although frame-local, and why: the GI main target, SDF-reflection and AO targets and the velocity buffer are written and read across several sub-graphs with their own executors, imperative passes and descriptor sets bound at creation (a transient only aliases inside one graph's heap block); the post-material output is allocated lazily only when a material runs, which is already smaller than a transient held every frame; the final target is the externally read output.
+
+The lane's pass declares everything it touches outside its own sub-graphs. An attachment it declares must be a shared one it only reads; anything else keeps it off the lane, and the hand-over plan (`FGiLaneHandOver::Plan`) refuses the lane by name for an attachment the lane would write or that was not created shared. A graph built without the lane declares none of those phases' accesses, because a declared access a skipped pass never performs would leave the graph believing a state the image is not in. A change to the lane switches rebuilds the graph (`GiAsyncBuilt`, `AvoidAluBuilt`).
+
+`FGiAsyncGather::Wanted` decides once per frame, before the fork, whether the gather runs on the lane: the async option, the gather cvar, a graph built with the lane, a real second queue that takes the hand-off (not D3D11), the primary view, a frame that runs a gather at all, and ready resources. Anything else keeps the graphics-queue path. The screen traces read last frame's HDR (`GiPrevHdr`) on either queue: `PrepareGiPrevHdr` decides it before the lane is, the capture phase runs after the composite of every GI frame, and only a reset or a resize turns the screen leg off for a frame. This frame's lit HDR holds direct light only under DDGI, which made shadowed hits near black and flipped the source whenever the lane was refused.
+
+`RtLocalShadow` and `MegaLights` are marked ALU-heavy under `r.AsyncCompute.AvoidAluOverlap`, so the lane joins before them.
+
+## Debugging a graph
+
+- The log names how many passes each graph culled when culling is on.
+- `r.RDG.Validate` (default 1 in builds that carry asserts, 0 otherwise; debug only) validates every compiled graph and logs each distinct problem once, naming the pass: a read before any write, a transient written and never read, an unused transient, a state change with no barrier, a pass holding one resource in two states, aliased transients whose lifetimes overlap, and an access outside a resource's lifetime. It never changes how the graph runs. `r.RDG.PassScopes` names each pass as a span in captures. [GPU debugging](/docs/rendering/gpu-debugging/) shows how to read them.
+- `JoinStage` of the GI lane is reported by `GiAsyncJoinStage`, which maps the graph's join order back to stage names (GTAO, ray-traced sun, MegaLights, lighting) for the async smokes.
+- The tests build the same declarations as the frame through `FFramePhaseSchedule::Add`, so a barrier or join regression shows up on the CPU without a device.
+
+## Related
+
+- [Renderer architecture](/docs/rendering/renderer-architecture/)
+- [RHI](/docs/rendering/rhi/)
+- [Extend the renderer](/docs/rendering/extending-the-renderer/)

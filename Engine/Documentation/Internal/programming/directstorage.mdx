@@ -1,0 +1,94 @@
+---
+title: DirectStorage and the file read backend
+sidebarTitle: DirectStorage
+description: How StreamingIOQueue hands a span to a read backend, how DirectStorage and the D3D12 GPU loader sit on it, and how they are tested.
+order: 14
+sources:
+  - Engine/ThirdParty/DirectStorage/README.md
+  - Engine/ThirdParty/DirectStorage/DirectStorage.Build.cs
+  - Engine/Modules/Filesystem/Include/FileReadBackend.h
+  - Engine/Modules/Filesystem/Include/StreamingIOQueue.h
+  - Engine/Modules/Filesystem/Source/StreamingIOQueue.cpp
+  - Engine/Modules/Filesystem/Include/DirectStorageReadBackend.h
+  - Engine/Modules/Filesystem/Source/DirectStorageReadBackend.cpp
+  - Engine/Modules/Filesystem/Include/ReadAhead.h
+  - Engine/Modules/Filesystem/Source/ReadAhead.cpp
+  - Engine/Modules/AssetSystem/Source/MeshStreamingManager.cpp
+  - Engine/Modules/Audio/Source/FMaudioFileStream.cpp
+  - Engine/Modules/Platform/Include/PlatformDirectStorage.h
+  - Engine/Modules/Platform/Source/Windows/WindowsDirectStorage.cpp
+  - Engine/Modules/Platform/Source/Posix/PosixDirectStorage.cpp
+  - Engine/Modules/RHI/Include/AsyncGpuLoader.h
+  - Engine/Modules/D3D12RHI/Source/D3D12AsyncGpuLoader.h
+  - Engine/Modules/D3D12RHI/Source/D3D12AsyncGpuLoader.cpp
+  - Engine/Modules/Filesystem/Source/IoStoreReader.cpp
+  - Tools/MowoBuildTool/src/MowoBuildTool.Core/ThirdParty/ThirdPartyCatalog.cs
+verifiedAt: 53c5970e69
+---
+
+Every streamed read in the engine (asset loads, texture and mesh streaming, level preloads, `RequestAsyncLoad`) goes through `StreamingIOQueue`. The queue owns priorities, coalescing, cancellation and delivery; where the bytes of one span of one VFS file are read is a seam, `IFileReadBackend`. `StreamingIOQueue::Reprioritize(token, priority)` moves every waiting request and every finished read still waiting for its callback that carries a cancel token to another priority (a read already on a worker keeps its slot), which is how a loading screen pulls a level's assets ahead of the prefetch that queued them first. `CompletionBacklog()` counts reads that landed and wait for a completion worker: a backlog there with an empty read queue means decoding, not the disk, is what streaming waits on, and the engine trace samples it as `Queue.Decompress`.
+
+## The seam
+
+`FFileReadSpan` (path, begin, end, priority) goes in; `FFileReadResult` (bytes, bytes read, file size, whether a read reached storage) comes out through a completion the backend calls exactly once, on any thread. A backend that cannot serve a span returns false without calling it, and the queue tries the next path.
+
+Order for each coalesced group of requests in `StreamingIOQueue::WorkerLoop`:
+
+1. The installed backend (`SetReadBackend`), if any.
+2. The platform async path (`FPlatformAsyncIO`: IOCP, io_uring) for plain slices and stored archive entries.
+3. `FVfsFileReadBackend`, the VFS positioned read on the IO worker. It is the former `ReadGroup` body unchanged, so with no backend installed behaviour is identical (`file-read-backend-test`).
+
+## DirectStorage
+
+`FDirectStorageReadBackend` (Filesystem) is installed by `Engine::Initialize` after the queue starts, unless `--no-async-io`. It serves spans the platform async path would serve whole: `VFS::ResolvePhysicalStored` must give a plain slice (no decoder), at most 32 MiB, within the file. Block-compressed, encrypted or verified archive entries have a decoder and are declined. `io.DirectStorage` (default on) is read per span, so `0` hands everything back to the other paths with no restart.
+
+`IOPriority` maps to DirectStorage queue priority: Critical to Realtime, High to High, Normal to Normal, Low and Background to Low. A failed DirectStorage request is read again through the VFS before the callback runs (`Fallbacks()`), so the asset loader's `FAssetLoadHandle` fails only when the ordinary read does. The queue repeats that guarantee for any backend: when a backend completes a span with fewer bytes than the file holds for it, the queue reads the span again through the VFS (`BackendRetries()`), so a faulty backend costs time, never a load.
+
+The DLL work is behind `IPlatformDirectStorage` (`Platform/PlatformDirectStorage.h`): `WindowsDirectStorage.cpp` loads `dstorage.dll` next to the executable at run time (the module links nothing, so a missing DLL only makes `FPlatformDirectStorage::IsAvailable()` false), and `PosixDirectStorage.cpp` is the null implementation. DirectStorage fixes priority and compression format at queue creation, so queues are created lazily per priority, destination kind (memory or GPU) and compression. Each request is followed by a status entry and an event signal; the waiting thread polls the status array, and a failing request retires its queue because DirectStorage reports an earlier failure on later status entries of the same queue.
+
+## Apple: Metal IO
+
+`AppleDirectStorage.mm` implements `IPlatformDirectStorage` on `MTLIOCommandQueue` (one queue per priority; `Create` takes an `MTLDevice` or null for the default device), and `PosixDirectStorage.cpp` is excluded on Apple. Memory and buffer reads work; textures decline (no row pitch in the request) and every compression other than None reports unsupported, so the backend declines archive entries that need a decoder. `MetalAsyncGpuLoader` fills the `CreateAsyncGpuLoader` slot with metal-cpp, including `loadTexture` with a 256-byte row pitch.
+
+## GPU destinations
+
+`AsyncGpuLoader` (`RHI/AsyncGpuLoader.h`, factory slot `CreateAsyncGpuLoader`) loads a native file range into a `VertexBuffer` or an `Image2D`; only D3D12 fills the slot, through `D3D12AsyncGpuLoader`, and `SupportsDirectStorage` is `FPlatformDirectStorage::IsAvailable()` there. DirectStorage writes the destination in the COMMON state. Fresh vertex buffers and images are COMMON in the engine's state trackers, so no barrier is needed afterwards. A texture source is laid out as D3D12 copyable footprints (row pitch a multiple of 256). Compressed sources are one GDeflate or zstd stream per request. The loader is polled (`IsComplete`) and owns no thread. The stock texture and mesh streamers still upload through the CPU: a CPU-side read lands first, then the upload.
+
+## Which streamers use it
+
+Everything that submits to the queue is already a consumer, with its own state machine, cancel token and fall back to the ordinary load when a read fails:
+
+| Streamer | How it reads | Notes |
+|---|---|---|
+| Texture (`FTextureStreamer::StreamToAsync`) | one `IORequest` per mip range, priority from the caller, `pendingCancel` token, completion pushed to `m_completed` and applied on the next tick | a failed read leaves the level where it was |
+| World partition cell (`StreamingManager::DispatchLoad` through `RuntimeAssetManager::LoadAssetAsync`) | the primary load file is read by the queue and parsed on the completion pool | a failed or empty read falls back to the asset's own `Load` |
+| Asset, model and scene preloads | `Submit` / `SubmitBatch` | unchanged |
+| Mesh level restore (`FMeshStreamingManager`) | read-ahead, below | a level that misses the per-update restore cap is requested early |
+| Audio stream chunks (`FMaudioFileStream`) | read-ahead, below | the next chunk is requested when the current one is filled |
+
+Two consumers could not wait for a pool-thread completion, because they run on one thread and need the bytes inside a tick. `FReadAhead` (`Filesystem/ReadAhead.h`) is the seam: `Request` or `RequestBatch` returns handles immediately, the completion fills the handle's slot in a table under a mutex, and the streamer `Take`s the bytes when it gets to the slot. A slot that is still pending, failed, cancelled, or never issued (no running queue, `io.ReadAhead 0`, over the byte budget) simply means the streamer does the read it always did, so the bytes are the same either way. The budget is charged at request time and returned at `Take`, `Cancel` or failure; a completion that arrives for a freed slot is discarded. The object holds its state in a `shared_ptr`, so completions that outlive it are safe.
+
+- Mesh: a level the view wants that does not fit this update's `SetMaxRestoreBytesPerUpdate` cap has both spans requested as one batch (`PrefetchLevel`, non-package levels only: a package span needs the chunk decoder). The restore loop takes them on a later update. Any prefetch no update asked for in the current tick is cancelled, and `Unregister` cancels its meshes' prefetches. Counters: `prefetchIssued`, `prefetchHits`, `prefetchCancelled` in `FMeshStreamingManager::Stats`.
+- Audio: `FMaudioFileStream::ReadPayload` requests chunk N+1 at High priority after filling chunk N; a seek away from the sequence cancels it. `GetReadAheadHits()` counts chunks served from the read-ahead; `GetDiskReads()` still counts every chunk fill, so existing assertions on it hold.
+
+`FIoStoreReader::ReadChunk` is the pak/IoStore consumer. A range that touches two or more uncached blocks asks the installed read backend for all of their stored bytes at once (`PrefetchStored`: the container's `.mucas` as a native path, one span per block, High priority), waits for the batch, and decodes each block from the bytes it got; a declined, short or failed block is read with the positioned read as before, and a backend that never answers is given up on after 30 s. It deliberately does not use `StreamingIOQueue::Submit`: a VFS read of an IoStore path runs on an IO worker, and a worker parked on a queued read could leave no worker to run it. The backend's own completion thread (DirectStorage's reaper) finishes the reads, so no engine worker is needed. `GetBatchedBlocks()` counts the blocks served this way. MPF archives need nothing: their stored entries already resolve to a native span the queue hands to the backend.
+
+Not read through the queue at all, and why:
+
+- Shader archive (`Shaders.mpf`) and the pipeline-state record file: the archive is a memory mapping whose pages fault in on use, and the record file is a few kilobytes of `.mbd` parsed once at start, so there is nothing for a read queue to batch.
+
+## Vendoring
+
+`Engine/ThirdParty/DirectStorage` holds the 1.4.0 NuGet package's headers and the two x64 DLLs under `Engine/ThirdParty/DirectStorage/Bin/Win64`; the package hash is in its `README.md` and the DLL hash in `ThirdPartyCatalog.cs`. Platform depends on the module for `dstorage.h` only, and the module stages the DLLs next to executables, except for a target with `bStaticThirdParty` (Mowo Engine Setup), which ships as one executable and reads through the ordinary file path.
+
+## Tests and the bench
+
+- `file-read-backend-test` (CoreTests): the built-in backend, an installed backend serving on the IO worker, on another thread, and declining.
+- `directstorage-read-test` (CoreTests): platform-level reads at every priority, status-slot reuse, a read past the end of the file, zstd and GDeflate decompression, then the backend through the queue with the cvar flipped. Skips where DirectStorage is unavailable.
+- `read-ahead-test` (CoreTests): a fake backend that completes spans out of order on other threads, fails a share of them with a short read and holds them on demand. Covers batch handles landing in their own slots, the VFS re-read of a failed span with identical bytes, a read the queue cannot serve at all (Failed, budget returned), a pending slot not blocking, cancellation of half a batch before completion, the byte budget, `io.ReadAhead 0`, a span past the end of the file, and destroying the object with reads in flight.
+- `directstorage-gpu-test` (RendererTests, D3D12): bytes written into a buffer and an image through the loader compared after a readback, including a zstd source.
+- `directstorage-load-bench` (CoreTests): a generated asset set loaded through the queue with and without the backend in alternating rounds, plus a zstd comparison against read-then-CPU-decode. Bytes must match in every build; the speed gate (not under half the queue's rate) runs only in dev and release. The rates go to the trend store as `directstorage-load-bench`. The files are fresh on disk, so these are first-touch loads: a machine that has not dropped its file cache serves them from memory under either backend.
+- `iostore-batched-read-test` (CoreTests): a container written by `FIoStoreWriter`, read through a backend that takes only `.mucas` spans and completes them on its own threads out of order. Whole chunk and range reads return the source bytes and arrive as one batch; with two IO workers and twelve pak files queued at once every read finishes, which would hang if the reader waited on the queue.
+- `streamer-read-ahead-bench` (CoreTests): the audio chunk pattern and the mesh level-batch pattern against a cold file in three modes (read when needed, read-ahead on the platform async path, read-ahead through DirectStorage). Bytes must match in every mode; the numbers are in the Site guide and go to the trend store as `streamer-read-ahead-bench`. Skips where DirectStorage is unavailable.
+- Measured in the dev configuration (2026-11-30, NVMe, files fresh on disk): `directstorage-load-bench` loaded 192 files (574 MiB) at 2382 MiB/s through the queue and 2446 MiB/s through DirectStorage (x1.03), and 96 zstd files (144 MiB decoded) at 776 MiB/s read plus CPU zstd against 1074 MiB/s through DirectStorage (x1.38). `streamer-read-ahead-bench`: audio 318 ms (151 MiB/s) when read on demand, 215 ms (223 MiB/s) with read-ahead on the async backend, 237 ms (202 MiB/s) through DirectStorage; mesh levels 208 ms (217 MiB/s), 105 ms (430 MiB/s) and 108 ms (415 MiB/s). Read-ahead roughly halves the mesh level time; DirectStorage matches the async backend on this drive rather than beating it.
+- Audio and mesh rows: `PhysicsAudioTests.cpp` (the stream cooked in 16 KB chunks, read with and without `io.ReadAhead`, identical payload, same disk request count, hits for a sequential read, a seek) and the file-backed section of the mesh streaming row in `RenderTests.cpp` (a level over the restore cap is prefetched, restored from the prefetch with the right bytes on the GPU, and cancelled when its mesh is unregistered).

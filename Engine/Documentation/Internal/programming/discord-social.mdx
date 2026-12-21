@@ -1,0 +1,58 @@
+---
+title: Discord Social internals
+description: "How the Discord Social SDK sits behind the social interfaces, where the engine-side logic lives and what the discord-social-test row covers."
+order: 11
+sources:
+  - Engine/Features/DiscordPlatform/Source/DiscordInit.cpp
+  - Engine/Modules/Networking/Include/SocialService.h
+  - Engine/Modules/Networking/Include/SocialSupport.h
+  - Engine/Modules/Networking/Source/SocialSupport.cpp
+  - Engine/Features/DiscordPlatform/Source/DiscordSocial.h
+  - Engine/Features/DiscordPlatform/Source/DiscordSocial.cpp
+  - Engine/Features/DiscordPlatform/Source/DiscordOnlineService.cpp
+verifiedAt: 110ab6c8ad
+---
+
+The user-facing side is the published [Discord Social](/docs/multiplayer/discord-social/) guide; this page is the layering and the tests. Nothing here has run against a live Discord.
+
+## Layers
+
+| Layer | Where | Knows the SDK |
+|---|---|---|
+| Interfaces and value types | `Networking/SocialService.h`: `ISocialVoiceCalls`, `ISocialLobbies`, `ISocialAccounts`, `ISocialRelationships`, `FSocialActivity` | no |
+| Engine-side logic | `Networking/SocialSupport.h`: `FSocialTokenVault`, `FSocialAuthFlow`, `FSocialVoicePolicy`, `FSocialJoinSecret`, `FSocialLobbyRoster` | no |
+| Script surface | `MPlatformSubsystem` (`…Discord…` functions) | no |
+| SDK adapter | `DiscordPlatform` Feature: `FDiscordSocial` implements the four interfaces over `discordpp::Client` | yes |
+
+`IOnlineService` returns the interfaces from `GetSocialVoice`, `GetSocialLobbies`, `GetSocialAccounts` and `GetSocialRelationships` (null by default) and takes a rich `SetActivity`. Every default is a safe no-op so a platform implements only what it has. The service is looked up by the name `"Discord"`.
+
+## Where the decisions are
+
+The decisions live engine-side so a fake can exercise them:
+
+- `FSocialAuthFlow` is a small state machine over `ISocialAccounts` primitives (`UseToken`, `RefreshToken`, `AuthorizeInteractive`, `AuthorizeProvisional`, `Connect`). It reads the vault, refuses a token whose scopes do not cover the request, refreshes inside a margin (a day), falls back to a prompt when the refresh is refused, and ignores an answer that arrives after `SignOut` or a newer `Begin` (a generation counter). The SDK reaching Ready is `NotifyReady`.
+- `FSocialTokenVault` serialises one token set per application id into the platform credential store (`FPlatformCredentialStore`, 2 KB cap) and refuses a field with a newline. Provisional tokens are never stored.
+- `FSocialVoicePolicy` clamps options to the SDK's ranges (input 0 to 1, output and per-person 0 to 2, where 1 is the default level; the adapter scales by 100), resolves a saved device against the current list with a fallback to the default, and turns a call state into `FOnlineVoiceSettings::InCall`, which `FVoiceChatSystem` reads to keep the in-game microphone off.
+- `FSocialJoinSecret` tells a Steam host id (digits) from a `lobby:` secret so one Discord join callback serves both the Steam join path and the lobby path.
+- `FSocialLobbyRoster` holds the owner election (lowest member id when the owner left) and the joinable and capacity gate.
+
+## SDK facts the adapter works around
+
+- A lobby is created or joined by a secret only; there is no search and no owner. The owner is a `mowo.host` key in the lobby metadata. Editing metadata means calling `CreateOrJoinLobbyWithMetadata` again with the whole map, so only the owner does it and a joiner uses plain `CreateOrJoinLobby` so it cannot overwrite the map.
+- A closed or full lobby cannot be refused by Discord; the joiner checks the `mowo.joinable` and `mowo.max` keys after the join and leaves.
+- **Launch command.** `FPlatformInitParams::registerLaunchCommand` is true only for the game host. `FDiscordPlatform::Init` registers the executable as the launch command only then, so Discord can start the game for a Join while it is closed; any other host logs at INFO that the game build owns it. The editor used to register itself and a friend's Join opened an editor with no project. On macOS the SDK cannot write `~/Library/Application Support/discord/games/<id>.json`, so the registration fails and Join works only while the game runs.
+- The activity has one join secret. A lobby invite and a Steam host advertisement share it; the last one published wins.
+- `Call` objects are fetched by lobby id each time instead of being stored.
+- Mute and deafen use the client-wide `SetSelfMuteAll` and `SetSelfDeafAll`.
+- Nothing destroys `FDiscordSocial` while the client lives: the service shuts the client down first, and `FDiscordPlatform::Shutdown` drops the observers.
+
+## Rows
+
+`discord-social-test` (CoreTests, `[core][online]`) drives all of the engine side with fakes and an in-memory secret store: token round trips and scoping, every branch of the sign-in flow including a late answer after sign-out, option clamping and device fallback, join secrets, owner election, and `MPlatformSubsystem` over a fake `"Discord"` service (calls, devices, channels, relationships, activity, and every call declining with no platform). The in-game microphone rule has rows in `voice-test` (NetTests). Run:
+
+```bash
+./mbt.cmd build -t CoreTests -c debug
+./mbt.cmd test --filter discord-social-test --no-build
+```
+
+No row opens a socket or calls Discord. A live check needs two real accounts and an application id.

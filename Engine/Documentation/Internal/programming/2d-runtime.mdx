@@ -1,0 +1,70 @@
+---
+title: 2D runtime internals
+description: Why 2D physics is Jolt locked to a plane, how tile layers chunk and cache, the 2D scene systems and tick order, and how the Sprites2D editor module is split.
+order: 20
+sources:
+  - Engine/Features/Sprites2D/Sprites2D.mfeature
+  - Engine/Features/Sprites2D/Sprites2D.Build.cs
+  - Engine/Features/Sprites2DEditor/Sprites2DEditor.Build.cs
+  - Engine/Features/Sprites2D/Source/SpriteRenderProvider.cpp
+  - Engine/Features/Sprites2D/Source/SpriteBatch.cpp
+  - Engine/Features/Sprites2D/Source/TilemapAsset.cpp
+  - Engine/Features/Sprites2D/Source/Sprites2DModule.cpp
+  - Engine/Features/Sprites2D/Source/Collider2DSystem.cpp
+  - Engine/Features/Sprites2D/Source/Presentation2D.cpp
+  - Engine/Features/Sprites2D/Source/TilePainter.cpp
+  - Engine/Features/Sprites2DEditor/Source/Sprites2DViewportModes.cpp
+  - Engine/Modules/Physics/Source/PhysicsWorld.cpp
+  - Engine/Modules/Physics/Source/RigidBodyConstraints.cpp
+  - Engine/Modules/ECS/Include/SceneSystemRegistry.h
+  - Engine/Modules/EditorFramework/Include/EditorViewportMode.h
+verifiedAt: d6595b8426
+---
+
+The 2D runtime is the Sprites2D Feature. It adds no code to the renderer, the physics module or the hosts. This page records the decisions that are not obvious from the code.
+
+## 2D physics: Jolt locked to a plane
+
+The choice was a small dedicated 2D solver or the existing Jolt world constrained to a plane. Jolt won:
+
+- A body with `lockToPlane` is created with only X and Y translation and Z rotation allowed (`PhysicsWorld.cpp`, `RigidBodyConstraints.cpp`). Jolt then solves it exactly like a 3D body, so contact, friction, sleeping, CCD, kinematic movers, sensors, collision layers and the query API all work with no second code path.
+- A dedicated solver would need its own broadphase, contact listener, layers, debug draw, networking snapshot and query surface, and every 3D gameplay system (character movement, ladders, footsteps, force fields) would need a 2D twin. A plane-locked 2D character is already plane-locked and moves on this world.
+- The cost is one thickness along Z. Every 2D collider carries a `depth` (default 1) and tilemap boxes use `collisionDepth`. Bodies on the plane must overlap in Z to touch, which is why both default to a thick slab.
+
+`Collider2D` is authoring data. `FCollider2DSystem` mirrors it into a regular `ColliderComponent` (box, sphere, capsule, or a convex hull of the polygon extruded through the depth) and locks a `RigidBodyComponent` on the same entity. It mirrors from `Ensure` (so the collider exists before the first step), and again from its tick when the component's hash changes. It only runs while the game plays, never in the editor world, so the 3D collider is not written into the authored scene. A polygon is convexified (monotone chain) because a Jolt convex hull is the only extruded shape the collider component takes from raw points; a concave outline needs several `Collider2D` entities.
+
+`ColliderComponent::meshVertices` is released by the physics system once a hull is cooked. The mirror therefore re-applies only when the hash changes, never because the vertices are gone. If a body is rebuilt (a streamed world) the hull is rebuilt from the `Collider2D` on the next hash change, so a change of the polygon is the supported way to force it.
+
+## Tile layers: chunks and keys
+
+`TilemapAsset` keeps a revision per 16 by 16 chunk per layer, plus a structure revision that every resize, layer edit, load and tileset or cell-size change bumps. `GetChunkRevision` is their sum. `SetCell` bumps only its own chunk and is a no-op when the cell already holds the value. A direct write through `EditLayers()` bumps the structure revision once at the call, so a caller that keeps the reference and writes cells later must call `EditLayers()` again, or use `SetCell`.
+
+`SpriteRenderProvider` keeps one mesh slot per chunk, keyed by `(entity, layer) << 20 | chunkIndex`. A slot's content key mixes the chunk revision, the tileset revision and animation signature, the tint and the layer index. Chunks with no tiles have no slot. Chunks submit as static meshes with the layer's sorting offset, so the renderer's own frustum culling removes the chunks that are off screen. Animated tiles rebuild every chunk that has tiles whenever any tile of the sheet changes picture; a per-chunk animated-tile test would reduce that and is the next step if a large animated map shows up in a profile.
+
+## Scene systems and ticks
+
+All are registered through `FModularSceneSystem`, none as a base (edit-mode) system except the flipbook one:
+
+| System | Tick | Notes |
+|---|---|---|
+| `Collider2DSystem` | 15 | before the tilemap collision system (18) |
+| `TilemapCollisionSystem` | 18 | existing |
+| `SpriteFollowerSystem` | 21 | before the flipbook system (22), which applies the state the follower sets |
+| `FlipbookSystem` | 22 | existing |
+| `Camera2DSystem` | 24 | camera follow, then parallax, so parallax reads the camera's new position |
+
+Follow, follower and parallax read positions through `FPresentation2D::PositionOf`: the local position until `TransformSystem` has rebuilt the world matrix once (`worldVersion` 0), then the world position. That avoids a one-frame jump to the origin on a world that has not been through a transform pass. The target is resolved from the ECS only (`Camera2DTargetComponent`, else the first `CharacterMovementComponent`) because a world system cannot see the Scene's tags or names.
+
+A follower may also be an actor (the 2D Platformer's hero sprite is one, so gameplay can find and blink it). The actor-root sync then adopts the position the follower wrote instead of pushing the root's placement back, and a scale write on the actor keeps that position. `SpriteFollowerComponent::overrideState`, when it is set, wins over every movement state in `FPresentation2D::ChooseState`; clearing it hands the sprite back to movement. `AActor::SetActorHiddenInGame` cannot name the 2D components, so the module registers a hook with `FActorRenderVisibility::AddHook` that switches the `enabled` flag of the sprite, flipbook and tilemap components of the entity.
+
+## Editor module and where the logic lives
+
+`Sprites2DEditor` is an Editor-type module of the Feature (the Replay pattern), so it loads only in the editor. It registers dock panels, two viewport modes, asset browser actions and New entries through the framework registries and contains no logic worth testing. Slicing (`FSpriteSheetSlicer`), brushes, flood fill and history (`FTilePainter`, `FTileEditHistory`), the paint session (`FTilePaletteSession`), picking (`FTilemapPicking`) and the sprite editor's model (`FSpriteEditorModel`) are in the runtime module and covered by the `sprites2d-*` rows in RuntimeTests, which link the runtime module only.
+
+Feature viewport modes get a pointer ray, the selection and `EditComponent` for one undoable component edit. Outside PIE they also get `Transactions`, an `IEditorSceneTransactions` for an edit that spans several entities. Tile Palette edits an asset rather than the scene, so it keeps its own history and writes the `.tilemap` on Save. Move 2D moves transforms live during a drag, restores the start positions on release and applies the final position through one `EditComponent` call per entity, so a drag is one undo step.
+
+## Not covered
+
+- Tile thumbnails in the palette and a sprite preview with frame rectangles need a Miri image widget bound to a decoded texture, which the Feature editor surface does not expose.
+- Hex and isometric grids, tile rotation beyond flips, and a rotated tilemap for painting and collision.
+- Sprite shadows and a dedicated normal-map path for lit sprites.

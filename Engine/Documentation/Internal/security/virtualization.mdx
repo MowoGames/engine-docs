@@ -1,0 +1,59 @@
+---
+title: Selective virtualization and the polymorphic VM
+description: How mowo-virtualize compiles a tagged function to VM bytecode, what it refuses, the bytecode contract and how a build's seed reshapes the interpreter.
+verifiedAt: 43736aa7c3
+sources:
+  - Engine/Modules/MowoProtection/Include/vm.h
+  - Engine/Modules/MowoProtection/Include/seed.h
+  - Engine/Modules/MowoProtection/Source/vm.cpp
+  - Engine/Modules/MowoProtection/Source/vmcore.inl
+  - Engine/Modules/MowoProtection/Source/vmvariants.cpp
+  - Engine/Modules/MowoProtection/Source/buildid.cpp
+  - Tools/MowoProtectionPasses/Source/vm/VirtualizePass.cpp
+  - Tools/MowoProtectionPasses/Source/Plugin.cpp
+---
+
+`MOWO_VIRTUALIZE` (from `<mowo/protection.h>`) tags a function whose logic should not appear in the native disassembly. The `mowo-virtualize` pass compiles its body to bytecode for the interpreter in `MowoProtection` and replaces the body with one call, `mowo_vm_run64(code, length, args, argc, table, tableCount)`. Without the plugin the tag is an inert attribute.
+
+## Where the pass runs
+
+`Plugin.cpp` runs it at pipeline start, straight after annotation lowering, so it sees clang's unoptimized IR (allocas, few phis) at every optimization level; the optimizer then works on the tiny remaining body. It also works on optimized IR (phis, switches, GEP chains) when invoked as `opt -passes=mowo-virtualize`.
+
+## The subset
+
+Compiled: i1/i8/i16/i32/i64, 64-bit pointers, float and double, held as 64-bit VM slots; integer and float arithmetic, bit ops, compares (integer at every width - i8/i16 operands are held zero-extended, and a signed predicate sign-extends them first - pointer, ordered and unordered float), select, freeze, fneg; the casts between those types and int/float conversions; static allocas (VM frame memory, addressed by real host address); load and store of any slot type through any pointer; GEP lowered to 64-bit address arithmetic; `br`, `switch`, `ret`, `unreachable`.
+
+- **Phi nodes** become register moves on each incoming edge. Every incoming value is pushed before any phi slot is stored, which is the parallel copy a swap such as Euclid's `(a, b) = (b, a % b)` needs. A conditional edge with moves jumps to an out-of-line stub that performs them.
+- **Calls** go through the call table. Each call site gets an internal thunk `i64 thunk(const i64* argv)` that rebuilds the real call (callee, calling convention, parameter attributes) from the VM's slots; constants a callee demands as immediates (`immarg`) are baked into the thunk. Direct, indirect and intrinsic calls all work. Globals and function addresses reach the VM as table entries (`OpTableAddr`), relocated by the loader.
+- **Ignored:** `llvm.lifetime.*`, `llvm.dbg.*`, `llvm.assume` and similar markers.
+
+Refused with a `warning: [mowo] <fn>: virtualization not applied - <reason> (left unprotected)` (and a line in `MOWO_PROTECT_REPORT`), leaving the function native: vectors and aggregates, varargs, `invoke`/landing pads, inline asm, atomics, dynamic or over-aligned allocas, `indirectbr`/`blockaddress`, `musttail`, operand bundles, intrinsics that observe the calling frame (`va_*`, `frameaddress`, `stacksave`, ...), i8/i16 arithmetic, non-64-bit pointers, more than 1024 values or 16 KiB of frame. A refusal is never silent.
+
+Memory model: frame allocas live in the interpreter's 16 KiB frame (`OpFrameAddr` pushes the host address); everything else is the host's memory. The interpreter cannot verify host pointers: only a null address fails closed, any other bad address faults exactly as the native access would.
+
+## The contract (`mowo/vm.h`)
+
+The interpreter is also the bytecode verifier: unknown opcodes, truncated operands, stack under- or overflow, bad indices, a missing `RET` and a step budget of 20 million all fail closed (`ok = false`, result 0). Added for the compiler: `OpArg64`, `OpPop`, `OpFrameAddr`, `OpLoadHost`, `OpStoreHost`, `OpCallThunk`, `OpTableAddr`, `OpSext32`, the 64-bit int/float conversions, and a full-width `OpSelect`. `Run`/`mowo_vm_run` (i32 arguments, `OpCall`) are unchanged for hand-written programs and for bytecode from a pre-polymorphic plugin; the compiler emits against `Run64`/`mowo_vm_run64`.
+
+## The polymorphic VM
+
+`BuildPlan(seed)` is a `constexpr` function: both the interpreter and the pass evaluate it at compile time from `MOWO_PROTECTION_SEED` (`kCompiledPlan`), so no table is stored anywhere to diff and nothing can drift between them. A `Plan` holds:
+
+| Part | What varies per build |
+|---|---|
+| `encode` / `decode` | a full 256-entry opcode permutation |
+| `slot` | the interpreter's internal handler numbering, a second independent shuffle; the dispatch `switch` is written over slot values (`MOWO_VM_SLOT`), so its case constants and jump-table layout differ |
+| `variant`, `ipKey` | dispatcher variance: 0 plain, 1 XOR the byte with `ipKey[position & 15]`, 2 add it. The same opcode has different bytes at different offsets of one program; jump targets are absolute offsets, so position keying survives control flow. `RunCore<Variant>` is a template, so the compiled interpreter contains only the decode step its build drew |
+| `buildId` | FNV-1a digest of all of the above |
+
+`Run64` uses the compiled plan. `RunWithPlan` (in `vmvariants.cpp`, linked only by tests) runs a program under any plan, which is how the tests sweep seeds. The seed is 64 bits (`mowo/seed.h`, derived from `Protection.yaml`), so a build draws one of 2^64 plans rather than one of 256. `Run`/`mowo_vm_run` decode with `BuildLegacyPlan` of the seed's low byte, the one-byte seed the vendored linux-x64 / osx-arm64 plugins were built with; `EncodeOpcode` is that legacy encoding.
+
+### Build id and leak tracing
+
+`mowo::vm::BuildId()` is the plan's digest. `mowoprotect watermark <bin> --set <text> --build-id` stamps `mowo-build:<16 hex>;<text>` into the watermark slot (`mowo::binary::BuildWatermark`; 68 bytes remain for the text). `mowo::runtime::WatermarkBuildId` reads it back and `WatermarkMatchesBuild` is false when the stamped id is not the id of the VM compiled into the binary. A leaked binary therefore names the customer and the VM variant it carried.
+
+## Tests
+
+- `mowoprotection/vm/polymorphic-plans-are-permutations-and-differ`, `…/every-seed-runs-the-same-program-to-the-same-answer`, `…/compiled-entry-matches-the-compiled-plan`, `…/build-id-rides-the-watermark-slot` (`VmPolymorphismTests.cpp`): every one-byte seed plus 256 seeds spread over the 64-bit range, a check that the high half moves the plan, the legacy encoding of seed 0xA5 pinned byte for byte, hand-assembled programs (arithmetic, a loop, host memory, frame, thunk call, `OpSext32`).
+- `mowoprotection/vm/compiled-corpus-matches-native` (`VmCompilerTests.cpp`, `llvm`, skips without the plugin): 19 tagged functions compiled natively and through the plugin at `-O0` and `-O2` must print identical results; 18 must be reported virtualized and the variadic one refused.
+- The pre-existing interpreter and fuzz rows keep running the legacy entry.

@@ -1,0 +1,93 @@
+---
+title: Metal backend gaps
+sidebarTitle: Metal backend
+description: What MetalRHI lacks relative to the D3D12 and Vulkan backends, why each gap is open, and the pieces written without a Mac that still need a first run there.
+order: 4
+sources:
+  - Engine/Modules/MetalRHI/Source/MetalContext.cpp
+  - Engine/Shaders/Private/PostProcess/GTAO.hlsl
+  - Engine/Modules/SceneRenderer/Source/SceneRendererSurfaceCache.cpp
+  - Engine/Modules/MetalRHI/Source/MetalFrameGen.cpp
+  - Engine/Modules/MetalRHI/Source/MetalPipeline.cpp
+  - Engine/Modules/RHI/Include/MetalShaderConverterAbi.h
+  - Tools/MowoBuildTool/src/MowoBuildTool.Core/Shaders/MetalCompiler.cs
+  - Tools/MowoBuildTool/src/MowoBuildTool.Core/Shaders/MscRootSignature.cs
+  - Engine/Modules/MetalRHI/Source/MetalRenderCommandBuffer.cpp
+  - Engine/Modules/MetalRHI/Source/MetalGpuTimers.cpp
+  - Engine/Modules/MetalRHI/Source/MetalIndirectCountDraw.cpp
+  - Engine/Modules/MetalRHI/Source/MetalBindlessGate.cpp
+  - Engine/Modules/MetalRHI/Source/MetalBinaryArchive.cpp
+  - Engine/Modules/MetalRHI/Source/MetalMTL4.h
+  - Tools/MowoBuildTool/src/MowoBuildTool.Core/Shaders/MetalCompiler.cs
+verifiedAt: 760a177caf
+---
+
+MetalRHI is the only backend on macOS (Apple silicon). This page records, per feature the other backends have, where Metal stands. The capability bits live in `MetalContext.cpp` and `FRHIApiCeiling`; the factory slot matrix is pinned in `RhiRegistryTests.cpp`.
+
+## Gap analysis against D3D12 and Vulkan
+
+| Feature | D3D12 / Vulkan | Metal today | Why it is open / next |
+|---|---|---|---|
+| Mesh shaders (meshlet GBuffer) | yes | `r.Metal.MeshShaders` (default -1, auto: on when the archive carries the MSC-built mesh metallibs) | spirv-cross cannot lower mesh stages; the Metal Shader Converter argument-buffer ABI is bound for them, and `r.Metal.ShaderConverter` extends it to every stage (see Shader conversion) |
+| Ray queries / acceleration structures | yes | yes (`supportsRaytracing`), classic build encoder | no ray tracing pipeline or SBT in Metal: `FRHIApiCeiling::SupportsRayTracingPipeline` is false by design |
+| Ray tracing under MTL4 | n/a | forced off | AS builds need the MTL4 compute encoder and MTL4 descriptors |
+| GPU timers | yes | yes (`MetalGpuTimers`); a scope is timed by the encoders opened inside it, and only the newest resolved frame is kept; a frame's total starts no earlier than the previous frame's GPU end, so frames queued ahead of the GPU are not charged for each other | Apple GPUs sample only at encoder boundaries, so a scope that opens no encoder reads 0 unless `r.Metal.GpuTimers.RollUp=1` gives it the span of the scopes nested inside it |
+| Redundant-bind filter | yes | yes: pipeline, vertex-buffer and index-buffer binds are filtered per render encoder and counted in `FRhiBindStats` | Metal binds no index buffer, so the index-buffer counter only records a change of buffer within an encoder; every new encoder (each render pass) binds everything again |
+| Residency | explicit heaps / VMA | `MTLResidencySet` where the OS has it (selector probe) | none |
+| Multi-draw-indirect with count | yes | `SupportsDrawIndirectCount = false` by default; `r.Metal.IcbDrawCount=1` (with `r.Metal.IndirectCommandBuffers=1`, classic path) raises it and `DrawIndexedIndirectCount` encodes the draws into an indirect command buffer from a compute kernel | splits the render pass at every call, written without a Mac; see the Mac bring-up ledger. `DrawIndexedIndirect` and `DispatchIndirect` exist |
+| Bindless / argument buffers | yes | `r.Metal.ArgumentBuffers` defaults to 2: `SupportsBindless` is raised only on a tier 2 device after the layout check and the device self test pass (`FMetalBindlessGate`), else it stays down and the log says why | the shader-side split is in for every bindless shader (texture IDs at set 2, sampler IDs at set 3); first Mac run still owed (ROADMAP 12.7) |
+| Device loss and bounded waits | yes | a GPU timeout, page fault, revoked access or removed device is reported as a device loss, naming the faulting encoder and its debug groups from the command buffer's encoder execution status; waits on command buffers and MTL4 signals run in named, logged slices instead of an unbounded `waitUntilCompleted`, as does the wait for a pipeline still compiling when a draw binds it (so a compile stall shows in the stall log); the timed GPU idle wait every backend now has is implemented here too | none |
+| Async compute queue | yes | yes (queue + `MTLSharedEvent`) | none |
+| Async readback | yes | yes (`MetalAsyncReadback`) | none |
+| Pipeline serialization | pipeline library / cache | `MTLBinaryArchive` (`MetalBinaryArchive`) | none |
+| MTL4 command model | n/a | opt-in (`FMetalMTL4`), classic path is the default | MetalFX upscaler and interpolator still encode into classic command buffers, so MTL4 turns them off; `MTL4FX::FrameInterpolator` and the compiler overload of `newFrameInterpolator` are in the vendored headers and are the next step |
+| Shader Int64 | yes | false | no MSL long permutation emitted or verified |
+| Frame generation | FSR3 / DLSS-G | MetalFX frame interpolator | see below |
+| GTAO below full resolution | matches RTAO across the High/Epic boundary | fixed: the AO trace now starts from the centre of the depth texel it reads. At `r.AO.Divisor` 2 every pixel centre sat on a texel edge, the nearest sampler picked a side by rounding that flipped row to row, and High lost half its occlusion in stripes (0.017 against 0.037 at full resolution) | fixed together with `gi-cards-test` and `sky-street-test`, which also changed from run to run on the same build. The card relight copied the probe-trace push's `octRes` without unpacking it, and that field carries the depth atlas resolution in its high 16 bits, so every irradiance fetch the relight made indexed far past the end of the probe atlas. D3D12 and Vulkan return zero for an out-of-bounds buffer read, so there the cards silently lost their probe bounce. Metal returns whatever memory follows the buffer: a different set of negative, huge or NaN card texels each run (0 to 1048 in `gi-cards-test`), which the probe rays carried back into the field, and from there into the screen probes and the GI temporal filter. With the field unpacked, all three rows give the same numbers on every run: card mean luma 0.124 with 0 bad texels, street ratio 1.79x (before: 1.44 to 2.28x), and High normal-mapped temporal 0.117 (before: 0.53 to 0.62). Lessons for the next run-to-run difference on Metal: compare 6 or more runs, and check out-of-bounds indices before suspecting barriers or queues. Neither Metal shader validation nor safe math helped here: validation slowed the frames enough to hide the fault, and safe math changed nothing because the values were real reads, not fast-math NaNs. Separately, Metal compiles MSL with `MTL::MathModeFast`, which may remove the shaders' `isnan`/`isinf` guards; none of these three rows depended on that. | none |
+| Device identity for quality auto-tier | adapter published to `GpuPreference` | published from `MetalContext` (name, unified memory, `recommendedMaxWorkingSetSize`) | none. Before, the auto-tier saw no name and 0 MB, so every Mac resolved to Low with Global Illumination off |
+
+## MetalFX frame interpolator
+
+The vendored metal-cpp 27 headers add a content rectangle to `FrameInterpolatorBase` (`setContentWidth/Height`, `setDepthContentOffsetX/Y`, `setMotionContentOffsetX/Y`, `setOutputOffsetX/Y`) and a distortion texture (`setDistortionTextureEnabled` on the descriptor, `setDistortionTexture` and the four distortion offset/size setters on the interpolator).
+
+- **Content rectangle: taken.** Dynamic resolution renders into a subrect of allocation-size depth and motion images. The interpolator used to need exact-size copies, so every frame blitted both. With the setters present, the descriptor takes the allocation size and each frame names the valid subrect, which removes both blits and the descriptor rebuild on every dynamic-res step. A runtime selector probe (`setContentWidth:` and friends) falls back to the old copies on an interpolator without them.
+- **Output offsets: not taken.** The interpolated frame always fills the whole drawable; nothing in the engine renders into a sub-region of the backbuffer.
+- **Distortion texture: not taken.** The engine has no lens-distortion pass to feed it.
+- **Tensor auxiliary planes: not taken.** The vendored MetalFX headers contain no tensor API.
+- **Output-resolution motion vectors: not taken.** No such option exists in the vendored headers; motion vectors stay at render resolution.
+
+## Binary archive and async compiles
+
+`CreatePipeline` probes the binary archive synchronously, and a hit never compiles. A miss compiles asynchronously with the archive detached from the descriptor. The AGX driver on macOS 27.2 (Apple M5) faulted in its own block copy when an async descriptor named an archive, and every editor case on TestProject crashed in the PSO prewarm. Harvesting adds the finished pipeline to the archive afterwards, which does not need the descriptor to carry it.
+
+Harvest skips render pipelines with no fragment function, such as shadow and depth-prepass pipelines. The archive accepted them and then could not serialize at all (`expecting 'fragment' stage`), so no pipeline carried over to the next launch. A failed serialize deletes the seed file, and the next launch starts from an empty archive.
+
+## Shader conversion
+
+`mbt shaders -p macos-arm64` converts with `--msl-version 30000 --msl-argument-buffers --msl-argument-buffer-tier 1`. spirv-cross numbers the tier as `MTLArgumentBuffersTier` (0 = Tier1, 1 = Tier2), so the conversion is already tier 2. The runtime compiles with `MTLLanguageVersion3_0`. Raising the MSL version buys nothing today: the vendored spirv-cross documents no MSL 4 specific output (its `--help-msl` lists no MSL 4 option, and the new language version adds types SPIR-V has no mapping for), and a higher version would only narrow the macOS releases the library compiles on. Left at 3.0 on purpose.
+
+A structured-buffer `GetDimensions()` cannot be used in a shader Metal runs. spirv-cross lowers it to a hidden `spvBufferSizeConstants` table that the binder never fills, so the size reads 0 with no error anywhere. GPU particles were dead on Metal for that reason: the emit pass saw a dead list of capacity 0 and dropped every spawn. `MslCompiler` now fails the shader when its MSL contains that table. Pass the element count in push constants or a constant buffer instead. Texture `GetDimensions()` is unaffected.
+
+### Metal Shader Converter for every stage
+
+When Apple's Metal Shader Converter is installed, `mbt shaders -p macos-arm64` converts every non-mesh stage a second way, beside the spirv-cross output, which is unchanged: DXC compiles the HLSL to DXIL with `MOWO_MSC=1` and a generated root signature, and the converter turns that into `<base>.<stage>.msc.metallib` plus `<base>.<stage>.mscmap.mbd` (sidecar `"abi": 2`, the stage, the vertex inputs and the converter's own reflection). A failed converter leg only warns and drops its own files; the build still succeeds. Mesh stages keep their `.metallib` route and also carry `"abi": 2`, so a sidecar from before that change is rejected rather than misread. The converter is not vendored (its licence is Apple's); see Shaders and cook for where it is searched, and run `mbt shaders --force` once after installing it, because a machine that built shaders without it holds nothing to rebuild from.
+
+The root signature is the ABI, not the converter's reflection: parameter 0 is the push-constant `CBV(b13)`, then each set's bounded view and sampler tables, then every unbounded range as its own trailing parameter. Graphics vertex and pixel stages also carry `ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT`, which the converter needs for stage-in; compute and mesh stages do not. A converter vertex stage reads its stage-in attribute `n` as the `n`-th DXIL input, located by the engine layout attribute at that input's location. `FMscAbi` (`MetalShaderConverterAbi.h`) holds the constants the binder and the build agree on (top-level argument buffer at index 2, draw arguments at 4, uniforms at 5, stage-in attributes from 11, 256 global sampler entries) and the 24-byte table entry with its three builders; `FBindlessSamplerClasses` is the neutral port of D3D12's sampler-entry allocation. The shaders pick their sampler entry with `MOWO_BINDLESS_SAMPLER(slot) = slot & 255u`, as under DXIL, so Metal gets one process-wide 256-entry sampler table and a bindless texture slot's low bits name its sampler. Giving every material a sampler index (dense slots) instead is an owner decision, not made here.
+
+`r.Metal.ShaderConverter` (default 0, hidden from the console reference) selects what the runtime does with the output:
+
+| Value | Behaviour |
+|---|---|
+| 0 | Ignore the `.msc.metallib` files; the spirv-cross path as before |
+| 1 | Load the converter blobs for any shader whose stages are all `abi` 2, falling back to the spirv-cross blobs for the whole shader otherwise |
+| 2 | As 1, and also report `SupportsBindless` when the device has tier 2 argument buffers |
+
+A pipeline that asks for a bindless table on a shader with no converter build that has bindless parameters logs a warning and leaves the table unbound.
+
+## Unverified on a Mac
+
+Everything below was written against the vendored headers without running on macOS. Run the listed check on an Apple-silicon Mac with macOS 26 or later.
+
+- **Metal Shader Converter for every stage** (`r.Metal.ShaderConverter`, `MetalShader.cpp`, `MetalDynamicRHI.cpp`, `MetalPipeline.cpp`, `MetalBindlessTextureTable.cpp`). Written without a Mac and not yet compiled there. Unverified: that the Metal files compile; the converter's reflection option spelling (kept in one constant in `MetalCompiler.cs`); the bind points 2, 4 and 5 and stage-in attributes from 11; which word of a table entry carries the texture, sampler or buffer value; that the vertex-input order in the sidecar matches the DXIL signature order; and residency of the table-referenced resources. Check: install the converter, `mbt shaders -p macos-arm64 --force`, run with `r.Metal.ShaderConverter 1` and compare a frame with 0, then 2 with a bindless row.
+- **MetalFX content rectangle** (`MetalFrameGen.cpp`, `MetalFrameGen.h`). Enable frame generation (`r.FrameGeneration 1`) in a game with dynamic resolution, and look for `MetalFX frame interpolation active: ... (content rect)` in the log. Check that the generated frames show no stale border or shimmer while the render scale steps. If the log shows no `(content rect)`, the OS lacks the setters and the old copy path is running; that is the expected behaviour on macOS 26.
+- Assumption to check: the interpolator treats the offsets as zero by default and reads the valid region as `contentWidth` by `contentHeight` from the top-left of the depth and motion textures.

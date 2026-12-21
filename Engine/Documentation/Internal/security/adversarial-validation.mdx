@@ -1,0 +1,208 @@
+---
+title: MowoProtection adversarial RE validation
+description: The automated metrics and manual IDA/Ghidra playbook that gate a protected release, the threshold of each check and what to do when one goes red.
+verifiedAt: 9b6d5b44df
+sources:
+  - Tools/MowoProtect/Scripts/re-metrics.ps1
+  - Tools/MowoProtect/Scripts/re-metrics.sh
+  - Engine/Modules/MowoProtection/Include/runtime.h
+  - Engine/Modules/Core/Source/ModuleIntegrity.cpp
+  - Engine/Modules/MowoGame/Source/MowoGame.cpp
+---
+
+# Adversarial RE validation
+
+The integration tests at `mbt test --target MowoProtectionIntegrationTests`
+only prove the SDK's runtime and token APIs round-trip. They say nothing
+about whether the protection actually survived the compile → link →
+`MowoProtect` chain in the shipping binary. This page is the gate that does.
+
+Two kinds of check, run in order of cheapness.
+
+## 1. Automated metrics (every release build)
+
+Both runners live in `Tools/MowoProtect/Scripts/`
+(`re-metrics.ps1` on Windows, `re-metrics.sh` on POSIX). They wrap the
+`MowoProtect re-metrics` CLI, parse its numeric report, apply the
+thresholds below and exit 0/1 so CI can gate on them.
+
+```powershell
+.\re-metrics.ps1 -ProtectedPath Output\Win64\Release\MowoGame.exe `
+                 -BaselinePath  Output\Win64\Release-Unprotected\MowoGame.exe
+```
+
+```bash
+PROTECTED_PATH=Output/Mac/Release/MowoGame \
+BASELINE_PATH=Output/Mac/Release-Unprotected/MowoGame \
+./re-metrics.sh
+```
+
+The baseline is optional. Without it the script still checks watermark /
+integrity slots and the sentinel-string sweep. With it, it also compares
+byte diff and instruction growth against the unprotected build.
+
+### Thresholds the runners enforce
+
+| Check | Threshold | Why |
+|---|---|---|
+| Watermark payload present | non-empty, not `(none)` | A stripped binary with no watermark leaks without a trace. `MowoProtect watermark` writes the slot post-link; this gate catches a build where that step was skipped. |
+| Integrity slot = `OK` | exact match | `MowoProtect protect` writes the `.text` hash into a slot; `re-metrics` recomputes it. A mismatch means the binary was modified after `protect`, or `protect` never ran. |
+| Sentinel strings absent | 0 matches of a hardcoded list of literals the protected TUs must not carry in the clear | A `re-metrics` count alone cannot catch a SPECIFIC literal that still leaked. Grepping named strings is the only way to prove a given `MOWO_STRING` wrap actually ran. The default list is in both runners; extend it in CI (`-SentinelStrings` / `SENTINEL_STRINGS`) with your product-specific strings before shipping. |
+| Byte diff vs baseline | ≥ 5% | Below 5% means almost nothing changed in the final binary — the Feature pipeline likely did not run on the protected TUs. (The pasted integration plan called 5% out as the floor.) |
+| Instruction growth | +10% to +40% vs baseline | CFF + opaque + MBA inflate instruction counts. Below +10% suggests the passes did not fire; above +40% is usually string-obf running on a TU that was not meant for it (e.g., SceneRenderer picking up shader-path literals). |
+| Plaintext-string count delta | drops, not grows, vs baseline | A grow is a sign that `mowo-string-obf` was off on tagged TUs OR someone added raw string literals the SDK did not know to obfuscate. |
+
+A FAIL is a release-blocker. A WARN is a review item — usually a sign
+someone widened the Feature to a TU with shader paths or hardcoded strings
+that still need to stay plaintext (see the second-tier string-wrap task in
+the follow-up list).
+
+### Optional per-function VM latency gate
+
+The SDK ships a `vm_overhead` benchmark that times native vs
+`mowo_vm_run`-bytecode-dispatched versions of a reference function. It is
+not vendored into the engine, but if you want a per-release latency gate
+build it from the SDK checkout:
+
+```bash
+cd <MowoProtection>
+cmake --build build-engine --target vm_overhead
+./build-engine/benchmarks/vm_overhead
+```
+
+Expected: VM slowdown stays within a per-function budget (the pasted plan
+calls out ≤ 5 µs per invocation at 1 kHz call rate as the typical ceiling
+for a function virtualized through `MOWO_VIRTUALIZE`). We only virtualize
+three bool getters (`IsEnforced`, `IsDevBuild`, `IsValid`), each called a
+few times per editor-startup — well under the budget — so this gate rarely
+fires. It is here for the next pass that tags more functions.
+
+## 2. Manual IDA / Ghidra pass (every release)
+
+The automated checks catch "the pipeline ran". The manual pass catches
+"what it produced survives a competent RE".
+
+Open the stripped shipping binary (release/profile MowoGame.exe or
+MowoEditor.exe) in IDA Pro or Ghidra and walk through the checks
+below. Each is a 10-minute pass; a full validation is under an hour.
+
+### 2a. Virtualized functions become `mowo_vm_run` thunks
+
+The engine tags no function `MOWO_VIRTUALIZE` today. When a game (or a later
+engine function) does, jump to it: it should disassemble to a tiny stub that
+calls `mowo_vm_run(opcode_blob, args, …)` and returns. A reverse-engineer who
+NOPs the body gets random bytecode-interpreter behaviour, not a trivial
+`return true`.
+
+**Red flag:** the function body shows an obvious `cmp` or `mov eax, 0 /
+ret`. Means `mowo-virtualize` did not pick the function up — usually the
+annotation is on the wrong declaration or the TU is not routed through
+the Feature.
+
+### 2b. Protected functions look flattened / opaque'd
+
+Pick any of the `MOWO_PROTECT_HEAVY`-tagged cores in `ModuleIntegrity.cpp`
+(a modular player only; the monolithic player does not compile it in) —
+`ShapeStatement`, `NextStatementEntry`, `CoverageDecision`, `ImageStage`,
+`ImageResult`, `RefusalDecision`, `ScanDecision`, `SamePath` and
+`FModuleIntegrity::Enforced` — or `RegisterEmbeddedCryptoKeysProtected` in
+`MowoGame.cpp`, and look at its graph view. The public entry points (`Parse`,
+`CheckBeforeLoad`, `CheckMappedImages`) own strings, vectors and the state's
+mutex lock, and the Windows unwind pads those bring keep control-flow
+flattening off a function, so each hands its decision to a core that takes
+plain data and holds nothing with a destructor. A protected function is
+never inlined: the annotation pass marks it `noinline`, so the body that runs
+is the one the passes reached. 
+Original CFG was a tree with a few branches.
+Expected: a flat dispatch table with a state variable, nested
+opaque-always-true branches, and MBA-encoded arithmetic
+(`(a ^ b) + 2*(a & b)` instead of `a + b`).
+
+**Red flag:** the CFG still reads like the source. One of the passes did
+not fire — most often the TU is tagged but `AddMowoProtectionPlugin`
+missed it, or the plugin DLL did not load because of an LLVM major
+mismatch (check `clang-cl --version` and the plugin's build LLVM major
+match exactly).
+
+### 2c. No plaintext protected literals in `.rodata`
+
+Run IDA's "Strings" view, filter the stripped binary's `.rodata` section
+(or run `strings` + `grep`). Confirm the literals of the protected TUs do not
+appear verbatim. The one the regression row `protection-strings-absent` checks
+is `An unknown fatal error occurred during startup.` from `MowoGame.cpp`, a
+private C-string constant the string pass encodes; the TUs in `Core`,
+`SceneRenderer` and `Scan` are the neighbours worth a look.
+
+The sentinel-sweep in the automated runner catches the strings it is given —
+this is the manual confirmation and a chance to find NEIGHBOURING literals that
+should probably be wrapped next.
+
+**Red flag:** any plaintext match. The `MOWO_STRING` wrap on that site
+did not reach the final binary.
+
+### 2d. On release/profile: `.text` carries no `GuardedMainImpl` code
+
+Jump to `GuardedMainImpl` in the Windows release or profile player
+(`bEnableMowoPackCode = true`). Its address lives in the `.mowot` section, which
+`MowoProtect pack-code` XChaCha20-encrypted. An unloaded static view sees it as
+random bytes; the disassembler cannot analyse it. The function becomes
+analysable only after the running process has decrypted the section (which
+happens before CRT via `MowoPackedEntry`), so this check works on a static
+image.
+
+**Red flag:** the function disassembles cleanly on a static view AND
+`bEnableMowoPackCode` was supposed to be on. Means `pack-code` did not run
+or the `.mowot` section is empty (no `__declspec(code_seg(".mowot"))`-tagged
+functions, or the linker dropped them).
+
+### 2e. Watermark payload is where the runtime reads it
+
+`mowo::runtime::Watermark(size_t&)` reads from a reserved slot the
+`MowoProtect watermark` CLI patches post-link. In IDA, cross-reference
+`mowo_runtime_watermark_slot` (or whatever the exact symbol is in your
+vendored lib's PDB) and confirm the slot carries the expected
+`MowoGame/<config>/<platform>/<engine-version>` payload (or the
+`$MOWO_WATERMARK`-overridden string if CI set that). This is also what the
+automated runner's watermark gate checks, from the other side.
+
+## 3. When a release fails one of these
+
+Automated FAIL → fix before shipping. The common failure modes:
+
+- **sentinel leaked**: add the string to `MOWO_STRING` in the TU that
+  emits it, or route the whole TU through the Feature so `mowo-string-obf`
+  catches it automatically.
+- **byte diff under 5%**: the Feature probably did not run on any TU. Check the
+  `-fpass-plugin=` flag landed on the protected TUs (`ModuleIntegrity.cpp`, `MowoGame.cpp`, `SceneRendererGi.cpp`, `ScanResponse.cpp`) (grep MBT's build
+  log for `MowoStringObfuscation.dll`), and that the plugin
+  is the one built against the compiler (`mbt doctor` names it).
+- **inst growth > +40%**: a TU with shader paths or runtime-reflected class
+  names probably ended up in `AddMowoProtectionPlugin(…)` and
+  `mowo-string-obf` is eating them. Remove that TU from the Feature list OR
+  add it to a per-TU opt-out (SDK-side change; file an upstream ask).
+
+Manual FAIL → either fix as above, or the next release pass widens
+coverage (e.g., tag more integrity-adjacent code). Not every FAIL has to
+block the next ship — a per-release call based on how the specific
+failure maps to real RE risk for the current customer base.
+
+## 4. What this page does NOT do
+
+- It does not run an actual RE engagement — opening the binary in IDA /
+  Ghidra and poking at it is the engagement, this is just the checklist.
+- It does not catch a Feature bug (CFF with an exploitable predicate
+  shortcut, VM dispatch with a known opcode trace). Those are gaps in
+  MowoProtection itself; file them upstream.
+- It does not catch runtime weaknesses (anti-debug signals ignored,
+  integrity-fold sites too clustered). Those are design review topics
+  for the next integration pass.
+
+## Scope today
+
+Automated: `re-metrics.ps1` / `re-metrics.sh` cover gates 1-6 end-to-end.
+Manual: 2a-2e are a per-release checklist; the first time through takes an
+RE engineer about an hour.
+
+The follow-up work in the integration tracker (widened fold sites, second-tier string wraps, code-signing after
+`pack-code`) widens the surface this page validates; nothing here has to
+change when that lands.

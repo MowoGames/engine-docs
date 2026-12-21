@@ -1,0 +1,116 @@
+---
+title: Scene proxies and culling
+description: How the render bridge turns world components into draws, how the retained render scene keeps them, and how CPU and GPU culls and instancing decide.
+order: 24
+sources:
+  - Engine/Modules/SceneRenderer/Source/SceneRenderBridge.cpp
+  - Engine/Modules/SceneRenderer/Source/SceneRendererCulling.cpp
+  - Engine/Modules/SceneRenderer/Source/SceneRenderer.cpp
+  - Engine/Modules/SceneRenderer/Source/SceneRendererGeometry.cpp
+  - Engine/Modules/SceneRenderer/Source/SceneRendererShadows.cpp
+  - Engine/Modules/SceneRenderer/Source/SceneRendererShadowsCsm.cpp
+  - Engine/Modules/SceneRenderer/Source/SceneRendererShadowsLocal.cpp
+  - Engine/Modules/SceneRenderer/Source/RenderScene.cpp
+  - Engine/Modules/SceneRenderer/Source/GpuSceneUpdate.cpp
+  - Engine/Modules/SceneRenderer/Include/ISceneRenderer.h
+  - Engine/Modules/SceneRenderer/Source/SceneRendererPrivate.h
+verifiedAt: c1d732322a
+---
+
+Between a world full of components and a frame of GPU commands there are two stages: the **bridge**, which walks the world and submits draws to the renderer, and the **culls and plans**, which decide which submissions become GPU work. This page covers both. The frame itself is on [Renderer architecture](/docs/rendering/renderer-architecture/).
+
+## The bridge
+
+`FSceneRenderBridge` is the renderer's end of the Scene's render hook. Each frame it visits the world's render components and calls the submit functions on the `SceneRenderer`:
+
+- `SubmitStaticMesh(mesh, transform, material, entity, surfaceType, dynamicBody, lightChannels, castShadows, receiveShadows, customDepth, customStencil, receiveDecals, deforming, shadowMaxLod)`
+- `SubmitSkinnedMesh(...)` with the bone palette, the skinning method and the hair-sway drive
+- lights, decals, fog volumes, VDB volumes, splat instances, terrain, water, world-widget quads, and particle output
+
+A few rules the bridge keeps because they cost bugs:
+
+- **A material is looked up by path and loaded if it is not resident.** A cache-only lookup never started a load, and a scene open does not load decal or override materials, so a decal stayed invisible until something else (the Details panel's thumbnail) loaded its material. The lookup answers null while the load is in flight and the caller retries next frame.
+- **Hydration copies a mesh asset's submesh materials once**, and a slot whose authored material was still loading would then keep the model's inline material for good, drawing untextured. The slots that still hold the inline fallback are re-read until the asset has bound every one of them.
+- **Particles go through the same paths as authored content.** A decal particle submits one deferred decal box through `SubmitDecal`, capped so a dense emitter cannot flood the decal pass (the oldest particles are dropped first). A mesh particle submits through the static-mesh path and so gets deferred lighting for free. Only CPU-simulated emitters qualify, because both read the CPU pool.
+- **A light is placed through its component's offset.** The bridge submits each light from `LightComponent::ComposePlacement(transform)`, so a camera or a point, spot or rect light added to a placed actor or prefab sits at its offset from the actor instead of at the actor's origin; an instance component that still cannot load is logged with its name.
+- **Pools are sized from what the driver allows.** The meshlet pools size from the driver's local memory budget, falling back to dedicated VRAM, so an integrated GPU no longer gets the floor pool from its token dedicated memory. The per-frame upload byte budget is shared with asset drains, texture mips and virtual-texture pages through `FGpuUploadQueue`.
+- **Hair-card sway** is driven by the shared wind field at the character and by how far its head moved since the last frame, both brought into the mesh's model space because the shader adds the offset after skinning. The step is stamped per frame so every hair submesh of one character reads the same value, and a jump past the tracked limit (a teleport) is dropped rather than whipping the hair.
+
+### The retained render scene
+
+`r.RenderScene.Retained` (default 1) keeps every mesh render proxy in an `FRenderScene` owned by the Scene, so every view and every renderer that draws the Scene shares one copy, the way UE's `FScene` holds `FPrimitiveSceneInfo`s. The bridge feeds it from the changes `FMeshRenderProxyCache::RefreshDirty` finds: an added or removed proxy becomes `Add` or `Remove`, a moved one `UpdateTransform`, and a changed mesh, material, flag, draw distance or emissive scale `UpdateState`.
+
+A **simple** proxy (one enabled mesh, no per-view behaviour such as owner visibility, a component offset or a translucency sort hint) carries its whole draw in the scene: mesh, material, surface type, draw distance, emissive scale and whether it is a physics body or Movable. `SceneRenderer::SubmitRetainedPrimitives` walks the scene and submits each live primitive with a cached mesh draw command per primitive (`FCachedMeshDrawCommand`), rebuilt only when that primitive's state version changes, so a steady frame reads no component and builds no command. Everything else (multi-submesh, skinned, soft-body, cloth, deforming, per-view proxies) stays on the gather path. A Movable primitive counts as a moving shadow caster for eight frames after its transform last changed (`FRenderScene::kSettleFrames`).
+
+`r.RenderScene.Verify` (default 0, debug only) is the check that dirty tracking missed nothing: every N frames it rebuilds each primitive's description from its components, compares it with what the scene holds, and logs, counts and repairs a mismatch. Run it whenever you add a field that a draw depends on, because a field the dirty scan does not see is the way a retained scene goes stale.
+
+### Per-entity state outside the submit call
+
+Some per-entity values persist in the renderer between submits because they change rarely: `SetDrawDistance` (Max Draw Distance, 0 is unlimited, identity erases the entry), `SetEmissiveScale` (a per-instance emissive multiplier that rides with each draw to the G-Buffer, in the draw's GPU-scene slot or its material record, so instances that differ only in it still share a material and instance together) and `SetTranslucencySortHint`. The bridge sets them when it builds the entity's proxy.
+
+## Culling
+
+Several culls run in sequence, each cheaper and coarser than the next.
+
+| Cull | Where | What it removes |
+|---|---|---|
+| Draw distance | CPU, `r.Cull.DrawDistanceScale` (default 1) | Meshes past their Max Draw Distance; scale 0.5 halves every distance, 0 or less ignores them |
+| Screen size | CPU, `r.Cull.ScreenSize` (default 1) | Draws and instances whose bounding sphere projects under 2 px on both axes in the main view. Shadow views never use it: a sub-pixel caster can still cast a visible shadow |
+| Frustum | CPU for the per-draw path, GPU compute for the GPU-driven path | Outside the view |
+| Hi-Z occlusion | GPU, `r.OcclusionCull` (`-1` follows the tier) | Static meshes and foliage hidden by depth, in two phases (below) |
+| Meshlet and cluster | GPU task stage, Virtualized Geometry hierarchy cull | Clusters outside the frustum or hidden, and groups replaced by their parent |
+
+Each view owns its pyramid buffer (`FSceneViewState::m_gpuCullPyramid`), sized to that view's extent, so a view's phase 1 tests against the pyramid its own previous frame left; the classic, instanced and foliage culls follow the bound view. The translucency occlusion keeps its bounds, argument, params and counter buffers and its descriptor set in `FSceneViewState`, so it runs on every view against that view's pyramid. The meshlet G-buffer's frame descriptor sets, their bound-buffer trackers and the visibility scratch (`m_meshletVisibility`) live in `FSceneViewState` too, built lazily by `EnsureMeshletViewResources` and rebuilt when `m_meshletPoolGeneration` moves (a pool swap), so the task shader's two-phase occlusion runs on every view against that view's pyramid and frame UBO. The compute fallback runs once per frame for the first batching plan, whichever view that is, and rebinds its pyramid and frame UBO to that view. The Hi-Z pyramid is built from depth (`ExecuteHiZPass`), seeded from last frame's depth carried into the GPU-cull pyramid (`ExecuteHiZCarryOverPass`, the `HiZCarryOver` phase). `r.HiZ.Size` (default 256 texels, 128 to 1024, rounded up to a power of two) is read when a renderer initializes. `r.HiZ.LogOcclusion` (default 0) reads the counters back and logs every 300 frames how many classic draws and instances the pyramid rejected, which is the number `r.HiZ.Size` is judged by.
+
+Occlusion runs in two phases, as Nanite does. Phase 1 tests last frame's pyramid through last frame's view-projection and draws what passes; the G-Buffer's phase-1 depth then rebuilds the pyramid, and phase 2 re-tests what phase 1 rejected through this frame's view-projection and draws what is visible after all, the same frame. The per-draw cull, the instance cull, meshlet occlusion and GPU foliage share this contract. The Virtualized Geometry hierarchy cull tests its BVH nodes and clusters against last frame's pyramid through last frame's view-projection too; both matrices sit in a view buffer (`HierarchyView`), not the push block. Shadow views use frustum tests only.
+
+## Instancing plans
+
+`BuildInstancingPlan` is the frame's one draw-command walk that runs before both pool consumers (the shadow caster prep and the G-Buffer plan). It groups eligible static draws by (mesh, material, LOD); a group that meets the threshold collapses into one instanced draw, and the per-instance model matrices, after CPU frustum culling, are packed into one buffer upload per frame. Materials with special pipelines (splat, foliage, water) and skinned draws keep the per-draw path. `r.AutoInstancing` is `-1` (the code default), `0` or `1`.
+
+`r.InstancingPlan.Cache` (default 1) reuses last frame's groups, meaning which draw joined which group and the bucket order, while every draw's key, the moving-body and meshlet flags, the plan switches and the geometry-pool residency are unchanged.
+
+The walk also publishes a per-mesh screen-error budget to the meshlet pool, once per frame. It is deliberately the same inequality the task stage's cut runs, read in reverse: a cluster group is replaced by its parent when its error, scaled, is at most the threshold times the distance, so the largest group error still replaceable at this draw's distance is the budget, and every page whose clusters fall under it is one the cut has already stopped selecting. It uses the nearest point of the draw's bounding sphere, which makes the estimate conservative in the only direction that matters. The pool's page-streaming policy reads it so it can evict pages the cut no longer asks for.
+
+The pool swap runs where the frame has recorded nothing from the pool yet. Every set that binds the pool's buffers is rebuilt or marked stale there, and commands already in flight keep the old buffers alive through the RHI's deferred release.
+
+## The GPU scene
+
+With GPU-driven culling on, every eligible static draw has a stable slot in the GPU scene and the culls run in compute, writing indirect draw commands.
+
+| Switch | Default | Meaning |
+|---|---|---|
+| `r.GpuDrivenCull` | −1 (code default) | Compute frustum and Hi-Z cull plus indirect draws |
+| `r.GpuScene.SingleDraws` | 1 | A lone draw joins the buckets as a group of one, and groups are ordered by material so a whole bucket compacts to one count |
+| `r.GpuScene.ClassicSlots` | 1 | Every non-instanced static draw gets a stable slot so the classic G-Buffer, CSM and local-shadow vertex stages read their matrix from the GPU scene instead of the push block |
+| `r.GpuScene.CompactRuns` | 1 | Pack each run's surviving group commands on the GPU and draw them with one indirect-count call (0 is the A/B) |
+| `r.GpuScene.DirtyUpload` | 1 | Copy only what the GPU-scene update logs recorded as changed since each buffer copy last synced (the primitive, transform, previous-transform, instance-slot and previous-model buffers); 0 writes them whole (A/B) |
+| `r.GpuScene.PlanCache` | 1 | Keep the G-Buffer plan's material and mesh decisions across frames per primitive |
+| `r.GpuScene.ShadowRuns`, `r.GpuScene.ShadowRuns.Masked`, `r.GpuScene.LocalShadowRuns` | 1 | CSM and local shadow casters through the buckets, culled per view on the GPU, one indirect call per run |
+| `r.GpuScene.GeometryPoolBudgetMB` | 0 | VRAM the geometry pools may take in total. They hold a second copy of every bucketed mesh's vertices and indices. 0 is an eighth of the dedicated memory, clamped to 256 to 2048 |
+| `r.GpuScene.GeometryPoolGrowth` | 1 | Add a pool when none fits a mesh, within the budget |
+
+The CPU mirrors of the GPU buffers (the cull draw records, the clustered-lighting structures, the cull parameters block, the Hi-Z push constants) must match `GBuffer/GpuCullDraws.comp.hlsl`, the `Cluster*.comp.hlsl` files and the Hi-Z shaders exactly; each mirror carries a comment naming its shader. The Hi-Z build writes a level and the four under it in one dispatch, so the chain walks five at a time.
+
+A slice of a per-frame pool is handed back only once no frame still in flight can read it.
+
+## GPU foliage
+
+GPU foliage is its own cull: a compute pass (`FoliageCullHiZ.comp.hlsl`) culls instances against the frustum and the Hi-Z pyramid into a compacted pool that the main view and the per-shadow-view casters both draw from. Mesh batches cull in two phases: phase 1 appends each instance it rejects only for occlusion to a per-batch recovery list (whose header doubles as the indirect dispatch arguments), and after the G-Buffer's phase 2 rebuilt the pyramid, `DispatchFoliageCullRecovery` re-tests only that list and compacts the survivors after phase 1's, drawn by a second indirect command whose `firstInstance` is phase 1's count. `GetFoliageInstancesRecovered` reports how many were recovered. Impostor cards keep one phase, since their draws read no base instance. The GPU path is a toggle against the legacy CPU-baked cell meshes, kept for A/B; the density scale is the scalability-tier hook and applies when the scatter is built, and the distances are live, read at cull-dispatch time every frame. The shadow casters of foliage apply the same shared vertex wind as the visible blade, so the shadow sways with it.
+
+## Where to look when something is missing
+
+| Symptom | Check |
+|---|---|
+| A mesh pops out in the main view but its shadow stays | The screen-size cull (shadow views skip it) or a per-mesh Max Draw Distance |
+| A mesh vanishes after a fast camera turn | Hi-Z occlusion against stale depth; compare with `r.OcclusionCull 0` |
+| A mesh does not move after its transform changed | A field the dirty scan does not see; run with `r.RenderScene.Verify`, and compare with `r.RenderScene.Retained 0` |
+| An instanced group draws the wrong material | The plan cache; compare with `r.InstancingPlan.Cache 0` |
+| GPU-scene VRAM climbs | The geometry pools; `r.GpuScene.GeometryPoolBudgetMB` |
+
+## Related
+
+- [Renderer architecture](/docs/rendering/renderer-architecture/)
+- [Meshlet raster paths](/docs/rendering/meshlet-paths/)
+- [Meshlet streaming](/docs/rendering/meshlet-streaming/)
+- [Large models and scenes](/docs/rendering/large-scenes/)

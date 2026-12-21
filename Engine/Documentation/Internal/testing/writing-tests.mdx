@@ -1,0 +1,101 @@
+---
+title: Writing tests
+description: Add CPU, contract, stress, GPU and end-to-end smoke cases to the three test hosts under Tests/, and run them through mbt test.
+order: 2
+sources:
+  - Tests/NullTests/Source/TestFramework.h
+  - Tests/NullTests/Source/TestMain.cpp
+  - Tests/RendererTests/Source/GpuTestHost.h
+  - Tests/RendererTests/Source/TestMain.cpp
+  - Tests/SmokeTests/Source/SmokeTests.cpp
+  - Tools/MowoBuildTool/src/MowoBuildTool/Commands/TestCommand.cs
+  - Tools/MowoBuildTool/src/MowoBuildTool.Core/Testing/TestCaseLint.cs
+  - Tools/MowoBuildTool/src/MowoBuildTool.Core/Utils/SourceStyle.cs
+verifiedAt: 8f9eaa010d
+---
+
+A new engine test is one `MOWO_TEST("name", "tags")` case in a `.cpp` file under the target's `Source/` folder. There is no registration list to edit: static registrars in `TestFramework.h` collect cases, and `mbt test` asks each executable for its cases through `--mowo-list-cases`. Each host prints one JSON object per case; a row is filtered by `--target`, `--filter`, `--tag`, `--shard` and `--cpu-only`.
+
+## Pick the host
+
+| Layer | Host | Where a case goes |
+|---|---|---|
+| CPU unit, integration, contract/golden, stress/fuzz, CPU perf | `NullTests` | `Tests/NullTests/Source/*.cpp` (link the CPU module in `Tests/NullTests/NullTests.Build.cs`) |
+| Real RHI / GPU (D3D12, Vulkan, Metal) | `RendererTests` | `Tests/RendererTests/Source/*.cpp`; call `RequireGpu()` before touching `Renderer::` and tag `[gpu]` |
+| Product-process smoke / packaging | `SmokeTests` | `Tests/SmokeTests/Source/*.cpp`; spawn the real executable with `IPlatformProcess` and a timeout |
+| Build-tool rules, packaging layout, docs lint | xUnit `MowoBuildTool.Tests` | `Tools/MowoBuildTool/src/MowoBuildTool.Tests/` |
+
+Test data belongs under `Tests/NullTests/Data/` or `Tests/SmokeTests/Data/`. The shared fixture project is `Tests/NullTests/Data/TestProject/TestProject.mproject`; tests that write state use a temporary directory and never mutate the fixture in place.
+
+## CPU case shape
+
+```cpp
+#include "TestFramework.h"
+
+#include <Mat4.h>
+
+MOWO_TEST("math.mat4.sample_row", "math,cpu") {
+    Mat4 m = Mat4::Translation(Vec3(1.0f, 2.0f, 3.0f));
+    TEST_CHECK_EQ(m.m[0][3], 1.0f);
+    TEST_CHECK_NEAR(m.m[1][3], 2.0f, 1e-5f);
+    TEST_CHECK_NEAR(m.m[2][3], 3.0f, 1e-5f);
+}
+```
+
+Available macros:
+
+| Macro | Use |
+|---|---|
+| `MOWO_TEST(name, tags)` | Register a case; tags are comma-separated and selected with `--tag` |
+| `TEST_CHECK(expr)`, `TEST_CHECK_FALSE(expr)` | Record a non-fatal check |
+| `TEST_CHECK_EQ(a, b)`, `TEST_CHECK_NE(expr)`, `TEST_CHECK_NEAR(a, b, eps)` | Equality / inequality / tolerance |
+| `TEST_CHECK_MSG(expr, msg)` | Check with a failure message |
+| `TEST_REQUIRE(expr)` | Abort the case when a precondition fails |
+| `TEST_SKIP(reason)` | Report a skip naming what is not covered; the runner reports 77 for a single case |
+
+A case with zero checks still passes only if `TEST_SKIP` ran; use `TEST_CHECK`/`TEST_REQUIRE` for real evidence. A failed check is reported in the JSON/console output and the case exits 1.
+
+## Contract, stress and goldens
+
+- Put generated-artifact contracts (material-graph source shape, format magics/versions, package pak descriptors, console-variable flags and console commands, reflection stripped-name hashing) in `ContractGoldenTests.cpp`-style files tagged `[contract]`.
+- Stress/fuzz cases use a fixed-seed deterministic RNG with bounded iterations, feed hostile bytes to read-only loaders and bitstream readers, and assert no crash/out-of-bounds/runaway allocation. Keep them fast enough for every run; run with `mbt test --asan`/`--ubsan` for sanitizer checks.
+- Perf cases measure with `std::chrono::steady_clock`, read hard budgets from `Tests/NullTests/Data/PerfBaselines.yaml`, and append samples to the Perf Trends store (`FPerfTrendStore::Append` under `FPaths::TestResultsDir()/Perf/Trends.mbd`) so `mbt perf report` tracks drift; `mbt test --perf-gate` fails on a real regression.
+
+## GPU case shape
+
+`RendererTests` links the engine umbrella and the platform RHI backends. Each case calls `RequireGpu()` from `GpuTestHost.h`, which initializes one `Engine` with a hidden window and the backend selected by `--rhi=d3d12|vulkan|metal`; the host lists `"backends"` in its JSON so `mbt test` fans a `[gpu]` case out per backend.
+
+```cpp
+#include "TestFramework.h"
+#include "GpuTestHost.h"
+
+#include <Renderer.h>
+
+MOWO_TEST("gpu.sample_clear", "gpu,rhi") {
+    RequireGpu();
+    TEST_CHECK(Renderer::IsInitialized());
+    Renderer::BeginFrame();
+    Renderer::BeginSwapChainRenderPass(true);
+    Renderer::EndSwapChainRenderPass();
+    Renderer::EndFrame();
+    Renderer::Present();
+    Renderer::WaitIdle();
+}
+```
+
+Use `Test/D3D12Tri` (shipped in `Tests/RendererTests/Shaders/TestShaders.mpf`) for readback cases. Test shaders live in `Tests/RendererTests/Shaders/`; the target packs them into `TestShaders.mpf` and the host mounts it as a supplemental archive.
+
+## Smoke case shape
+
+`SmokeTests` spawns a real executable with `FPlatform::Process().SpawnProcessWithOutput`, reads its merged output, enforces a timeout with `KillProcessTree`, and checks exit code and output. Follow the existing `smoke.game_headless_asset_validation` case (`MowoGame.exe --validate-assets=<fixture>`); editor launch uses `MowoEditor.exe --project <fixture> --run=help --headless --no-splash --no-user-config`. Interactive editor and Play-in-Editor coverage launches the editor with `--headless --mcp-port=0 --mcp-access=full` and drives its loopback MCP tools over `IPlatformSocket`; asset-pipeline coverage runs `MowoGame --import-asset` and `mbt cook` against a temp copy of the fixture project. Packaged-player checks read `MOWO_SMOKE_PACKAGE_DIR` or a staged package under `Output/Package` (or `Output/Packaged`) and skip with a clear reason when no package exists.
+
+## Running one case directly
+
+```bash
+./mbt.cmd build -t NullTests -c debug
+./Output/Win64/Debug/NullTests.exe -tc=math.mat4.sample_row --json-lines
+./Output/Win64/Debug/RendererTests.exe -tc=gpu.sample_clear --rhi=d3d12 --json-lines
+./Output/Win64/Debug/SmokeTests.exe -tc=smoke.game_headless_asset_validation --json-lines
+```
+
+`NullTests.exe` also accepts `--cases-file=<path>`, `--filter`, `--tag`, `--exclude-tag`, `--list`, `-r=junit -o=<file>` and `--verbose`. `RendererTests.exe` and `SmokeTests.exe` accept `-tc=<name> -r=junit -o=<file>` for the per-case runner path.

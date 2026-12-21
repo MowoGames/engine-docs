@@ -1,0 +1,51 @@
+---
+title: Dynamic mesh pool and the upload batch
+sidebarTitle: Dynamic mesh pool
+description: How CreateLitPooled holds a runtime mesh once in a shared pool slice, how the per-frame upload batch fills it, and what draws such a mesh.
+order: 17
+sources:
+  - Engine/Modules/Renderer/Include/DynamicMeshPool.h
+  - Engine/Modules/Renderer/Source/DynamicMeshPool.cpp
+  - Engine/Modules/Renderer/Include/UploadBudgetQueue.h
+  - Engine/Modules/Renderer/Include/GPUMesh.h
+  - Engine/Modules/Renderer/Source/GPUMesh.cpp
+  - Engine/Modules/Renderer/Include/GeometryPool.h
+  - Engine/Modules/RHI/Include/IDynamicRHI.h
+  - Engine/Modules/D3D12RHI/Source/D3D12DynamicRHI.cpp
+  - Engine/Modules/VulkanRHI/Source/VulkanDynamicRHI.cpp
+  - Engine/Modules/SceneRenderer/Source/SceneRendererCulling.cpp
+  - Engine/Modules/SceneRenderer/Source/SceneRenderer.cpp
+verifiedAt: e80697f4b4
+---
+
+A voxel world remeshes chunks all the time, so a runtime mesh has to be cheap to make and cheap to hold. `GPUMesh::CreateLit` was neither: it made a private vertex buffer and a private index buffer (two single-time submits, each a hand-off to the RHI thread on D3D12), kept CPU copies of the positions, indices and first UVs (24 bytes a vertex and 4 an index), and the GPU scene then copied both buffers a second time into its own geometry pool. This page records the pooled path that replaces all three for meshes that ask for it.
+
+## Shape
+
+- `FDynamicMeshPool` (Renderer) owns a process-wide set of `GeometryPool`s. They are shared by every `SceneRenderer`, so a mesh costs one slice however many viewports draw it.
+- `GPUMesh::CreateLitPooled` reserves a slice, builds the staging bytes on the calling thread (any thread; the index narrowing to 16 bits happens here too) and queues the request. It returns a mesh with `IsPooled()` set and no private buffers. When the pool cannot take the mesh (no device, or over `r.Mesh.DynamicPoolBudgetMB`) it returns a plain `CreateLit` mesh, ready at once.
+- `FDynamicMeshPool::Tick`, called once per frame from `SceneRenderer::RenderFrame`, drains the queue into at most `r.Mesh.UploadBudgetKB`, hands the whole drain to `IDynamicRHI::SubmitAsyncBufferBatch`, and polls the batches already in flight. A request the budget cannot take stays queued and goes first next frame; a request bigger than the whole budget goes out alone, so nothing starves. At most `r.Mesh.UploadMaxInFlight` batches are in flight, because the RHI's eight async-upload slots are shared with texture streaming and a ninth request would degrade to a blocking submit.
+- A slice is `Ready` once the batch that wrote it has completed on the GPU. `SceneRenderer::SubmitStaticMesh` drops a mesh that is not ready, so the entity keeps drawing the mesh it is replacing until the new one can be seen: no frame ever draws a half-written slice.
+
+## One batch, one submit
+
+`SubmitAsyncBufferBatch(copies, count)` takes CPU sources and destination ranges of pool buffers. D3D12 stages every source into one block of the shared upload ring and records all copies into one command list with one fence, in an async-upload slot. Vulkan does the same with one ring block, one command buffer, one `vkQueueSubmit` and a transfer-to-vertex-input barrier. Every other backend inherits the default, a `SetData` per copy that completes synchronously (ticket 0). Metal and D3D11 therefore keep correct behaviour without a batch; Metal is unverified.
+
+The queue and the staging vectors are in `UploadBudgetQueue.h` (`TUploadBudgetQueue`, `FUploadStagingPool`) so the allocator rules are testable without a device (`upload-budget-queue-test`).
+
+## Lifetime
+
+The slice object holds its pool and range. It is shared between the mesh and the upload that is still writing it. When the last holder lets go the range goes onto a retire list stamped with the frame, and `Tick` returns it to its pool six frames later, after every frame that could still read it. A request whose mesh was dropped before its copy went out is skipped, not written.
+
+## What draws a pooled mesh
+
+- **The GPU scene** reads the slice directly: `BuildInstanceGroupMembership` takes the pool, `firstIndex` and `baseVertex` from the slice (`SharedMdiPoolIndex` registers the dynamic pool in the renderer's pool list on first use) and never touches `m_mdiResidency` or `AdmitToMdiPool`. The renderer's own pools skip shared entries in admission and in their growth sizing, because the dynamic pool's allocator belongs to its owner. This is where the second copy used to be made.
+- **Every other draw site** (probe and planar capture, translucency and OIT, selection masks, ray tracing, the editor) binds a vertex and an index buffer and draws from offset 0, which a slice is not. `GetVertexBufferForLOD` and `GetIndexBufferForLOD` therefore build private buffers from the slice once, on first request (`EnsurePrivateBuffers`, a GPU copy, counted by `GPUMesh::GetPooledMaterializationCount`). A mesh that never meets such a site, which is the common opaque voxel chunk, holds only its slice. The shadow caster-run test that used to compare two LODs' buffers compares their resident levels instead, so it does not trigger the copy.
+- A pooled mesh has one LOD, the lit vertex layout, no meshlets, and no morph targets.
+- A pooled mesh is not edited in place: `GPUMesh::UpdateLitVertices` (the dragged-mesh path that copies only the dirty vertex ranges) returns false for it, because that path patches a private buffer and the renderers' pool copies follow its patch log. Rebuild a pooled mesh with `CreateLitPooled` instead.
+
+## Limits
+
+- Pools never shrink; a pool is released only by `Shutdown` (RHI switch, engine exit).
+- Without `FPooledFlags::KeepCpuGeometry` there are no CPU positions: `AcquireCpuGeometry()` returns empty arrays (`HasCpuGeometry()` is false), so navmesh baking and mesh picking must read the voxel data instead. Bounds are always kept.
+- The first frame after a mesh is created cannot show it: the copy needs the next `Tick`, then the GPU. The measured create-to-visible latency is in the table of the guide.

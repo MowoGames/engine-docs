@@ -1,0 +1,84 @@
+---
+title: PCG executor design
+description: "How a PCG graph runs: shared copy-on-write point data, the element registry, partition margins, the node cache and deterministic parallel loops."
+order: 40
+sources:
+  - Engine/Modules/PCG/Include/PcgData.h
+  - Engine/Modules/PCG/Include/PcgElement.h
+  - Engine/Modules/PCG/Include/PcgExecutor.h
+  - Engine/Modules/PCG/Include/PcgGraph.h
+  - Engine/Modules/PCG/Source/PcgData.cpp
+  - Engine/Modules/PCG/Source/PcgExecutor.cpp
+  - Engine/Modules/PCG/Source/PcgElementRegistry.cpp
+  - Engine/Modules/PCG/Source/PcgGraph.cpp
+  - Engine/Modules/PCG/Source/PcgElementCommon.h
+  - Engine/Modules/PCG/Source/PcgSamplerElements.cpp
+  - Engine/Modules/PCG/Source/PcgFilterElements.cpp
+  - Engine/Modules/PCG/Source/PcgSetElements.cpp
+  - Engine/Modules/PCG/Source/PcgScatterElements.cpp
+  - Engine/Modules/PCG/Source/PcgSpawnerElements.cpp
+verifiedAt: d6595b8426
+---
+
+The user-facing behaviour is in the [PCG guide](/docs/gameplay/pcg/); this page is why the executor is built the way it is.
+
+## Data on wires
+
+`FPcgPointData` is a structure of arrays: positions, normals, density, yaw, pitch, roll, scale and seed are each a `TPcgColumn`, a `shared_ptr` to a vector. Copying a point set copies pointers. `Mutable*()` clones a column only when its block is shared, so a node that touches one field of a million points copies one column, and a cache hit hands the same blocks to every consumer. Columns never written stay absent and read as the default value, which keeps a fresh sampler output to positions, normals and seeds. `PcgColumnAllocationCount()` counts clones and fresh allocations; the cache test asserts a warm run allocates none.
+
+Attributes are `FPcgMetadata` columns, each one type (Float, Int, Vec3, String) with a per-row set flag. `FindOrAdd` returns -1 on a type conflict rather than coercing, and `FPcgValueWriter::Prepare` runs before a node writes its first row, so a failed write leaves no half-written column. `FPcgElementContext::Fail` turns it into one warning and a pass-through. Concatenation matches attributes by name; rows from a part without the attribute stay unset. Row hashes sum the per-column hashes, so the order columns were created in (which differs between a cell and a whole run) never changes a result hash.
+
+Splines, landscape, a volume's box and single values travel as `FPcgSplineData`, `FPcgLandscapeData`, `FPcgVolumeData` and `FPcgParamData`. Pin types are an `EPcgDataType` bitmask, and `FPcgGraph::Connect` refuses an edge whose types do not overlap.
+
+## Elements
+
+Every node type is an `IPcgElement` in `FPcgElementRegistry`. The built-ins register on first use, in palette order, from one `PcgRegister*Elements` function per family. `PcgCompleteDefinition` fills what a definition leaves out (the `inputs` id list, a default Points output, label, category), so the editor's catalogue (`FPcgNodeCatalog`) is the registry's definitions and never a second list. The registry's revision moves on every change, which the graph editor reads to rebuild its palette.
+
+The shared scatter description (`Scatter/ScatterSettings.h`) enters through `PcgScatterElements.cpp`: Mesh Surface, Density Mask and Exclusion Filter, and the placement half the Foliage, Mesh and Weighted Mesh Spawners apply. Placement thinning keeps a point unless one within Min Spacing outranks it, a rule local to that distance, so the spacing is the spawner's halo and a partitioned run still matches a whole one. Mesh Surface samples its region grown by the spacing and clips after thinning for the same reason.
+
+Script Function calls a reflected function through `MClassRegistry`. An element that reports `RunsOnGameThread` makes `ExecutePartitioned` run its cells serially on the caller, because MObjects and Visual Scripting are not thread-safe.
+
+## Exact partitions
+
+A partitioned run must place exactly the points a whole run places. Three things make that hold.
+
+1. **World-anchored randomness.** Samplers enumerate lattice cells indexed in world space (`FPcgLattice`) and seed each sample from its cell index and the node seed. The node seed mixes the graph, volume and subgraph seeds with the node id and its own seed setting, and never the cell. A point therefore does not depend on which cell, volume box or thread produced it.
+2. **Margins.** Before a run, `PcgComputeMargins` walks the plan in reverse topological order. A node's upstream margin is its own margin plus its element's `Halo`, or infinite when the input pin is `fullExtent` (Copy Points, Attribute Select, Attribute Partition, Loop). Each node runs over its cell grown by its margin and clipped to the volume. Self Pruning and Poisson Disk resolve conflicts in four parity phases over radius-sized grid cells, so a point's fate depends on neighbours at most 4r away; that is their halo. Difference, Intersection and Union use their radius, Distance To Points its max distance, and Transform its horizontal offset.
+3. **Clipping.** A sampler's output, and the output of any node whose upstream margin exceeds its own, is clipped to its region. Region x and z are half-open, so a point on a seam belongs to one cell. Spawn data is clipped with the outputs, because a spawner fed over a halo would otherwise place duplicates. Graph Input filters the points its caller injected by its region.
+
+Caps run once at finalize, after the cells are merged. `CapPoints` buckets the points on a grid sized from the cap and keeps them round-robin over the buckets, lowest seed first. A cap therefore keeps an even spread of the volume and returns the same set whatever the partitioning.
+
+## Cell runs, cancelling and hierarchy
+
+`FPcgCellRun` takes a partitioned run apart for a scheduler. `Prepare` runs on the game thread (it loads the meshes the nodes name, which must not parse on a pool worker), then `RunCell(index)` runs once per cell from any thread, in any order, in parallel; each cell's result is a share of the volume with no caps, and `FPcgExecutor::MergeResults` joins them. An optional `only` list restricts the run to the cells near the viewers. `PrepareWhole` is the unpartitioned volume as one unit whose result is final. A graph holding a Script Function node reports `RunsOnGameThread`, and then every cell runs there.
+
+`FPcgContext::cancel` is an atomic flag the starter raises when the inputs moved again: the run stops at the next node and fails with "cancelled", so a worker does not finish a result nobody applies. `captureOutputs` keeps each top-graph node's first point output in `FPcgResult::nodeOutputs`, which the graph editor's Inspect table and per-node debug draw read; it is off for generation. `volumeName` and `world` tell a Script Function's gameplay code whom the run generates for (empty and null for the editor's preview on test ground); no node reads them for its output, so they are not in any cache key. The result lists every other graph the run read in `graphs`, and `GraphContentKey` hashes a graph and every graph it calls, which is what a saved volume compares to decide whether its output is still current.
+
+A node's `grid` (metres, 0 for the volume's own cells) makes generation hierarchical: a coarser node runs once per coarse cell, its result shared by every finer cell inside it through the node cache, and feeds the finer nodes after it (trees at 256 m, rocks at 64 m, grass at the volume's 16 m). It is honoured in the volume's top graph, and a Subgraph node's grid runs its whole subgraph on that grid. The spawner can also stamp the landscape (`landscape` mode: a terrain stamp per point, radius scaled by the point's scale, written into the volume's procedural edit layer), and `PlacedPoints()` is what a volume reports as its point count.
+
+## The node cache
+
+A node's key hashes, in order:
+
+- its type, enabled flag and node seed
+- every setting, with `@name` resolved
+- each incoming edge (to pin, from pin, upstream key)
+- its region and the volume centre
+- the landscape's content key and the splines
+- for samplers, the point budget
+- the element's `AppendKey`
+
+`AppendKey` covers what the settings only name: a Subgraph's or Loop's graph key, which hashes the graph file and every graph it calls recursively, so an edit two subgraphs down misses; a mesh's content key; and a Graph Input's injected key. Point hashes cover every field, normal and seed included.
+
+`FPcgCache` is an LRU of shared point sets with an index map. Lookup and eviction are O(1), and a hit shares the stored sets without copying. Its budget is bytes (`pcg.NodeCacheMB`, measured from the column blocks), and an optional entry cap (`SetMaxEntries`; until it is called the cache follows `pcg.NodeCacheEntries`, and 0 means the byte budget alone) stays for callers that want one. Uncacheable elements (Graph Output, Subgraph, Script Function unless marked) are skipped; their downstream keys still include the upstream key, which is computed from the inputs.
+
+## Parallel loops
+
+`ForChunks` cuts `[0, n)` into 8192-row chunks that depend only on `n`, and per-chunk results are joined in chunk order. Output is identical on one thread or many. Parallelism comes from the JobSystem when it is initialized, the caller is not already a worker, and `pcg.ParallelNodes` is on; otherwise chunks run inline. Writes go through raw pointers taken from `Mutable*()` before the loop, because a column clone inside the loop would race.
+
+## Tests
+
+- `pcg-partition-determinism-test` runs Self Pruning, Poisson Disk, Difference, Spline, Distance To Points, a capped spawner and the Volume sampler whole and partitioned (7, 16, 64 and 256 m cells, serial and on workers) and compares hashes and sorted point sets. It also covers seams, per-cell jitter and a moved volume.
+- `pcg-cache-invalidation-test` covers the nested subgraph edit, a reseeded call, no allocation on a hit, the byte budget and the typed write failure.
+- `pcg-node-family-test` has one block per node family plus the registry.
+- `pcg-million-points-perf` (`perf`) logs the timing of a million-point chain on one thread and on workers, and passes when the two results match.

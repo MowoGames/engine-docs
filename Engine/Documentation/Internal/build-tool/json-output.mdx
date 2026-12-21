@@ -1,0 +1,78 @@
+---
+title: Machine-readable mbt output
+description: The --json and --result-json report of mbt build, test, cook, package, docs, and doctor, its schema, diagnostic parsing and asset reports.
+order: 7
+sources:
+  - Tools/MowoBuildTool/src/MowoBuildTool.Core/Utils/JsonRunReport.cs
+  - Tools/MowoBuildTool/src/MowoBuildTool.Core/Build/DiagnosticsParser.cs
+  - Tools/MowoBuildTool/src/MowoBuildTool/Program.cs
+  - Tools/MowoBuildTool/src/MowoBuildTool/Commands/RootCommandFactory.cs
+  - Tools/MowoBuildTool/src/MowoBuildTool.Tests/Utils/JsonRunReportTests.cs
+  - Tools/MowoBuildTool/src/MowoBuildTool.Core/Build/BuildWorkLedger.cs
+  - Tools/MowoBuildTool/src/MowoBuildTool/Commands/BuildCommand.cs
+  - Tools/MowoBuildTool/src/MowoBuildTool/Commands/TestCommand.cs
+  - Tools/MowoBuildTool/src/MowoBuildTool/Commands/CookCommand.cs
+  - Tools/MowoBuildTool/src/MowoBuildTool.Core/Assets/SizeReport.cs
+  - Tools/MowoBuildTool/src/MowoBuildTool/Commands/AssetCommand.cs
+  - Tools/MowoBuildTool/src/MowoBuildTool.Core/Assets/AssetReferenceListing.cs
+  - Engine/Modules/AssetSystem/Include/AssetReferenceQuery.h
+verifiedAt: d6595b8426
+---
+
+Agents and scripts should not scrape mbt's console. Pass `--json` to `build`, `test`, `cook`, `package`, `docs`, or `doctor` and mbt prints exactly one JSON object on stdout when the command ends. Everything a human would read, including Spectre tables and the `--progress` lines, goes to stderr, so `mbt build --json 2>build.log | jq .exit` works.
+
+```bash
+./mbt.cmd build -t MowoEditor -c debug --json 2>build.log
+```
+
+`--result-json <file>` writes the same object to a file instead and leaves the console alone (stdout stays stdout, colours stay on a terminal), so a CI log keeps its normal output while the job still gets a verdict to parse. The file is written through a sibling `.tmp` and moved into place, so a poller never reads half of one; a file that cannot be written is a warning and does not change the exit code. The two options combine.
+
+```bash
+./mbt.cmd test --filter gc-selftest --no-build --result-json Output/TestResults/test.json
+```
+
+## Schema
+
+```json
+{
+  "schema": 2,
+  "verb": "test",
+  "status": "failed",
+  "exit": 1,
+  "durationMs": 48213,
+  "phases": [{ "name": "build", "durationMs": 30120 }, { "name": "engine", "durationMs": 17904 }],
+  "counts": { "passed": 412, "failed": 1, "skipped": 3, "flaky": 0, "quarantined": 0 },
+  "failures": [{ "name": "gc-selftest", "kind": "RendererTests", "message": "CHECK( ... ) is NOT correct!" }],
+  "diagnostics": [
+    { "file": "E:\\w\\Engine\\Source\\Core\\Impl\\A.cpp", "line": 12, "column": 9, "severity": "error", "code": "", "message": "use of undeclared identifier 'foo'" }
+  ],
+  "artifacts": ["E:\\w\\Output\\Win64\\Debug\\MowoEngine.Core.dll"],
+  "skipped": [{ "name": "RendererTests", "reason": "no GPU" }]
+}
+```
+
+- `schema` is 2 since `verb`, `status`, `phases`, `counts` and `failures` were added; every schema 1 member kept its name and meaning.
+- `status` is `succeeded` (exit 0), `skipped` (exit 2 with skipped work and no failure or error diagnostic: a partial `mbt test` without `--allow-skips`) or `failed` (everything else, including exit 2 as a usage error and exit 90 from the no-op gate).
+- `exit` is the process exit code, so exit 2 (a skipped row) and exit 90 (the no-op gate) stay distinguishable.
+- `phases` are the steps the verb timed, in run order: build has the target (or `tree`), `programs` and `dependants`; test has `build` (the pre-test build), `engine` and `csharp`; cook has `content` and `shaders`.
+- `counts` are the verb's own tallies. Build: one member per `EWorkKind` (`codegen`, `pch`, `compile`, `link`, `shaders`, `shaderPack`, `contentPack`, `protect`, `stage`, `dependant`, zeros included) plus `restored` (cache fills that were not work), straight from the `BuildWorkLedger` the no-op gate reads. Test: `passed`, `failed`, `skipped`, `flaky`, `quarantined`, the numbers of the summary line. Cook: `assets`, `cooked`, `cached`, `errors`.
+- `failures` name the units that failed: a test row (`kind` is its suite, `message` the JUnit detail, clipped to 4000 characters; a from-outside row that failed before it recorded one has kind `row`), a module (`module`, `not-linked`, `codegen`) or a cook archive (`archive`).
+- `diagnostics` holds every error and warning line, deduplicated, with `severity` `error`, `warning` or `info`. `line` and `column` are null when the tool gave none; `code` is empty when there is none.
+- `artifacts` are absolute paths of what the command produced: linked module images, the cooked archive and shader archive, the selective cook archive, the package folder.
+- `skipped` lists test rows that reported a skip, with the reason.
+
+## Where diagnostics come from
+
+`DiagnosticsParser` reads each output line after ANSI escapes are stripped: the MSVC and clang-cl `file(line,col): error C1234:` shape, clang and gcc `file:line:col: error:`, lld-link and ld `tool: error: message`, MHT `File.h(line): error: HT1234: message` (the code is split off the message), and mbt's own `error:` lines (file is the tool name).
+
+## Adding to the report
+
+Code outside the parsers calls `JsonRunReport.AddDiagnostic`, `AddArtifact`, `AddSkipped`, `AddFailure`, `SetCount` or `AddPhase`; all of them do nothing unless `--json` or `--result-json` is on.
+
+## Asset references
+
+`mbt asset referencers <asset>` and `mbt asset dependencies <asset>` are not report verbs at the top level (`asset` has subcommands with their own `--json`), so each opens the shared report itself, with the verb `asset referencers` or `asset dependencies`. MowoGame does the walk (`--asset-references=<asset> --project=<p> --direction= --depth= [--hard-only]`, `FAssetReferenceQuery`: the Reference Viewer's `FAssetDependencyGraph::Build` with no column budget) and prints tab-separated `root` and `ref` lines; `AssetReferenceListing` keeps only those, so a log line on stdout is never read as a referencer. The report carries the rows as the extra member `references` (`direction`, `asset {id, type, path}`, `rows [{depth, kind, id, type, path}]`) and the counts `rows`, `direct` and `soft`. A host that exits 0 without a `root` line is a failure, not an empty answer.
+
+## Asset sizes
+
+`mbt asset sizes --package <dir>` groups the bytes of a package by asset type and by directory, so a Steam download size or a microSD load time can be traced to what grew. `--against <dir>` prints the per-group difference to an earlier package, `--top <n>` limits the rows, and `--json` emits the same data as one object on stdout. Archives are expanded through `MpfBuilder list <archive> -b` (exact bytes, tab-separated: size, stored size, path); an archive it cannot open, such as an encrypted one, counts as a single file. Types come from `FileTypes.FromPath`, never from a second list; paths with no known type group as `other`. Directories are cut at three segments, and an archive's entries are prefixed with the archive's name.

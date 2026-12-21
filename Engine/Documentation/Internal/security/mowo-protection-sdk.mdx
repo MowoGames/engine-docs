@@ -1,0 +1,64 @@
+---
+title: MowoProtection SDK reference
+description: The MowoProtection SDK for engine contributors, its decisions, the pass pipeline, the VM, the binary layer and what each part needs.
+verifiedAt: 1b6c6788b6
+sources:
+  - Engine/Modules/MowoProtection/MowoProtection.Build.cs
+  - Engine/Modules/MowoProtectionPackBoot/MowoProtectionPackBoot.Build.cs
+  - Tools/MowoProtect/MowoProtect.Build.cs
+---
+
+# MowoProtection SDK reference
+
+MowoProtection is a native-code protection SDK developed in its own repository and
+imported into the engine as source (imported from MowoProtection@b119b24; the engine's
+only patch is the volatile `string.h` constructor, see
+[the integration page](/docs/security/mowo-protection/)). The engine builds it
+with `mbt build`; there is no prebuilt copy. The module opts out of unity builds (`bUseUnity = false`): the imported sources stay close to upstream so a refresh stays a diff, and several files carry their own static `ReadAll`, `Rd32` and `Wr32` helpers that would redefine one another in a shared chunk. This page is what an engine contributor
+needs from the upstream documentation.
+
+## Halves and what each needs
+
+| Half | Parts | Needs |
+|---|---|---|
+| Library | `MOWO_STRING`, runtime integrity and anti-tamper, watermark, pack, license verify, the `MowoProtect` CLI | any C++20 compiler |
+| Compiler | the pass plugin: string obfuscation, MBA substitution, opaque predicates, block split, flattening, integrity folds, virtualization, mutation | clang or clang-cl with the plugin loaded; MSVC `cl` cannot load it |
+
+`MOWO_PROTECT_*` and `MOWO_VIRTUALIZE` annotations compile to nothing without the
+Feature, so annotated code always builds. The Feature reports every annotated function
+(`remark: [mowo]` when applied, `warning: [mowo] ... not applied` when not), and the
+engine fails a shipping build on the warning.
+
+## Decisions that still bind the engine
+
+- **Pass plugin, not an LLVM fork.** The plugin ABI is tied to the LLVM major, and in practice to the exact version: a plugin built against 23.1.3 loads into 23.1.3. The engine builds the plugin against an LLVM development tree that matches the compiler exactly.
+- **Virtualization is tiny and for cold code.** Licensing, key derivation and checks, never a hot path. `ctest`'s benchmark (here the `mowoprotection/vm/overhead` row) prints the per-call cost: thousands of times native.
+- **Failure degrades, it never calls `exit()`.** A tamper response folds into computed values through `MOWO_INTEGRITY_FOLD` instead of a branch an attacker patches out.
+- **No invented cryptography, no trusted client secret.** Ed25519 and XChaCha20-Poly1305 through Monocypher, SHA-256 in the SDK.
+
+## Pipeline
+
+`clang` emits IR; the Feature's passes run at pipeline start in the order annotate, string-obf, substitute, opaque, split-blocks, flatten, integrity-fold, virtualize, mutate; the object is linked; `MowoProtect` then stamps the binary (integrity hash, watermark, optionally packs the code section). The virtualizer lowers a function to bytecode whose opcode permutation depends on the build seed, and the interpreter that runs it is linked from the SDK runtime.
+
+## The seed
+
+One 64-bit seed (`MOWO_PROTECTION_SEED`, `mowo/seed.h`) shifts every `MOWO_STRING` keystream and the VM plan; its low byte is the one-byte seed of the vendored pre-64-bit plugins, which the legacy `mowo_vm_run` entry decodes with ([the integration page](/docs/security/mowo-protection/)). The libraries and the Feature must agree on it or every string decodes to garbage and every virtualized function is undecodable, and neither fails at link time. The engine therefore compiles the Feature and the libraries with the one define `ProtectionSeed.Define` produces.
+
+## Binary layer
+
+| Platform | Code section | Watermark and integrity patch | Signature detect |
+|---|---|---|---|
+| Windows (PE) | verified | verified | Authenticode directory |
+| macOS (thin Mach-O) | parser verified against fixtures | code written, needs an on-target run | `LC_CODE_SIGNATURE` |
+
+Fat Mach-O is detected, not split. `MowoProtect re-metrics` and `postlink-list` disassemble the code section with Capstone (`Engine/ThirdParty/Capstone`, x86-64 and AArch64) to count instructions and recover functions; the `mowoprotection/disassembly/*` rows cover both.
+
+## Where each part lives in the engine
+
+| Upstream directory | Engine location |
+|---|---|
+| `sdk`, `runtime`, `binary`, `pack`, `license`, `vm`, `common` | `Engine/Source/Security/Protection` (static library) |
+| `packboot` | `Engine/Source/Security/ProtectionPackBoot` (static library, runs before the CRT) |
+| `cli`, `postlink` | `Tools/MowoProtect` |
+| `transforms` | `Tools/MowoProtectionPasses` (built by MBT, not a module) |
+| `tests`, `fuzz`, `benchmarks` | `Tests/MowoProtectionIntegrationTests` |

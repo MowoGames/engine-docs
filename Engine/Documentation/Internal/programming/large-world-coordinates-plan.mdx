@@ -1,0 +1,165 @@
+---
+title: Large world coordinates plan
+sidebarTitle: Large worlds plan
+description: "Design study for double-precision world coordinates: what full doubles cost, the cheaper camera-relative design, and the recommended build order."
+order: 30
+status: in-development
+sources:
+  - Engine/Modules/Math/Include/Vec3.h
+  - Engine/Modules/Math/Include/Mat4.h
+  - Engine/Modules/Math/Include/FTransform.h
+  - Engine/Modules/Components/Include/TransformComponent.h
+  - Engine/Modules/ECS/Include/World.h
+  - Engine/Modules/Game/Include/Scene.h
+  - Engine/Modules/Game/Source/Scene.cpp
+  - Engine/Modules/Game/Include/StreamingManager.h
+  - Engine/Modules/GameHost/Source/MGameEngine.cpp
+  - Engine/Modules/Game/Include/MSaveGame.h
+  - Engine/Modules/Physics/Physics.Build.cs
+  - Engine/Modules/Physics/Source/PhysicsConversions.h
+  - Engine/Modules/Networking/Source/ReplicationManager.cpp
+  - Engine/Modules/Reflection/Include/PropertyReplicator.h
+  - Engine/Modules/Renderer/Include/SceneRendererResources.h
+  - Engine/Modules/SceneRenderer/Source/SceneRenderer.cpp
+  - Engine/Shaders/Private/GBuffer/GBufferFill.hlsl
+verifiedAt: 110ab6c8ad
+---
+
+This is the architect study ROADMAP §37.1 item 2 asks for before any double-precision work starts. It compares a full UE5-style Large World Coordinates conversion with a cheaper design, sizes both against the code at `6b031b6a8`, and recommends one. Nothing here is implemented yet. Effort uses the audit scale (S, M, L, XL); every cost marked "estimate" has not been measured.
+
+<Callout type="note">The double origin offset is implemented; see [World origin and rebasing](/docs/programming/world-origin/). Streaming sources carry the offset, scene files store it, and entity trees are stamped with it. Step 5 is implemented too: `TransformComponent::position` is `MNET_WORLD_POSITION`, which the packed codec sends as absolute int64 millimetres (origin added by the sender and subtracted by the receiver in integers, replication protocol 10), and Spawn bodies carry `positionMm`. Step 6 landed with one deliberate change from the text below: `FrameUBO` gains `ViewOrigin` and a second matrix, `ViewProjectionRel` (the camera translation folded in relative to the render origin), appended at the end. Only the rasterizing vertex stages use it, through `MowoWorldToClip`; every reconstruction (`InvViewProjection`) and reprojection (`PrevViewProjection`) keeps the absolute matrices, whose error is bounded by the local, rebased position magnitude, so there is nothing to shift on a rebase and the 73 reconstruction sites stay untouched. Step 7 was decided, not built: shadow cascades and local-light maps keep absolute matrices because their texels are centimetres wide, and the push-constant passes (particles, point clouds, lightmap apply, debug and editor primitives, the software meshlet rasterizer) keep them too, since `camera-relative-far-test` and `camera-relative-million-test` show no visible error from the converted path alone: with camera-relative on, a scene at 12 km differs from the origin frame in 6 of 9,759 lit pixels (single-pixel rasterization ties on a bar edge) and a scene at 1e6 m in none, while the absolute matrix differs in 1,232 and 7,938. `Vec3d` (`Math/Vec3d.h`) and `Scene::GetEntityAbsoluteLocation` / `SetEntityAbsoluteLocation` exist, and the editor's Details label tooltip and Outliner name tooltip show the exact absolute location. Steps 1, 3 and 4 below are reduced to the checks they list, and the navigation-mesh gap recorded on that page joins step 4. Step 8 is on too: `r.CameraRelative` defaults to true, and `r.CameraRelative.MinDistance` (1024 m, per axis) keeps the render origin at zero below it, so frames near the origin stay bit-identical to the absolute matrices; `r.CameraRelative.Grid` (64 m) snaps the origin above it. Build on that `double` offset; do not replace it.</Callout>
+
+## What the code does today
+
+| Area | State at `6b031b6a8` |
+|---|---|
+| Math | `Vec3`, `Vec4`, `Mat4`, `Quat`, `FTransform` are `float`. Math is header-only with zero dependencies, and must stay that way. |
+| Transforms | `TransformComponent` stores `float` `position`, `rotation`, `scale`, a `float` `worldMatrix`, and three `last*` mirrors that `TransformSystem` memcmps for dirty detection. |
+| World origin | Implemented as a double offset. `World` owns three `double`s (`World::GetOriginOffset`) and is the only copy. `Scene::RebaseWorldOrigin` shifts root transforms and the physics mirror, then adds the shift to that offset. `wp.RebaseDistance` defaults to 8192 m and is on. See [World origin and rebasing](/docs/programming/world-origin/). |
+| Streaming | `StreamingManager::FSource` carries the world's offset and measures distance in doubles, so sectors are absolute. Navigation meshes are not shifted by a rebase (see the known gaps on that page). |
+| Saves | `Scene` writes `origin_x/y/z` when non-zero, and the offset is restored before any entity loads. Entity trees and journal records are stamped with the offset they were taken under. Old saves are local-space with origin zero. |
+| Networking | Implemented (step 5): positions travel as absolute int64 millimetres. Before it, `LocalToWire` cast the absolute sum to `float`, losing 7.8 mm at 100 km. |
+| Physics | Jolt is built without `JPH_DOUBLE_PRECISION`. `PhysicsConversions.h` already routes positions through `JPH::RVec3` (18 call sites), so switching precision changes one header plus the archive. |
+| Renderer | `FrameUBO::View` carries the camera translation. Shaders compute `WorldPos` in absolute `float` and multiply it by `ViewProjection`. 37 shader files (83 sites) multiply by a view-projection; 36 files (73 sites) reconstruct with `InvViewProjection`. 18 shaders hand-mirror a prefix of `FrameUBO`. |
+| Size of a type change | 28,434 `Vec3` tokens in 1,548 files, 4,829 `Mat4` tokens, 367 files that name `TransformComponent`. |
+
+The audit (FINAL_AUDIT §3) lists the rebasing defects as P1 and schedules the fix in Wave 4.
+
+## How much precision float has
+
+The spacing between adjacent `float` values (one ulp) grows with distance from the origin:
+
+| Distance from origin | Float spacing | What it means in practice |
+|---|---|---|
+| 1 km | 0.06 mm | No visible error |
+| 8 km (`wp.RebaseDistance`) | 0.98 mm | Fine for simulation. GPU vertex swim is visible on close-up skinned meshes and shadows when the view matrix carries the translation |
+| 16 km | 1.95 mm | Character movement acceptable; stacked rigid bodies and constraints start to jitter (estimate) |
+| 65 km | 7.8 mm | Physics and animation visibly break |
+| 1,000 km | 62.5 mm | Unusable |
+
+Two separate problems hide in this table. Simulation precision depends on how far objects are from the simulation origin. GPU swim comes from multiplying large world positions by a view-projection that holds a large translation. Rebasing fixes the first; camera-relative rendering fixes the second. Full doubles fix both, but at a much higher cost.
+
+## Option 1: full doubles (UE5 Large World Coordinates)
+
+UE5 changed `FVector` to `double` and added `FVector3f` for GPU and mesh data. The renderer works in "translated world space" (world minus `PreViewTranslation`), and shaders that need absolute positions use double-float pairs (`DoubleFloat.ush`, `LargeWorldCoordinates.ush` in UE 5.8.3). Adopting that design here means:
+
+| Area | Change | Effort |
+|---|---|---|
+| Math | Template `TVec3<T>`, `TMat4<T>`, `TQuat<T>`; `Vec3d`, `Mat4d`, `Quatd`, `FTransformd`; keep `Vec3` as `float` for GPU, mesh and colour data | M |
+| Gameplay types | `TransformComponent` position (UE also doubles rotation and scale) and `worldMatrix` become double; every gameplay API that passes a location (AActor, components, AI, navigation queries, audio emitters, Visual Scripting vector pins) changes type | XL |
+| Reflection and serialization | New double vector property types, data schema version bump, migration of every saved level and prefab | L |
+| Physics | `JPH_DOUBLE_PRECISION` in both `JoltPhysics.Build.cs` (archive rebuild on every platform) and `Physics.Build.cs`; double conversions in `PhysicsConversions.h` | M |
+| Renderer | Translated world space (as in option 2), plus double-float math in shaders that need absolute positions | L |
+| Networking | 64-bit quantization path in `PropertyReplicator.h`, protocol version bump | M |
+| Saves and streaming | Double positions, absolute cell coordinates | M |
+
+Estimated runtime cost (estimates, not measured):
+
+- `TransformComponent` grows by about 140 B (six `Vec3` mirrors and fields doubling, `worldMatrix` from 64 B to 128 B). At 100,000 entities that is about 14 MB and twice the bytes `TransformSystem` memcmps each frame.
+- A 4x4 double multiply costs about twice the float one without AVX2 lanes.
+- Jolt documents a modest slowdown in double mode; budget 5 to 10 % of the physics step until measured.
+- Every GPU mirror (`FrameUBO`, instance buffers, particles) needs explicit float narrowing, and each one missed is a silent layout bug.
+
+Total: XL, touching most modules, with a long tail of conversion bugs.
+
+## Option 2: camera-relative rendering, exact origin, doubles at the boundary
+
+Keep simulation in `float`, local to a per-world origin that rebases near the focus. Make the origin exact, use doubles only where a position leaves the world (saves, streaming, the network, the editor's coordinate display), and render relative to a snapped origin near the camera.
+
+### The pieces
+
+1. **Exact origin.** Keep the `double` offset owned by `World` (it is the only copy today) and require `wp.RebaseGrid` to be a whole number of metres, at least 1. Every offset is then an integer below 2^53, which a `double` holds exactly, so the offset is exact at any distance and identical on server and client. An `int64_t` origin was considered and adds nothing over that.
+2. **Absolute positions at the boundary.** Add `Vec3d` to Math (header-only, no Core include). `World::LocalToAbsolute(const Vec3&)` and `AbsoluteToLocal(const Vec3d&)` are the only conversions. `AActor::GetAbsoluteLocation` and `SetAbsoluteLocation` expose them to gameplay. Saves, streaming sources, sector centres, the replication wire and the editor's Location field use `Vec3d`.
+3. **Camera-relative rendering.** The renderer picks a render origin `O`: the camera position snapped to a power-of-two grid (`r.CameraRelative.Grid`, default 64 m). The view and view-projection matrices drop the large translation (they translate by camera minus `O`). Vertex shaders compute `mul(ViewProjection, float4(worldPos - ViewOrigin.xyz, 1))`, and depth reconstruction adds `ViewOrigin` back. Because `O` is a multiple of 64 m and local positions stay under 16 km, `worldPos - O` is exact in `float`. The result does not change from frame to frame while the camera stays inside a cell, and it does not pop when the cell changes. `WorldPos` varyings and `CameraPosition` stay in local absolute space, so world-anchored effects (GI clipmaps, wind, the world grid, triplanar mapping, water phase that must match the CPU buoyancy mirror) are unchanged. The GPU scene keeps storing local absolute matrices, so a moving camera dirties nothing.
+4. **Rebase without a renderer hitch.** The renderer receives the rebase delta (the offset difference, exact) and applies it to the previous-frame origin, so TAA, motion vectors and history survive a rebase. World-anchored caches (GI clipmaps, probe grids, VSM pages) get one `OnWorldOriginShifted(delta)` call. The shift is a multiple of the rebase grid, so a full invalidation is acceptable because rebases are rare.
+
+### Limits
+
+| Scenario | Option 2 result |
+|---|---|
+| Single-player or co-op where players stay together | Unbounded world size. Content and streaming are the limits, not precision |
+| Listen server, players within about 16 km of the host's origin | 2 mm or better everywhere |
+| Listen server, players spread more than about 32 km apart in one simulation | Precision degrades at the edges. A server cannot rebase for players who are far apart. This is the trigger for option 1 |
+
+### Cost
+
+| Area | Effort | Runtime cost (estimate) |
+|---|---|---|
+| Math (`Vec3d`, conversions) | S | None |
+| Exact offset, Scene rebase fixes | M | One rebase walk per grid crossing, unchanged |
+| Streaming in absolute | S | None |
+| Saves in absolute, version bump | S | None |
+| Network wire from exact origin, 47-bit quantization | M | 2 more bytes per position sent when outside ±2,147 km |
+| Camera-relative rendering | L (83 + 73 shader sites, shadow matrices, every pass that uploads a view-projection) | 3 subtractions per vertex, one `float4` in `FrameUBO` |
+| Physics | None | None |
+
+Total: L, concentrated in the renderer, with almost no runtime cost.
+
+## Rejected alternatives
+
+- **Rebasing only, no camera-relative rendering.** This leaves GPU swim at 2 to 8 km and forces a small `wp.RebaseDistance`, so the world rebases more often, and every rebase invalidates GI caches.
+- **Double Jolt on the server only.** Component layouts would differ between server and client builds, so the shared reflection and wire code would split.
+- **Per-frame unsnapped camera origin.** This dirties every instance matrix every frame, or needs double-float math in every vertex shader.
+
+## Recommendation
+
+Build option 2 for 1.0. It fixes the audit's P1 rebasing defects, removes GPU swim, makes origins exact across server and client, and keeps the door open to option 1. Do not start option 1 unless a project needs one dedicated-server simulation with players more than about 32 km apart. That is an owner decision; record it in the ROADMAP's decisions section (§7.1) when it comes up. Every API added in option 2 (`Vec3d`, `LocalToAbsolute`, `GetAbsoluteLocation`) is one option 1 would also need, so no work is thrown away.
+
+## Build order
+
+Each step builds and passes the gate alone. Run `./mbt.cmd test --filter rebase-test --no-build`, `net-rebase-test` and `net-rebase-prediction-test` after every step.
+
+<Steps>
+<Step title="1. Default rebasing off until fixed (S)">
+Set the `wp.RebaseDistance` default to 0 in `Scene.cpp`. Rebasing stays available for tests that enable it explicitly. This closes the "on by default but breaks open worlds" P1 immediately.
+</Step>
+<Step title="2. Vec3d and absolute conversions (S)">
+Add `Engine/Modules/Math/Include/Vec3d.h` (`double x, y, z`, the same operators as `Vec3`, explicit `ToFloat()` and a `Vec3d(const Vec3&)` constructor, no implicit narrowing). Add `World::LocalToAbsolute` and `AbsoluteToLocal` beside `GetOriginOffset`, and make `Scene` snap every shift to whole metres. New CoreTests case `world-origin-exact-test` `core`: a thousand rebases of 1,024 m round-trip to the exact integer, and `LocalToAbsolute(AbsoluteToLocal(p))` equals `p` within one local ulp at 10,000 km.
+</Step>
+<Step title="3. Scene rebase on the exact origin (M)">
+`Scene::RebaseWorldOrigin` takes an integer metre shift and updates the `World` offset. The `float` accumulator is already gone. Add `AActor::GetAbsoluteLocation` and `SetAbsoluteLocation`. Extend `rebase-test` (`[runtime][physics]`): 200 rebases of a moving body leave its absolute position within 1 mm of an unrebased reference run.
+</Step>
+<Step title="4. Streaming and saves in absolute space (S)">
+`StreamingManager::FSource` gets a `Vec3d` position, and `MGameEngine` converts sources with `LocalToAbsolute`. `MSaveGame` and `ActorSerializer` write absolute `double` positions behind a format version bump, and loading converts back with the current origin. New RuntimeTests cases: `streaming-rebased-test` `runtime` (the same cells load before and after a 50 km rebase) and `save-rebased-test` `runtime` (save at origin A, load at origin B, positions match within 1 mm). Then restore the `wp.RebaseDistance` default to 8192.
+</Step>
+<Step title="5. Exact network wire (M)">
+`LocalToWire` builds the absolute position as `origin * 1000 + round(local * 1000)` in `int64_t` millimetres, with no `float` in between. `WriteScaledFloats` in `PropertyReplicator.h` gets an `int64_t` path with zigzag widths up to 47 bits (±70,000 km). Bump the replication protocol version. Extend `net-rebase-test`: a client at 500 km absolute agrees with the server within 1 mm.
+</Step>
+<Step title="6. ViewOrigin plumbing, behaviour unchanged (M)">
+Append `Vec4 ViewOrigin` and `Vec4 PrevViewOrigin` at the end of `FrameUBO`. Appending keeps the 18 truncated shader mirrors valid. Add `MowoWorldToClip(float3)`, `MowoPrevWorldToClip(float3)` and `MowoClipToWorld(float4)` to `Engine/Shaders/Public/MowoBindings.hlsli`. Convert every view-projection multiply and reconstruction site to the helpers, one shader family per commit. While `r.CameraRelative` is 0, `ViewOrigin` is zero and the matrices are unchanged, so every existing image row must stay identical. That is the acceptance gate for each family.
+</Step>
+<Step title="7. Shadows and secondary views (M)">
+Cascade, local-light and VSM view-projections take the same translation. So do scene captures, planar reflections, the push-constant view-projection in `LightmapApply`, and the path tracer camera. Gate: `./mbt.cmd test --tag shadow --no-build` and `--tag gpu --target RendererTests` unchanged with `r.CameraRelative 0`.
+</Step>
+<Step title="8. Turn camera-relative rendering on (S)">
+`SceneRenderer` computes `O` from the snapped camera and builds translated matrices. On a rebase it shifts `PrevViewOrigin` by the exact delta and calls `OnWorldOriginShifted`. New RendererTests case `camera-relative-far-test` `[renderer][gpu]`: render a skinned mesh and a shadowed cube at local (12000, 0, 12000) with sub-millimetre camera moves across 8 frames. Assert that the per-pixel difference between consecutive frames is below the TAA-off noise floor with `r.CameraRelative 1`, and log (not assert) the swim with 0. Second case `camera-relative-rebase-history-test` `[renderer][gpu]`: a rebase mid-sequence leaves the motion-vector buffer free of a full-screen spike. Then default `r.CameraRelative` to 1.
+</Step>
+</Steps>
+
+## Risks for the reviewer
+
+- **A missed shader site** renders correctly with `r.CameraRelative 0` and offset with 1. Grep for `ViewProjection` and `InvViewProjection` outside the helpers after step 6. The count must be zero except inside `MowoBindings.hlsli`.
+- **Water phase and wind** must keep using local absolute `WorldPos`, never the translated position, or buoyancy drifts from the image (`GerstnerWave.cpp` mirrors the shader).
+- **The GPU scene must not be re-uploaded per frame.** Check that the GPU-scene dirty-upload bytes (`FGpuSceneBufferSync`) are unchanged in a fly-through with `r.CameraRelative 1`.
+- **Save and protocol version bumps** need a loader for the old format. Old saves are local-space with origin zero, which is exactly correct.
+- **`FrameUBO` fields go at the end only.** Inserting one shifts every truncated mirror.

@@ -1,0 +1,37 @@
+---
+title: GPU gate
+description: The self-hosted workflow that runs every gpu-tagged row on a machine with a GPU, how it publishes results, and how the owner registers the runner.
+order: 7
+sources:
+  - .github/workflows/gpu-gate.yml
+  - .github/gpu-gate.ps1
+  - .github/workflows/engine.yml
+  - Tools/MowoBuildTool/src/MowoBuildTool/Commands/TestCommand.cs
+verifiedAt: ddf1c1a43c
+---
+
+The GPU gate is `.github/workflows/gpu-gate.yml`: it runs `mbt build -c <config> --tests` and then `mbt test --tag gpu --no-build --gpu-slots 1` on a self-hosted Windows runner with a GPU, and publishes the result. It is the device-row counterpart of the CPU gate and a narrower sibling of the nightly `full-gate` in `engine.yml`.
+
+It never runs on GitHub's hosted runners. The job needs the labels `self-hosted, windows, mowo-engine, gpu`, which only a runner you register carries, and it is skipped unless the repository variable `ENGINE_GPU_GATE_ENABLED` is `true`.
+
+## What it runs
+
+`.github/gpu-gate.ps1` is the whole gate, and it runs by hand too: `pwsh .github/gpu-gate.ps1 -Configuration debug`. It runs `mbt doctor`, builds, runs the `gpu` rows one at a time (`--gpu-slots 1`, so each row is judged alone on the card), then reads `Output/TestResults/junit.xml` and writes a table of rows, passes, failures and skips into the job summary. It exits with `mbt test`'s code, so a skip fails the gate unless `-AllowSkips` is passed. `-Filter` narrows it to rows whose name contains a string.
+
+The workflow starts by hand (**Run workflow**, with the configuration and an optional filter) and nightly at 04:00 UTC. Its concurrency group is shared by every GPU job, so it queues behind a running gate instead of fighting it for the card.
+
+## What it publishes
+
+- the job summary: the pass, fail and skip counts and the failed row names
+- the artifact `gpu-gate-results`: `junit.xml`, each row's `output.log` and `result.xml`, crash dumps, and any `.actual.png` of a look-gated row that drifted
+
+## Register the runner
+
+The steps are those of [Self-hosted runner](/docs/testing/self-hosted-runner/): a PC that passes `mbt doctor`, the runner started from a logged-in desktop session (a service runs in session 0 with no GPU swap chain), labels `mowo-engine,gpu`, never attached to a public repository. Then:
+
+1. Register the runner with `config.cmd ... --labels mowo-engine,gpu`. One runner with both labels serves `cpu-gate`, `full-gate` and this gate.
+2. Set the variable: `gh variable set ENGINE_GPU_GATE_ENABLED --body true --repo MowoGames/MowoEngine`.
+3. Start it: `gh workflow run gpu-gate.yml --ref dev --repo MowoGames/MowoEngine`, or open the Actions tab and choose **Run workflow**.
+4. Read the summary on the run page, and download `gpu-gate-results` for logs.
+
+To switch it off, set the variable to `false`. The nightly `full-gate` also runs the GPU rows; keep one of the two on a given PC, or stagger them, because both take the same card.

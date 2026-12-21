@@ -1,0 +1,53 @@
+---
+title: The Visual Logger seam
+description: How FVisualLogger records into a ring in Logging, why the timeline model is header-only, how the editor draws shapes, and the tests for each half.
+order: 12
+sources:
+  - Engine/Modules/Logging/Include/VisualLogger.h
+  - Engine/Modules/Logging/Source/VisualLogger.cpp
+  - Engine/Modules/Logging/Include/VisualLogTimeline.h
+  - Engine/Modules/DebugDraw/Include/DebugDraw.h
+  - Engine/Modules/DebugDraw/Source/DebugDrawText.cpp
+  - Engine/Features/VisualLogger/VisualLogger.mfeature
+  - Engine/Features/VisualLogger/Source/VisualLoggerPanel.cpp
+  - Engine/Features/VisualLogger/Source/VisualLoggerModule.cpp
+verifiedAt: 0ff6884be0
+---
+
+The Visual Logger is split along the module DAG so game code can record without depending on anything that views the recording.
+
+## Recording: Logging
+
+`FVisualLogger` (LOGGING_API, a process-wide singleton in `MowoEngine.Logging`) holds a bounded `std::deque` of `FVisualLogEntry` behind a mutex: category, owner, verbosity, text and a vector of plain-float `FVisualLogShape`s (point, line, arrow, box, sphere, text). Plain floats keep Logging below Math's consumers and let an entry be copied out to a viewer in another module. An entry's frame defaults to `kAutoFrame` and is stamped from `FTime::GetFrameNumber()` when recorded; a replay or a test supplies its own.
+
+`IsEnabled()` is one relaxed atomic load and the `MOWO_VLOG*` macros test it before formatting, so a build that never records pays that load per call site. In a release configuration without `MOWO_BUILD_PROFILE` the macros compile to nothing (`MOWO_VISUAL_LOGGER=0`). A category can be silenced at the source (`SetCategoryEnabled`); the viewer's category chips only filter what is already recorded.
+
+The ring drops its oldest entry when full (`SetCapacity`, 20,000 by default), and `Revision()` changes on every mutation so a viewer rebuilds only when something moved.
+
+## Persistence and producers
+
+A recording is `SerializeRecording()`'s blob: magic `VVLG`, version, entry count, then per entry the frame, time, verbosity, three length-prefixed strings and its shapes (kind, `A`, `B`, radius, colour, label), little-endian host layout. `DeserializeRecording` validates every length against the bytes left, caps nothing else, and builds the entries aside before taking the lock, so a refused file leaves the ring untouched; loaded entries bypass `IsEnabled` and get fresh serials. The file type is `EFileType::VisualLog` (`.vlog`); `DefaultRecordingPath` resolves it beside the logs, and the Feature's Save and Load buttons use `Latest`. Bump `kRecordingVersion` when the layout changes; an older reader refuses a newer file.
+
+Engine producers (all gated on `IsEnabled()`, the owner string built only inside the gate): `NavAgentSystem::FinishSlicedRequest` (`AI.Navigation`), `AIPerceptionSystem::DirectAttention` / `ReportNoise` / `ReportDamage` (`AI.Perception`), `BehaviorTreeSystem::StartTree` (`AI.BehaviorTree`) and `PhysicsSystem::BreakConstraint` (`Physics.Constraint`). A release configuration compiles the macros away, which leaves the owner string unused there.
+
+## The timeline model
+
+`FVisualLogTimeline` is header-only and has no state shared across images. It owns the cursor rules: Live pins the cursor to the newest frame, grabbing it (`SetCursor`, `Scrub`, `Step`) leaves Live, a ring that wraps past a held cursor clamps it to the oldest frame, and `Buckets` builds the density strip with the worst verbosity per bucket. It lives in Logging, not in the Feature, so CoreTests assert it without loading an editor module. `NextOwner(owners, current)` is the owner filter's step: the first owner the ring holds, then each next one, then back to all of them (empty); an owner that has fallen out of the ring restarts at the first.
+
+## Viewing: the Editor Feature
+
+`Engine/Features/VisualLogger` is a Feature whose only module is `"type": "Editor"`, with `supportedTargets: ["Editor"]` in the manifest so no Game or Server build can load it and it is disabled by default. It links EditorFramework (the dock panel and Tools menu registries), Miri, DebugDraw and Logging. The panel is custom Miri widgets (scrub bar, category chips, entry list); its dock instance's `Tick` refreshes from `Revision()` and, with Shapes on, draws the cursor frame's shapes through `DebugDraw`; its toolbar's **Owner** button cycles that filter, one creature's history at a time (the AI decision log writes into the category `AI.Decisions` under the owner `Entity <id>`, the spelling the perception and behavior tree entries already use).
+
+## World text in DebugDraw
+
+DebugDraw had no text primitive. `DrawWorldText` queues the string; `EndFrame` expands it into quads of a 3x5 pixel font (`DebugDrawText.cpp`; uppercase, digits and common punctuation, anything else draws `?`) using the basis `SetTextBasis` last received. The level viewport sets that basis from the active pane's camera just before its `EndFrame`, so text faces the camera without DebugDraw knowing about cameras. Each lit pixel is two triangles in both windings, so the glyphs do not depend on culling.
+
+## Tests
+
+| Case | Target | Pins |
+| --- | --- | --- |
+| `visual-logger-test` | CoreTests | ring, queries, categories, shapes, macros |
+| `log-diagnostics-test` | CoreTests | recording round trip, truncated and foreign files, append, file save and load |
+| `visual-log-timeline-test` | CoreTests | cursor, live, wrap, density strip, event stepping, owner stepping |
+| `debug-draw-text-test` | RendererTests | glyph quads, plane of the basis, gates |
+| `visual-logger-feature-test` | MowoEditorTests | manifest load, panel and Tools entry, unload (skips when the Feature is not built: `./mbt.cmd build -t MowoEngine.Features.VisualLogger -c debug`) |

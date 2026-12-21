@@ -1,0 +1,37 @@
+---
+title: Warm open internals (source stamps and dormant scenes)
+description: How a warm open skips decoding sources, streams mesh levels from the derived-data cache, and how background scene tabs release GPU state.
+order: 45
+sources:
+  - Engine/Modules/AssetSystem/Source/ModelResource.cpp
+  - Engine/Modules/AssetSystem/Include/ModelResource.h
+  - Engine/Modules/AssetSystem/Source/MeshAsset.cpp
+  - Engine/Modules/GameHost/Source/MGameEngine.cpp
+  - Engine/Modules/MowoEditor/Source/SceneHydrator.cpp
+  - Engine/Modules/MowoEditor/Source/MEditorEngineDocuments.cpp
+  - Engine/Modules/MowoEditor/Source/MEditorEngine.cpp
+  - Engine/Modules/RHI/Source/GpuMemoryRegistry.cpp
+verifiedAt: 25481b7bcb
+---
+
+This page is for engine developers. The user-facing behaviour is in [Derived Data Cache](/docs/content-pipeline/derived-data-cache/) and [Streaming & Residency](/docs/editor/streaming-and-residency/).
+
+## Source stamps
+
+A model's build entry is keyed by a hash of its source bytes. Computing that hash used to mean reading the whole file (a 1.1 GB OBJ) on every open, only to find the entry. `ModelResource` now keeps a **source-stamp entry** in the DDC: key `srcstamp` over (path, size, modification time), value the 8-byte content hash. `LoadModelCPU` asks for it first (`LookupSourceContentHash`) and builds the `MeshBuildInputHash` from it; the sidecar fingerprint and the directory listings of the model's folders are still folded in, so a changed sidecar or a copied-in Textures folder moves the key. Only when the build entry is missing or rejected does the loader read the file (`readSource`), hash it, and store the stamp. A file with no modification time (a pack member) is never stamped.
+
+`ModelResource::PrimaryLoadFile` returns an empty path for a stamped source, which gives the loader a CPU-only slot instead of a queued read of the whole file; `MGameEngine`'s streamed-mesh loads submit the request the same way. `ModelResource::SourceReadCount`, `SourceParseCount` and `TextureDecodeCount` are the counters the regression row in `AssetPipelineTests.cpp` reads: a warm load moves none of them.
+
+Model textures use the same idea. `PrefetchModelTextures` first asks `TryPrepareTextureWarm`: an `imgstamp` entry over (file stamp, slot, size cap, auto-cutout switch) holds the content hash, final size, BC format, alpha-coverage flag and average colour that `PrepareModelTexture` learned from the pixels, which is everything needed to name the `imgbc` chain (`CompressedMipsKey` is the one function that builds that key). A hit skips the read and the decode; a miss takes the old path and writes the stamp. A roughness map paired with a normal map depends on a second file, so it is never stamped.
+
+## Mesh LOD streaming in the editor
+
+`RegisterMeshStreaming` returns early unless `FMeshStreamingManager::IsDriven()`. `MEditorEngine` sets it driven and steps the manager every tick (`TickMeshStreaming`, on the rendering thread when there is one), with the budget the player uses. A model loaded from the DDC passes `GetEntryVfsPath(buildKey)` as the stream source: the entry file holds the blob verbatim (the integrity record is a sibling file), so the LOD spans the loader read are offsets into it. A mesh with meshlets that is not a virtual mesh still keeps its classic levels, so only meshes without meshlets are evicted.
+
+## Dormant scene tabs
+
+`MEditorEngine::SwitchToSceneTab` calls `SceneHydrator::ReleaseResolvedModels` on the tab it leaves, unless that tab has unsaved changes: every model MeshRenderer drops its GPU mesh, materials and asset reference and keeps its paths. `m_hydratePending` is already set on a switch, so `Hydrate` rebuilds the tab from the DDC when it returns. `TickClosedDocumentAssetRelease` touches the assets of the active tab and of any tab still holding resolved models, so the sweep that follows releases a dormant tab's assets. `EditorDormantSceneTest` pins the release.
+
+## GPU memory by category
+
+`FGpuMemoryRegistry::GetCategoryTotals` classifies each registered allocation (`GpuMemoryCategoryFor`) from its kind, name and whether a texture streamer created it (`FGpuMemoryAssetScope(path, true)`). The classifier is a pure function over names, so a renamed resource moves category: `GpuMemoryRegistryTests.cpp` pins the names it relies on.
