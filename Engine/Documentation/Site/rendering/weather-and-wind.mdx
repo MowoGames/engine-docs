@@ -11,14 +11,15 @@ sources:
   - Engine/Modules/Renderer/Include/WeatherPresets.h
   - Engine/Modules/Renderer/Include/WindSampler.h
   - Engine/Modules/Renderer/Include/WindSources.h
-  - Engine/Modules/Game/Include/WeatherRainAudio.h
+  - Engine/Modules/Game/Include/WeatherAudioBed.h
+  - Engine/Modules/Renderer/Include/BlowingSnow.h
   - Engine/Modules/Game/Include/TerrainComponent.h
   - Engine/Modules/Renderer/Include/WeatherSettings.h
   - Engine/Modules/Renderer/Include/WindField.h
   - Engine/Modules/Renderer/Include/RainSurface.h
   - Engine/Modules/Renderer/Include/GpuGrass.h
   - Engine/Modules/Renderer/Include/Material.h
-verifiedAt: d6595b8426
+verifiedAt: a2b2d8e4af
 ---
 
 A **Weather** actor sets the wind, the rain and the snow for the whole level. Foliage, grass, clouds, particles and cloth move in the same wind, and rain wets the surfaces it reaches, fills puddles and falls around cover, while snow settles on whatever faces up. This page covers the actor, presets and the time-of-day schedule, what reads the wind, local wind sources, the rain and snow rules, vegetation deflection, Visual Scripting, the console variables and the limits.
@@ -35,7 +36,7 @@ Add one Weather actor to the level. It has no visible shape. Its properties set 
 | Wind Direction | 0 to 360 | 0 | The way the air moves, in degrees. 0 blows toward +X and 90 toward +Z |
 | Gustiness | 0 to 1 | 0.4 | 0 is steady air. Higher values send strong gusts across the field |
 | Turbulence | 0 to 1 | 0.3 | Fine, uneven motion on top of the gusts |
-| Weather Preset | 0 to 4 | 0 | 0 Custom uses the values in this table. 1 Clear, 2 Rain, 3 Snow and 4 Storm set the precipitation, cloud cover and fog themselves and scale the wind (see [Presets](#presets-and-the-schedule)) |
+| Weather Preset | 0 to 5 | 0 | 0 Custom uses the values in this table. 1 Clear, 2 Rain, 3 Snow, 4 Storm and 5 Blizzard set the precipitation, cloud cover and fog themselves and scale the wind (see [Presets](#presets-and-the-schedule)) |
 | Transition Seconds | 0 to 600 | 30 | How long a change of preset takes to blend |
 | Use Schedule | on or off | off | Picks the preset from the Day Night actor's clock (see [Presets](#presets-and-the-schedule)) |
 | Schedule | text | empty | The schedule, for example `06:00=clear; 14:30=rain; 20=storm` |
@@ -52,6 +53,8 @@ Add one Weather actor to the level. It has no visible shape. Its properties set 
 | Drying Seconds | 1 to 7200 | 240 | The same measure for drying once the rain stops |
 | Rain Audio Volume | 0 to 1 | 0.7 | The loudness of the rain bed |
 | Rain Audio Clip | audio asset | empty | A looping clip to play instead of the synthesized rain bed |
+| Wind Audio Volume | 0 to 1 | 0.7 | The loudness of the wind bed |
+| Wind Audio Clip | audio asset | empty | A looping clip to play instead of the synthesized wind bed |
 
 Only the first enabled Weather actor counts. With none placed, the level keeps the older look: the analytic sway from the `r.Wind.*` variables, no rain and dry surfaces. Removing the actor dries the ground at once.
 
@@ -68,12 +71,13 @@ A preset is a whole sky in one setting. Pick one in **Weather Preset**, or switc
 | Rain | Moderate rain | 1.3 times your speed, at least 0.45 gusty | Heavier clouds, 1.6 times the fog |
 | Snow | Moderate snow | 0.8 times your speed | Heavier clouds, 1.8 times the fog |
 | Storm | Full rain | 2.5 times your speed, at least 0.85 gusty | Full cloud cover, 2.2 times the fog |
+| Blizzard | Full snow | 3 times your speed, at least 15 m/s and 0.9 gusty | Full cloud cover, 2.2 times the fog, and a white-out (see [Blowing snow](#blowing-snow)) |
 
 A preset scales and floors your wind rather than replacing it, so the heading and the base speed you set still count. It raises the placed Volumetric Cloud actor's coverage but never lowers it, so an overcast sky you authored stays overcast under Clear. It multiplies the placed Exponential Height Fog actor's density. With no cloud or fog actor placed, those two parts have nothing to act on.
 
 ### Schedule
 
-Turn on **Use Schedule** and the Day Night actor's clock chooses the preset. Write one `hour=preset` entry per change, separated by semicolons, with hours from 0 to 24 (`6`, `06:00` and `6.5` all work) and presets `clear`, `rain`, `snow` or `storm`:
+Turn on **Use Schedule** and the Day Night actor's clock chooses the preset. Write one `hour=preset` entry per change, separated by semicolons, with hours from 0 to 24 (`6`, `06:00` and `6.5` all work) and presets `clear`, `rain`, `snow`, `storm` or `blizzard`:
 
 ```
 06:00=clear; 14:30=rain; 20=storm
@@ -83,7 +87,7 @@ Each entry holds until the next, and the list wraps past midnight, so the storm 
 
 ### Forecast
 
-Turn on **Forecast Enabled** and the weather runs through periods of random length between Forecast Min Hours and Forecast Max Hours, each with a preset drawn from **Forecast Weights** (`clear`, `rain`, `snow` or `storm`, each `=` a weight). The forecast wins over the schedule. It counts game hours on the Day Night clock, days included, so it carries on across midnight and across a save: the same seed and the same clock give the same weather. A storm never follows clear skies directly; the draw becomes rain and the storm can come after it. Without a Day Night actor the forecast counts game time from the start of the level.
+Turn on **Forecast Enabled** and the weather runs through periods of random length between Forecast Min Hours and Forecast Max Hours, each with a preset drawn from **Forecast Weights** (`clear`, `rain`, `snow`, `storm` or `blizzard`, each `=` a weight). The forecast wins over the schedule. It counts game hours on the Day Night clock, days included, so it carries on across midnight and across a save: the same seed and the same clock give the same weather. A storm never follows clear skies directly; the draw becomes rain and the storm can come after it. Without a Day Night actor the forecast counts game time from the start of the level.
 
 Weather zones and the gameplay weather that vehicles and AI read are on [Open-world environment](/docs/gameplay/open-world-environment/).
 
@@ -155,7 +159,14 @@ Wetness, puddles and snow cover are one state for the whole scene, so the ground
 
 Snow settles on what faces up. The snow **cover** builds toward the snowfall's intensity over the build-up time and melts slowly afterwards, and rain on snow melts it quicker than clear sky does, at the rate the ground wets. Covered surfaces turn white and rough, patchy at the edge of a thin cover and solid when it is thick, and metal under snow loses its sheen. Walls and slopes stay mostly bare. The same cover map as for rain keeps a roofed floor free of snow.
 
-Falling flakes fill a box around the camera at high intensity, with up to 6000 (`r.Snow.Flakes.Count`). They drift with the wind and sway on their way down. Snow cover builds whether or not flakes are drawn.
+Falling flakes fill a box around the camera at high intensity, with up to 6000 (`r.Snow.Flakes.Count`). They drift with the wind and sway on their way down. Snow cover builds whether or not flakes are drawn. A flake is a soft round dot that its own speed draws out into a short trail, lit by the sky and by the sun the clouds let through.
+
+### Blowing snow
+
+Wind moves snow without a setting of its own: it follows the snow and the wind the level already has, so the Blizzard preset, a Custom sky and a weather zone all get it.
+
+- **Drifting snow.** Once snow lies on the ground and the wind passes 5 m/s, ribbons of loose snow stream along it, at full strength from 14 m/s. `r.Snow.Drift` 0 hides them and `r.Snow.Drift.Count` (5000) sets how many are drawn.
+- **White-out.** Heavy snowfall in the same wind closes the view: at its strongest, things fade out near 130 m. It is a second layer over the level's Exponential Height Fog, or a fog of its own in a level without one, coloured by the sky. The first 4 m around the camera stay clear, so a small room does not fill with haze.
 
 ### Cover
 
@@ -186,6 +197,8 @@ The rain bed is a 2D sound that plays in the game while it rains. It is not play
 - **Without a clip**, the engine synthesizes the bed from filtered noise and sparse droplets. The engine ships no rain file, and the bed does not repeat audibly.
 - **With a clip**, the clip loops. If it cannot load, the engine logs a warning and uses the synthesized bed.
 - **Under cover**, the bed fades to 45 percent of its level and loses its highs, so it sounds as if heard from inside. The test is a physics ray straight up from just above the listener, 30 m long. Any collider overhead counts, so a roof must have collision to muffle the sound.
+
+The wind has a bed of its own, louder and higher as the wind and its gusts grow, silent below about 6 m/s. **Wind Audio Volume** and **Wind Audio Clip** set it the same way, and a roof muffles it the same way.
 
 ## Visual Scripting
 
