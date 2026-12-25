@@ -13,7 +13,7 @@ sources:
   - Engine/Modules/Renderer/Include/RenderFrameData.h
   - Engine/Modules/Renderer/Include/AntiAliasingResolve.h
   - Engine/Modules/SceneRenderer/Include/ISceneRenderer.h
-verifiedAt: 4c2986a8d6
+verifiedAt: 9425279750
 ---
 
 Mowo can render at a lower internal resolution and reconstruct the output with a temporal upscaler, or render at native resolution and resolve aliasing with TAA, FXAA or SMAA. As in Unreal Engine, two cvars split the choice: `r.AntiAliasingMethod` says what anti-aliases (None, FXAA, SMAA or TAA), `r.Upscaler` says what resolves TAA and scales the image (TAAU, FSR, DLSS, MetalFX, or None, which resolves nothing temporal). `r.UpscalerQuality` picks the render resolution, or Auto upscaling (`r.Upscaler.AutoQuality`) picks it from the output resolution.
@@ -55,9 +55,9 @@ TAAU is Mowo's own temporal upscaler, following the design of Unreal Engine's Te
 
 1. Each output pixel gathers the 3x3 render pixels around where it falls, through a cache in group shared memory, and weighs each by a Gaussian of its distance **in output pixels**, so the reconstruction filter stays one output pixel wide whatever the upscale ratio.
 2. The history lives at output resolution. It is reprojected with the motion of the nearest surface in the 3x3 neighbourhood, and a pixel without motion vectors (sky, holes) is reprojected through the camera. A pixel that moves less than a hundredth of a pixel reads its history texel exactly; only a moving pixel resamples it with Catmull-Rom, so a still image does not soften frame after frame.
-3. Disocclusion reads the engine's shared history-validity signal, the same one Global Illumination, the reflections and the shadows read, instead of a depth test of its own. It reads the signal of the surface whose motion it follows, and only for a pixel that moves: with the camera and the object still nothing can be uncovered, and a wire thinner than a pixel is anti-aliased by averaging the frames that see it with the frames that miss it.
+3. Disocclusion reads the engine's shared history-validity signal, the same one Global Illumination, the reflections and the shadows read, instead of a depth test of its own. It reads the signal of the surface whose motion it follows, and asks only whether something stood in front of that surface last frame. A wire thinner than a pixel is missed in some frames and the wall behind it is found in its place; nothing hid the wire, so the history stays and the average of those frames is its anti-aliasing.
 4. The history is clipped to the neighbourhood's colour box in YCoCg: the min/max box intersected with the mean plus or minus `r.TAA.ClampGamma` standard deviations, in a tonemapped working space so highlights do not dominate.
-5. A second history target keeps, per pixel, how many samples the history holds (negative when the pixel was moving) and a running luma moment. **Anti-ghost**: a pixel that is still now but whose history belonged to a moving object keeps at most `r.TAA.AntiGhost.Samples` of it, so a mover leaves no trail over a background the colour box cannot tell apart from it. **Anti-flicker**: on a still pixel whose luma swings around its moment (sub-pixel highlights, thin geometry the jitter finds and loses) the box is opened by that swing and the current frame is damped, so it settles on its average.
+5. Two more history targets keep, per pixel, how many samples the history holds (negative when the pixel was moving) and the range its luma covered over the last jitter cycle. **Anti-ghost**: a pixel that is still now but whose history belonged to a moving object keeps at most `r.TAA.AntiGhost.Samples` of it, so a mover leaves no trail over a background the colour box cannot tell apart from it. **Anti-flicker**: a still pixel whose luma stays inside that range (sub-pixel highlights, thin geometry the jitter finds and loses) has its box opened to the range and keeps more samples, so it settles on its average. A lighting change leaves the range, and the pixel follows it as fast as any other.
 6. The jitter sequence has at least 16 phases and lengthens with the upscale ratio (`ceil(8 x ratio²)`), so the samples cover the output grid.
 
 | Variable | Default | Effect |
@@ -66,7 +66,7 @@ TAAU is Mowo's own temporal upscaler, following the design of Unreal Engine's Te
 | `r.TAA.MotionSamples` | 4 | The history cap for a pixel moving one output pixel a frame |
 | `r.TAA.ClampGamma` | 1.25 | Width of the history box in standard deviations. Lower removes ghosting and adds flicker; below 0 keeps the plain min/max box. |
 | `r.TAA.AntiGhost.Samples` | 1 | Samples a pixel keeps of a moving object's history once it is still background again. Below 0 turns it off. |
-| `r.TAA.AntiFlicker` | 2 | Damping of still pixels whose brightness swings. 0 turns it off. |
+| `r.TAA.AntiFlicker` | 2 | Lets still pixels whose brightness swings between the same bounds, such as wires and railings, settle on their average over more frames. A lighting change is still followed at once. 0 turns it off. |
 | `r.TAA.UpsampleSharpness` | 0.25 | RCAS on the output when nothing else sets a strength. The history stays unsharpened. |
 
 All of them are on **Project Settings > Engine > Upscaling**. A history or input pixel that is not a finite number (NaN or infinity) is dropped instead of being carried into later frames.
@@ -84,7 +84,7 @@ Noisy effects (ambient occlusion first) draw their per-pixel noise from one engi
 Every temporal method reads one mask that marks the pixels whose history cannot be trusted. TAAU and the scene's TAA use it, DLSS receives it as its bias mask, FSR as its reactive mask and MetalFX as its reactive mask. The mask is the larger of two terms:
 
 - **Translucency.** The difference between the scene before and after translucency, water and particles, which carry no motion vectors.
-- **Disocclusion and motion edges.** One minus the shared history-validity signal, the same one Global Illumination, the reflections, the ray-traced shadows and the virtual shadow maps read. It marks a pixel whose previous depth or normal does not match last frame's surface where it came from, and a pixel on a jump between differently moving neighbours. That jump is measured on each surface's own motion with the camera's taken off, so a camera that translates does not mark every edge between near and far as reactive. The mask keeps no depth history of its own.
+- **Disocclusion and motion edges.** One minus the shared history-validity signal, the same one Global Illumination, the reflections, the ray-traced shadows and the virtual shadow maps read. It marks a pixel whose surface was hidden behind something closer last frame, and a pixel on a jump between differently moving neighbours. That jump is measured on each surface's own motion with the camera's taken off, so a camera that translates does not mark every edge between near and far as reactive. The mask keeps no depth history of its own.
 
 Mesh particles carry no entity, so the velocity pass gets each one's previous pose from the simulation step that placed it (position and spin walked back by one step). They are resolved with real motion vectors instead of being reprojected as if they stood still; a particle younger than one step has no history and draws with the camera term alone.
 
