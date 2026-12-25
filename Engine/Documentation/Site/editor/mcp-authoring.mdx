@@ -5,7 +5,7 @@ description: Create and edit assets, material graphs, Visual Scripting graphs, p
 order: 25
 sources:
   - Engine/Modules/EditorFramework/Include/McpServer.h
-verifiedAt: d481a0cbf0
+verifiedAt: b6dea79266
 ---
 
 The [MCP server](/docs/editor/mcp-server/) lets an AI agent drive the editor. These tools are the authoring half: with them an agent can make the assets of a game, not only place actors. Every tool changes the same files and registry the Asset Browser does, so the sidecar that carries an asset's id, redirectors, delete safety and hot reload all behave as they do for a person.
@@ -28,7 +28,7 @@ The [MCP server](/docs/editor/mcp-server/) lets an AI agent drive the editor. Th
 | `asset_rename` | Edit | New file name, same folder; keeps id, sidecar and generated shader, leaves a redirector |
 | `asset_move` | Edit | Moves an asset or folder to another Content folder |
 | `asset_duplicate` | Edit | Copies an asset; the copy gets its own id |
-| `asset_delete` | Full | Moves to `Saved/Trash` (undoable), refuses while other assets reference it |
+| `asset_delete` | Full | Moves to `Saved/Trash` (undoable; deletions older than 30 days are removed on the next delete), refuses while other assets reference it |
 
 `asset_rename` and `asset_move` take `fix_references` to rewrite every path that named the old location; without it the redirector keeps those paths working. `asset_delete` lists the assets that reference the target and refuses; pass `force` to delete anyway, and the result reports what broke.
 
@@ -41,11 +41,13 @@ The [MCP server](/docs/editor/mcp-server/) lets an AI agent drive the editor. Th
 | `visual_script` | `parent_class` (any native or Visual Script class), `event` |
 | `animation_controller`, `ui_document`, `curve` | none |
 | `data_table` | `row_type`, a reflected struct (`datatable_row_types`) |
-| `data_asset` | `data_type`, a reflected struct |
+| `data_asset` | `data_type`, a C++ data asset class such as `MItemDefinition`, or a reflected struct |
 | `input_action` | `value_type`: Button, Axis1D, Axis2D, Axis3D |
 | `input_mapping_context` | `priority` |
 
-Any other text asset type takes `yaml`, the YAML document text. A prefab is made with `prefab_create_from_actors`; levels with `new_level` (`template` outdoor, blank or empty) and `save_level`.
+Any other text asset type takes `yaml`, the YAML document text. A prefab is made with `prefab_create_from_actors`; levels with `new_level` (`template` outdoor, blank or empty) and `save_level`. `save_level` makes the folders its `path` names.
+
+The content of an enabled Feature can be read by its own path, such as `Features/Winter/Scenes/WinterYard.scene`: `open_level` opens it, and a material, texture or sound there can be assigned. It cannot be written: give `save_level` a `path` under `Assets/` to keep a copy.
 
 ## Materials
 
@@ -127,14 +129,16 @@ Everything a small game needs can be done through the tools; none of it needs th
 | UI and HUD | `ui_widget_types` (Read), `asset_create` type `ui_document`, `asset_add_node`, `asset_set_property` |
 | Input | `asset_create` types `input_action` and `input_mapping_context` |
 | Audio, physics, animation, particles | `asset_create`, `asset_add_node`, `component_add` and `set_property` on the component |
-| Lighting, sky, post, volumes, navigation | `spawn_actor`, `set_property`, `navmesh_build` (async; returns when the bake has ended) |
+| Lighting, sky, post, volumes, navigation | `spawn_actor`, `set_property`, `navmesh_build` |
+| Terrain and foliage | `terrain_import`, `terrain_brush`, `foliage_brush` (see [below](#terrain-and-foliage)) |
+| AI | `asset_create` types `BehaviorTree` and `StateTree` from `yaml`, edited with `asset_add_node`, `asset_set_property` and `asset_move_node`; `navmesh_build`; `ai_debug_dump` (Read) while playing |
 | Save games | `savegame_list` (Read), `savegame_delete` (Full) |
 | Localization | `localization_list`, `localization_get` (Read), `localization_set` (a key, or remove it), `localization_gather` (Edit: runs `mbt localize extract`) |
 | Project settings and plugins | `settings_get`, `settings_set`, `feature_set_enabled` |
-| Playing | `pie_start`, `viewport_pie_input`, `wait_frames`, `pie_call` (`class`, `function`, optional `target` actor name and `arguments` object: runs any `AICallable` or `CallInEditor` function on the actor, in the Play world while playing and in the edited level otherwise, or statically without a target; it is held to that function's access level, and a `CallInEditor` function with no `AIAccess` needs Edit), `screenshot`, `read_log`, `pie_stop` |
+| Playing | `pie_start`, `viewport_pie_input`, `wait_frames`, `pie_call` (`class`, `function`, optional `target` actor name and `arguments` object: runs a reflected function on the actor, or on its component when `class` names one, in the Play world while playing and in the edited level otherwise, or statically without a target; an object argument is an actor's name or id, which also stands for its component when the function takes one, or the path of a data asset; it is held to that function's access level, a `CallInEditor` function with no `AIAccess` needs Edit and any other unmarked function needs Full; `ScriptHidden` functions are refused), `screenshot`, `read_log`, `pie_stop` |
 | Checking | `assert_property`, `assert_actor` (Read; fail with `assertion_failed` and the actual value, so `tool_batch` stops there), `run_tests` |
-| Cook and package | `package_project` (Full: runs `mbt package`, returns when it ends with the tail of its output) |
-| Source control | `source_control_status` (Read), `source_control_commit` (Full: stages the paths you name and commits; never pushes; Git only) |
+| Cook and package | `package_project` (Full: runs `mbt package`; answers the tail of its output) |
+| Source control | `source_control_status` (Read: the branch and the changed files under the project folder, with paths `source_control_commit` takes), `source_control_commit` (Full: stages the paths you name and commits; never pushes; Git only) |
 
 Paths are confined to the project, process tools run without a shell and take bounded arguments, and every text a tool accepts has a length limit. Every call to an Edit or Full tool is one undo step named after the tool, so `undo` steps it back; inside `transaction_begin` the edits join that transaction instead.
 
@@ -147,7 +151,59 @@ Paths are confined to the project, process tools run without a shell and take bo
 5. `material_create` `Assets/Materials/Gold.mat`; inside `transaction_begin` / `transaction_end`, `component_add` a `MeshRenderer` to the pickup and `material_assign` the material, so one `undo` removes both.
 6. `pie_start`, `viewport_pie_input` a key press, `wait_frames`, `assert_actor` and `assert_property` on `Transform.position`, then `pie_stop`.
 
-The `editor-mcp-game` test (`MowoEditorTests -tc=editor-mcp-game`) runs exactly this against the real editor.
+### The same in one request
+
+A tiny level, from nothing: ground, sky and a player start from the template, a gold crate, saved, played and photographed. The edits are one batch, so one `undo` takes them back.
+
+```json
+{ "name": "new_level", "arguments": { "template": "outdoor" } }
+```
+
+```json
+{ "name": "tool_batch", "arguments": { "label": "Tiny level", "atomic": true, "results": "failed", "steps": [
+  { "tool": "material_create", "label": "gold", "arguments": { "path": "Assets/Materials/Gold.mat", "base_color": [1.0, 0.77, 0.34, 1.0], "metallic": 1.0, "roughness": 0.3 } },
+  { "tool": "spawn_actor", "label": "crate", "arguments": { "class": "AStaticMeshActor", "name": "Crate", "position": [0, 0.5, 6] } },
+  { "tool": "set_property", "arguments": { "actor": "Crate", "path": "MeshRenderer.mesh_type", "value": "cube" } },
+  { "tool": "material_assign", "arguments": { "actor": "Crate", "material": "Assets/Materials/Gold.mat" } },
+  { "tool": "set_property", "arguments": { "path": "Environment.game_mode", "value": "AGameMode" } }
+] } }
+```
+
+```json
+{ "name": "save_level", "arguments": { "path": "Assets/Scenes/Tiny.scene" } }
+```
+
+```json
+{ "name": "tool_batch", "arguments": { "steps": [
+  { "tool": "pie_start" },
+  { "tool": "viewport_pie_input", "arguments": { "actions": [ { "type": "key", "key": "W", "state": "press", "hold": 30, "at": 0 } ] } },
+  { "tool": "wait_frames", "arguments": { "frames": 30 } },
+  { "tool": "assert_actor", "arguments": { "actor": "Crate" } },
+  { "tool": "screenshot", "arguments": { "width": 1280, "nooverlays": true } },
+  { "tool": "read_log", "arguments": { "level": "warn" } }
+], "continue_on_error": true } }
+```
+
+```json
+{ "name": "pie_stop", "arguments": {} }
+```
+
+The calls are the same with the editor window open and with `--headless`.
+
+## Terrain and foliage
+
+The Landscape and Foliage brushes work by position, so no mouse is involved. Both are Edit, one undo step a call, and take `path`: a list of `[x, z]` points in world metres. One point is one dab; between two points the brush keeps dabbing.
+
+| Tool | What it does |
+| --- | --- |
+| `terrain_brush` | `tool` `raise` or `lower` by `strength` metres a dab, `smooth`, `flatten` (to `height`, or to the slope of the ground without it), `noise`, `erode`, or `paint` the weight layer `layer` (0 to 7). `radius` and `falloff` shape the brush, `actor` names the terrain |
+| `foliage_brush` | `tool` `paint`, `erase` or `density` (evens an area out). `mesh` is what to scatter: the level gets a foliage type for it when it has none; `type` names an existing one. `radius` up to 64 metres, `density` multiplies the type's own |
+
+```json
+{ "name": "terrain_brush", "arguments": { "tool": "raise", "path": [[40, 40], [60, 45]], "radius": 20, "strength": 2 } }
+```
+
+A stroke takes at most about a second and a half; a longer one answers `done: false` and `next_point`, the place to go on from. For a whole landscape import a heightmap with `terrain_import`. The spacing, scale and slope limits of a foliage type are properties of the level's foliage actor (`PaintedFoliage.types[0]`).
 
 ## Weather, world, streaming and accessibility
 
@@ -235,8 +291,8 @@ UI documents, sequences, animation graphs, particle systems and every other text
 
 | Tool | Access | What it does |
 | --- | --- | --- |
-| `asset_get_property` | Read | The root nodes; one node's properties and children; one property |
-| `asset_set_property` | Edit | One property; `null` removes it |
+| `asset_get_property` | Read | The root nodes; one node's properties and children; one property. For a data asset of a C++ class without `node`, its fields by name |
+| `asset_set_property` | Edit | One property; `null` removes it. For a data asset of a C++ class without `node`, a field of the class or a part of one (`Stats[0].value`), checked against its type |
 | `asset_add_node` | Edit | A child node (or a root) with initial properties |
 | `asset_remove_node` | Edit | A node and its children |
 

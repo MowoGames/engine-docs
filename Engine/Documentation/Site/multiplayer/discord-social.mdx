@@ -8,7 +8,7 @@ sources:
   - Engine/Modules/Networking/Include/SocialSupport.h
   - Engine/Modules/Networking/Include/OnlineService.h
   - Engine/Modules/Networking/Include/MPlatformSubsystem.h
-verifiedAt: 110ab6c8ad
+verifiedAt: 5d3b72bfb5
 ---
 
 The `DiscordPlatform` Feature wraps the Discord Social SDK. Beyond rich presence it gives a game Discord sign-in, lobbies with a voice call, a mirrored text channel, a friends and relationship list and join invites. All of it is reached through `MPlatformSubsystem` (Visual Scripting nodes) or the small interfaces in `SocialService.h`, so a game and its tests never include the SDK.
@@ -37,6 +37,14 @@ Discord does not load in a headless process: it is a user-session SDK.
 
 The flow is the same each launch: a stored token is tried first, a token close to expiry is refreshed with its refresh token, and only when both fail does the player see a prompt. A token granted narrower scopes than the project now needs is not reused. When Discord reports the token expired mid-session it is refreshed in place. Provisional tokens are never written to disk.
 
+- **A lost connection** does not sign the player out. The engine reconnects, one second later at first and then up to a minute apart; a first sign-in gives up after about a minute with a reason.
+- **A withdrawn token** (the player removed the game in Discord's settings) is refreshed once, and then the player is asked again.
+- **A provisional sign-in** lasts an hour. In C++, set `RenewExternalToken` on the `FSocialAuthRequest` to hand over a new identity token when it runs out; otherwise `GetDiscordAuthState` turns to 6 and your game calls `SignInDiscord` again.
+
+Signing in through the browser works without the Discord app on the machine. The profile card and the overlay need the app.
+
+Discord accounts are for players of 13 and over, and older in some countries. If your game is also for younger children, ask for the age before you offer to sign in.
+
 Tokens are stored through the engine's credential store, per application id, never in a project file or the config: Windows Credential Manager on Windows, and on macOS a file in the user's state folder that only that user can read (`FPlatformCredentialStore::IsProtectedByOS` is false there, so it is not encrypted at rest). `SignOutDiscord` disconnects, leaves the lobby and forgets the token.
 
 ## Lobbies
@@ -44,8 +52,10 @@ Tokens are stored through the engine's credential store, per application id, nev
 A Discord lobby is joined by a secret, not listed: Discord has no lobby search. A game finds lobbies through invites and the Join button on a friend's profile.
 
 - `CreateDiscordLobby(maxMembers)` makes a lobby with a random secret and makes this client the owner. `GetDiscordLobbySecret`, `GetDiscordLobbyId` and `GetDiscordLobbyOwnerId` read it back.
-- `JoinDiscordLobbyBySecret(secret)` joins. A closed or full lobby is left again at once and the join reports failure.
-- `InviteToDiscordLobby(userId, message)` publishes the lobby as the player's activity (party, size and a `lobby:` join secret) and sends the invite. When the friend accepts, or presses Join, the engine joins the lobby with that secret. The same activity slot carries a Steam host's join secret, so the most recent advertisement wins.
+- `JoinDiscordLobbyBySecret(secret)` joins. A closed or full lobby is left again at once and the join reports failure. One join runs at a time: a second one is refused until the first is answered or `LeaveDiscordLobby` gives it up.
+- `InviteToDiscordLobby(userId, message)` publishes the lobby as the player's activity (party, size and a `lobby:` join secret) and sends the invite. When the friend accepts, or presses Join, the engine joins the lobby with that secret. The same activity slot carries a Steam host's join secret, so the most recent advertisement wins. The card's head count follows the lobby, and leaving takes the lobby off the card.
+- **Ask to Join.** A pending invite can also be a friend asking to join you: `IsPendingDiscordInviteRequestAt(index)` tells the two apart, and `AcceptDiscordInvite` then lets the friend in instead of moving you.
+- A Join that starts the game waits until the sign-in is through, and one accepted while you are in another lobby leaves that lobby first.
 - `SetDiscordLobbyData`, `GetDiscordLobbyData` and `SetDiscordLobbyJoinable` are owner only. Discord has no separate lobby-edit call, so the owner re-publishes the whole metadata map. Keys starting `mowo.` are reserved.
 - Discord lobbies have no owner of their own. The creator is recorded in the lobby metadata. If the owner leaves, the member with the lowest id takes over so every client agrees without talking. `TransferDiscordLobbyOwnership` hands it over deliberately.
 - `GetDiscordLobbyMemberCount`, `…IdAt` and `…NameAt` list the roster.

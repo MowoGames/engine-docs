@@ -8,6 +8,8 @@ sources:
   - Engine/Modules/EditorFramework/Scope/McpBatch.h
   - Engine/Modules/EditorFramework/Source/McpServer.cpp
   - Engine/Modules/EditorFramework/Source/McpBatch.cpp
+  - Engine/Modules/EditorFramework/Scope/McpOperations.h
+  - Engine/Modules/EditorFramework/Source/McpOperations.cpp
   - Engine/Modules/MowoEditor/Source/EditorMcpSubsystem.h
   - Engine/Modules/MowoEditor/Source/EditorMcpService.h
   - Engine/Modules/MowoEditor/Source/EditorMcpService.cpp
@@ -18,7 +20,7 @@ sources:
   - Engine/Modules/MowoEditor/Source/EditorMcpAgentSurface.h
   - Engine/Modules/MowoEditor/Source/McpToolCatalog.h
   - Engine/Modules/MowoEditor/Source/McpDocsIndex.h
-verifiedAt: f3752fb553
+verifiedAt: f7401ff017
 ---
 
 The user-facing guide is [MCP server](/docs/editor/mcp-server/): how to turn it on and what agents can do. This page is for someone changing the server or adding a tool.
@@ -44,7 +46,11 @@ A tool that needs frames to finish (Play to start, a high-resolution screenshot)
 
 `FMcpProtocol` implements JSON-RPC 2.0, server name `mowo-editor`. `initialize` negotiates 2025-11-25 (the newest) or 2025-06-18: a client asking for one of them gets it, any other version gets 2025-11-25. A later HTTP request may carry `MCP-Protocol-Version`; a version the server does not speak, or one different from the session's, is answered 400. It dispatches `initialize`, `ping`, `tools/list`, `tools/call`, `resources/list`, `resources/templates/list`, `resources/read`, `prompts/list` and `prompts/get`, and refuses JSON-RPC batches. A notification gets an empty reply, which a transport turns into no body.
 
-The four list methods are paged, 100 rows a page; `nextCursor` names the next page and an unknown cursor is invalid params (-32602). A tool row carries `title`, `annotations` (`title`, `readOnlyHint` for Read tools, `destructiveHint` for Full tools), an `inputSchema` with `$schema` set to JSON Schema 2020-12 and `_meta` with `com.mowoengine/toolset` and `com.mowoengine/access`. With `editor.mcp.ToolSearch` on (bool, default off, Editor Preferences scope) `tools/list` holds only `list_toolsets`, `describe_tools` and `call_tool`; every tool stays callable by name.
+The four list methods are paged, 100 rows a page; `nextCursor` names the next page and an unknown cursor is invalid params (-32602). A tool row carries `title`, `annotations` (`title`, `readOnlyHint` for Read tools, `destructiveHint` for Full tools), an `inputSchema` with `$schema` set to JSON Schema 2020-12 and `_meta` with `com.mowoengine/toolset`, `com.mowoengine/access` and `com.mowoengine/headless`. With `editor.mcp.ToolSearch` on (bool, the default, Editor Preferences scope) `tools/list` holds `list_toolsets`, `describe_tools`, `call_tool` and the tools marked `FMcpTool::Core` (`FMcpToolRegistry::MarkCore`, called at the end of the editor's registration); every tool stays callable by name. A tool with a `NeedsWindow` reason is refused while the registry is `SetHeadless`.
+
+### Operations
+
+`FMcpProtocol::Poll` answers a call that is still Pending after `skDetachSeconds` (2, or `params._meta["com.mowoengine/waitSeconds"]`) with an operation id (`Detach`) and keeps polling the handler. `FMcpOperations` holds the state, the last progress and the result; `operation_status` and `operation_cancel` read it, held to the access level of the operation's tool. A detached call no longer belongs to its connection, only to its session. A tool whose operation runs answers `busy`. A tool that bounds its own wait sets `OwnsWait`. A registry without `operation_status` never detaches.
 
 ### Cancellation and progress
 
@@ -83,11 +89,11 @@ A tool that does not declare an access level is treated as `Full`. Declare the l
 
 ## Batches
 
-`tool_batch` runs up to `FMcpBatch::skMaxSteps` (16) tool calls in one request; a step still Pending is waited on for at most `skMaxStepFrames` (3600) frames. Each step is `{tool, arguments?, label?}`, and a step's arguments can refer to an earlier step's result (`ResolveRefs`). A batch cannot contain `tool_batch` (`nested_batch`), only one batch runs at a time (`busy`), and every step is admitted against the level the batch itself was admitted at (`FMcpBatch::Admit`).
+`tool_batch` runs up to `FMcpBatch::skMaxSteps` (200) tool calls in one request; a step still Pending is waited on for at most `skMaxStepSeconds` (1800) seconds. The edits of steps that run without waiting share one undo step (`FMcpBatchRun::CloseUndo` ends it before a step that waits or is not `Undoable`). Each step is `{tool, arguments?, label?}`, and a step's arguments can refer to an earlier step's result (`ResolveRefs`). A batch cannot contain `tool_batch` (`nested_batch`), only one batch runs at a time (`busy`), and every step is admitted against the level the batch itself was admitted at (`FMcpBatch::Admit`).
 
 ## Undo
 
-`FMcpProtocol::RunHandler` wraps every Edit or Full tool call in one undo step through `FMcpUndo` / `IMcpUndoStep` (`McpServer.h`). `FEditorMcpService` installs the editor's opener, which calls `MEditorEngine::AutoBeginToolStep` and `AutoEndToolStep`: a compound on `FEditorTransactionBus` named after the tool. An empty compound records nothing; a failed or cancelled call is cancelled and reverts what it applied. While an agent transaction (`transaction_begin`) is open the edits go into it. A call that waits for frames is wrapped per frame, never held open across frames. These are not wrapped: `undo`, `redo`, `transaction_begin`, `transaction_end`, `transaction_cancel`, `open_level`, `new_level`, `pie_start`, `pie_stop`, `console`, `run_script`, `run_tests`, `compile_game_module`, `editor_quit`, `viewport_pie_input`, `ui_click`, `ui_type`, `ui_key`. `tool_batch` steps are each their own step. A tool does not open its own transaction.
+`FMcpProtocol::RunHandler` wraps every Edit or Full tool call in one undo step through `FMcpUndo` / `IMcpUndoStep` (`McpServer.h`). `FEditorMcpService` installs the editor's opener, which calls `MEditorEngine::AutoBeginToolStep` and `AutoEndToolStep`: a compound on `FEditorTransactionBus` named after the tool. An empty compound records nothing; a failed or cancelled call is cancelled and reverts what it applied. While an agent transaction (`transaction_begin`) is open the edits go into it. A call that waits for frames is wrapped per frame, never held open across frames. These are not wrapped: `undo`, `redo`, `transaction_begin`, `transaction_end`, `transaction_cancel`, `open_level`, `new_level`, `save_level`, `pie_start`, `pie_stop`, `console`, `run_script`, `run_tests`, `compile_game_module`, `editor_quit`, `viewport_pie_input`, `ui_click`, `ui_type`, `ui_key`. `tool_batch` opens one around its steps, which their own fold into. A tool does not open its own transaction.
 
 ## Add a tool
 

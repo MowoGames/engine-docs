@@ -9,7 +9,7 @@ sources:
   - Engine/Modules/RHI/Include/ProjectRenderFeatures.h
   - Engine/Modules/SceneRenderer/Include/RenderScene.h
   - Engine/Modules/SceneTypes/Include/MeshRendererComponent.h
-verifiedAt: 1311af54a9
+verifiedAt: 6a399191ac
 ---
 
 `SceneRenderer` is a deferred renderer. Opaque geometry writes a G-Buffer, lighting runs once per pixel over it, translucent surfaces are drawn forward afterward, and post-processing finishes the frame. It records a whole frame in `SceneRenderer::RenderFrame`, after the host has called `BeginScene`, submitted its draws and called `EndScene`. This page walks through that function in the order the passes run. Use it to find where an effect happens, what it depends on, and what replaces it on another tier.
@@ -41,11 +41,11 @@ Only the view target draws to the screen, plus each split-screen pane, each came
 
 | Stage | What it does |
 |---|---|
-| Vegetation deflection and GPU grass | Right after the frame uniforms, on the primary view. Pushes the deflection springs from the Vegetation Interactor components and characters, then places the GPU Scatter grass around the camera. Every later pass that draws or shadows foliage reads both. See [Weather and wind](/docs/rendering/weather-and-wind/). |
+| Vegetation deflection and GPU grass | Right after the frame uniforms, for each view that draws foliage. Pushes the deflection springs from the Vegetation Interactor components and characters, then places the GPU Scatter grass around the camera. Every later pass that draws or shadows foliage reads both. See [Weather and wind](/docs/rendering/weather-and-wind/). |
 | Ray scene | When any ray-traced consumer is active, the bottom-level structures and the per-frame top-level structure are built or refitted. See [Ray tracing](/docs/rendering/ray-tracing/). |
 | SDF build | Builds the world signed distance field that Global Illumination, SDF reflections and SDF far shadows trace. |
 | GI probes | Traces the irradiance probes. With the SDF build, they can run on the async-compute queue (`r.GI.AsyncCompute`); the render graph joins them before the first ALU-heavy pass or the first pass that reads them. |
-| Wind field | Refreshes the world wind texture that foliage and grass sample, on the primary view, when a Weather actor is present. Compute only, before any shadow or G-Buffer pass. |
+| Wind field | Refreshes the world wind texture that foliage and grass sample, around the camera of each view that draws foliage, when a Weather actor is present. Compute only, before any shadow or G-Buffer pass. |
 | Shadow | Renders the sun's cascaded shadow map, then the local shadow atlas for spot, point and rect lights. |
 | Rain shelter | Renders the static geometry around the camera into the cover map and sets this frame's rain constants, on the primary view. Costs nothing without a Weather actor. See [Weather and wind](/docs/rendering/weather-and-wind/#cover). |
 | Light functions | Renders light-function tiles before anything reads a light. |
@@ -59,6 +59,7 @@ Only the view target draws to the screen, plus each split-screen pane, each came
 | Stage | What it does |
 |---|---|
 | G-Buffer | Draws opaque geometry into five color targets plus depth, after an optional depth prepass (High and up; see below). The projection is jittered when a temporal resolve consumes the jitter. At Epic, eligible meshes use the meshlet (mesh-shader) path where the GPU supports it. A mesh beyond its Draw Distance is dropped from every pass, shadows included (`r.Cull.DrawDistanceScale` scales the distance). The stage is three passes in order: the draw plan, which decides how each mesh draws; the Virtualized Geometry cluster cull, which walks the cluster hierarchy of the plan's streamed meshes against the main view and writes the visible cluster lists; and the raster, which draws them. |
+| Surface weather | Writes the shoreline film, rain and puddles, frost and snow into the G-Buffer, so lighting, Global Illumination and reflections all read the same surface. Skipped when the level has none of them. |
 | **`AfterGBuffer`** | Extension point. |
 | Custom depth | Draws only meshes that opted in, into a depth plus 8-bit stencil pair that post-process materials can read. |
 | Velocity | Writes motion vectors for moving objects whenever a temporal resolve or a per-effect temporal filter needs them. The target is RGBA16F: the screen motion, the spinning-object id that rotational motion blur reads, and the depth each surface had in the previous frame, which the shared history validity and the reactivity mask test disocclusion against. |
@@ -125,7 +126,7 @@ The albedo target is the one sRGB-format entry of the G-Buffer, and a graph reso
 | Atmosphere composite | Aerial perspective and height fog over everything opaque. |
 | Virtual texture | The virtual-textured ground surface, when enabled. See [Virtual texturing](/docs/rendering/virtual-texturing/). |
 | SSR | Screen-space reflections: trace, temporal filter and resolve. A ray that leaves the screen can continue into the SDF or, with `r.RTReflections`, into the ray-tracing scene. |
-| Volumetric fog | Froxel fog, after SSR so reflections see unfogged surfaces. Epic and up. The same inject pass writes a two-band SH of the sun, ambient and local light per froxel, which the transparent pass reads (`r.VolumetricFog.TranslucencyLighting`). |
+| Volumetric fog | Froxel fog, after SSR so reflections see unfogged surfaces. High and up. The same inject pass writes a two-band SH of the sun, ambient and local light per froxel, which the transparent pass reads (`r.VolumetricFog.TranslucencyLighting`). |
 | World light grid | Built during the cluster cull when `r.WorldLightGrid` or `r.TranslucencyVolume` is on: the lights near the camera by world position, outside the frustum too. Read by the ray-traced reflection hit shading, the froxel SH and the translucency lighting volume. |
 | Translucency lighting volume | Two camera-centred cascades of lit voxels (`r.TranslucencyVolume`) injected from the world light grid, right after it. A forward translucent surface reads its local lights from one lookup instead of looping the clustered lights; the sun keeps its shadowed per-pixel term. Where the fog's froxel SH runs, that wins. See [Translucency lighting volume](/docs/rendering/volumetric-fog-and-clouds/#translucency-lighting-volume). |
 | VDB volumes | Sparse volumes such as smoke and clouds from VDB files. |

@@ -1,0 +1,144 @@
+---
+title: Inventory and crafting
+sidebarTitle: Inventory
+description: The Inventory Feature's items, bags, equipment slots, pickups, shared chests and crafting, with saving and host-checked multiplayer.
+order: 62
+sources:
+  - Engine/Features/Inventory/Inventory.mfeature
+  - Engine/Features/Inventory/Include/MItemAssets.h
+  - Engine/Features/Inventory/Include/MItemComponents.h
+  - Engine/Features/Inventory/Include/ItemInventoryComponent.h
+  - Engine/Features/Inventory/Include/ItemInventory.h
+  - Engine/Features/Inventory/Include/InventorySystem.h
+  - Engine/Features/Inventory/Include/ItemActors.h
+verifiedAt: 783e60ddcb
+---
+
+The **Inventory** Feature gives a game items that are authored as assets, bags with slots and a weight limit, equipment, pickups lying in the world, chests that several players use at once, and crafting. The host makes every change, so an item cannot be copied or lost when two players reach for it together.
+
+## Your first item, from the ground to the bag
+
+<Steps>
+<Step title="Enable the Feature">
+
+Turn on **Inventory** in the Features window and restart the editor.
+
+</Step>
+<Step title="Make an item">
+
+In the Asset Browser choose **+ Add > More > Data Asset from C++ Class > Item Definition** and name it `Apple`. Open it, set **Display Name** to `Apple`, **Max Stack** to `10` and **Weight** to `0.2`, and save.
+
+</Step>
+<Step title="Make what lies in the world">
+
+Make a prefab whose root is an **Item Pickup** actor and give its mesh the look of an apple. Set it as the item's **World Prefab**. This is what appears when somebody drops an apple; the count and the numbers of the stack are filled in by the engine.
+
+</Step>
+<Step title="Give the player a bag">
+
+Open the player's pawn and add an **Item Inventory** component. Set **Slots** to `12`.
+
+</Step>
+<Step title="Place an apple">
+
+Drag **Item Pickup** from the Gameplay category of Place Actors into the level, near the player. Pick the `Apple` asset in **Item** and set **Count** to `3`.
+
+</Step>
+<Step title="Play">
+
+Look at the pickup and use it. The apples are in the bag. Call **Drop Item** with slot `0` and count `0` to put them back on the ground.
+
+</Step>
+</Steps>
+
+## Items
+
+| Field | What it does |
+| --- | --- |
+| Item Id | The name quests and scripts know the item by. Empty uses the file's name. |
+| Display Name, Description, Icon | What a screen shows. |
+| Max Stack | How many fit in one slot. |
+| Weight | Kilograms for one. |
+| Tags | The kind of item. Inventory filters and equipment slots read them; a parent tag matches its children. |
+| World Prefab | What is spawned when the item is dropped. An item without one cannot be dropped. |
+| Stats | Numbers each stack carries for itself, such as `durability` `100`. |
+| Properties | Free text for your own use, the same for every stack. Read it with **Get Item Property**. |
+
+An item is identified by its asset path in graphs, save games and on the network. If you delete or move an asset, stacks saved under the old path stay in the bag and come back to life when an asset is at that path again.
+
+**Set Stat** changes a number of one stack. Stacks whose numbers differ do not merge, so a worn sword stays apart from a new one. Setting a number back to the item's own value makes the stack ordinary again. A number belongs to the whole stack: give items that wear out a **Max Stack** of 1.
+
+## The bag
+
+**Slots** and **Max Weight** limit what fits; what is equipped counts towards the weight. **Accepts** and **Refuses** filter by tag. **Starting Items** are put in when the inventory first appears.
+
+These functions change the bag at once and do nothing on a client. Call them from code that runs on the host:
+
+| Function | What it does |
+| --- | --- |
+| Add Item | Puts new items in and returns how many fitted. |
+| Remove Item | Takes exactly that many, or nothing. Equipped items are left alone. |
+| Remove From Slot | Uses up items of one slot. |
+| Set Capacity | Changes the slots and the weight limit. Stacks a smaller bag has no slot for stay until they are taken out. |
+| Drop All | Drops everything that has a world prefab, as on death. |
+
+An actor that is destroyed takes its items with it. Call **Drop All** first when they should stay.
+
+These ask the host, so the owning player's machine may call them, from a screen for example: **Move Item**, **Give To**, **Take From**, **Equip**, **Unequip**, **Drop Item**, **Pick Up**, **Open**, **Close Container**, **Craft** and **Cancel Craft**. A count of `0` is the whole stack, and a target slot of `-1` finds room by itself. Moving onto a stack of the same kind merges, onto an empty slot splits or moves, and onto another item swaps. When the host refuses, **On Refused** fires with the reason, such as `NoRoom`, `TooHeavy`, `Stale` or `OutOfReach`.
+
+## Equipment
+
+Add entries to **Equipment Slots**, each with a name and the tag it takes: `head` with `Item.Helmet`, `hand` with `Item.Weapon`. **Equip** moves the stack of a bag slot there and puts what was worn into the bag slot.
+
+**Get Equipped Item** and **On Equipment Changed** work on every machine, so other players see the sword in the character's hand. The rest of a private bag is sent only to its owner.
+
+## Chests
+
+Place an **Item Container**, or turn on **Shared** on any Item Inventory that is not on a pawn. Using the actor opens it for the player and using it again closes it. It also closes when the player goes out of **Use Range**.
+
+- **On Opened** and **On Closed** fire on the player's own inventory. Show and hide the chest screen there.
+- **On Users Changed** fires on the chest, on every machine. Above 0, play the lid's opening animation.
+- **Set Shared** locks and unlocks a chest from the host.
+
+Several players may have one chest open. Each request names the stack the player saw. If somebody else took it a moment earlier, the later request is refused with `Stale` and nothing changes.
+
+## Crafting
+
+Make a **Crafting Recipe** data asset with **Ingredients**, **Results** and **Seconds**. Add an **Item Crafting** component beside an Item Inventory, on the player or on a shared workbench, and list the recipes. **Craft** orders a number of one recipe; orders wait in a queue.
+
+Ingredients stay in the bag until one unit is finished, then ingredients and results change places in one step. This means:
+
+- Cancelling an order never loses anything.
+- If the ingredients are used up in the meantime, the order stops and **On Craft Stopped** says `MissingItems`.
+- If the results do not fit, the order waits and goes on when there is room. **On Craft Waiting** says why.
+
+For a recipe that needs a workbench, set its **Station Tag** and put a **Crafting Station** component with that tag on the workbench. The crafter must stand within its **Range**.
+
+## Show it on a screen
+
+Call **Show In Collection** with a name such as `Items` when the screen opens and **Stop Showing** when it closes. The engine keeps a UI collection of that name filled, with one record for each slot, and the record's key is the slot number. Set a List View's `items_source` to the name and use these fields in its row template:
+
+`slot`, `item`, `name`, `description`, `icon`, `count`, `max_stack`, `weight`, `equipment` (the equipment slot's name), `empty` (`1` or `0`), and `stat_` with a stat's name, such as `stat_durability`.
+
+For a chest screen, call it on both inventories with two names. **Show Recipes In Collection** on the crafting component does the same for recipes, with `recipe`, `name`, `icon`, `seconds`, `craftable` and `ingredients`. How to build the screen itself is in [How-to: an inventory screen](/docs/ui/how-to-inventory-screen/).
+
+## Multiplayer and saving
+
+The host checks the reach, the owner and the stack of each request. There is no prediction: a client sees a move when the host has made it. What is in a shared chest is sent to every player near enough to receive the chest.
+
+Chests, workbenches with an inventory, and pickups, dropped ones included, are saved without any setup. A player's bag is saved with the player and goes along to the next level. To save the bag of another pawn, such as a trader, add a Persistent State component to it.
+
+A quest that counts items is told about new ones only. Items the player dropped or put into a chest and took back are not counted again.
+
+## C++
+
+`FInventorySystem` of the level's ECS world does the same for code that has entities rather than components. `Exchange` takes and gives in one step, which is what a shop needs:
+
+```cpp nocompile
+if (auto* inventories = world->GetECSWorld()->GetSystem<Mowo::FInventorySystem>()) {
+	Mowo::FItemStack sword;
+	sword.item = "Assets/Items/Sword.data";
+	sword.count = 1;
+	const Mowo::EItemResult result = inventories->Exchange(player, { { "Assets/Items/Coin.data", 50 } }, { sword });
+}
+```

@@ -736,7 +736,7 @@
 							"kind": "method",
 							"name": "ReloadInPlace",
 							"signature": "virtual bool ReloadInPlace(const std::string& sourcePath, const std::string& absolutePath)",
-							"doc": "Re-reads a resident asset in place from `absolutePath`: the object\nsurvives, so every Ref and handle in scenes and components keeps\nworking and sees the new version. `sourcePath` is the registry's path\nfor it (\"Assets/...\"). False when it is not resident here (nothing to\nreload) or the new version failed to load (the asset is then marked\nInvalid). The editor's override goes through its reimport, which also\nrefreshes the registry's stamps.",
+							"doc": "Re-reads a resident asset in place from `absolutePath`: the object\nsurvives, so every Ref and handle in scenes and components keeps\nworking and sees the new version. `sourcePath` is the registry's path\nfor it (\"Assets/...\"). False when it is not resident here (nothing to\nreload) or the new version failed to load. A manager that can make a spare\nobject of the type keeps the old version then; else it is marked Invalid. The editor's override goes through its reimport, which also\nrefreshes the registry's stamps.",
 							"line": 257
 						},
 						{
@@ -7237,54 +7237,82 @@
 							"kind": "field",
 							"name": "index",
 							"signature": "uint32_t index = 0",
-							"line": 14
+							"doc": "Names the entry for good: a later save of the prefab keeps it, and a deleted\nentry's number is never given out again (PrefabAsset::GetNextIndex), so every\nplaced copy finds its counterpart by it.",
+							"line": 17
 						},
 						{
 							"kind": "field",
 							"name": "name",
 							"signature": "std::string name",
-							"line": 15
+							"line": 18
 						},
 						{
 							"kind": "field",
 							"name": "parentIndex",
 							"signature": "int32_t parentIndex = -1",
 							"doc": "-1 = root entity",
-							"line": 16
+							"line": 19
 						},
 						{
 							"kind": "field",
 							"name": "nestedPrefabPath",
 							"signature": "std::optional<std::string> nestedPrefabPath",
-							"doc": "Nested prefab reference — when set, this entry is a *placeholder*:\nPrefabInstantiator recursively loads the referenced prefab and\nattaches its root under this entry's parent, applying this entry's\nTransform as the spawn offset. The component list below is ignored\nwhen nestedPrefabPath is set.",
-							"line": 23
+							"doc": "Nested prefab reference — when set, this entry is a *placeholder*:\nPrefabInstantiator recursively loads the referenced prefab and\nattaches its root under this entry's parent, applying this entry's\nTransform as the spawn offset. Of the component list below only that\nTransform is read; what the outer prefab changed inside the nested one is\nin memberOverrides and removedMembers.",
+							"line": 27
+						},
+						{
+							"kind": "field",
+							"name": "memberOverrides",
+							"signature": "std::vector<FDataNode> memberOverrides",
+							"doc": "A nested prefab's edits, one `PrefabOverrides` node per member changed, named\nby the member's address: its entry index, or \"<placeholder>.<member>\" for one\nthat comes from a prefab nested further in. Its children are component deltas\nand an `Actor` delta (FPrefabActorDelta); `removed_components` lists the\ncomponents taken off.",
+							"line": 34
+						},
+						{
+							"kind": "field",
+							"name": "removedMembers",
+							"signature": "std::vector<std::string> removedMembers",
+							"line": 35
+						},
+						{
+							"kind": "field",
+							"name": "parentMember",
+							"signature": "std::string parentMember",
+							"doc": "Set when the parent entry is a nested prefab and this entity hangs under one\nof its members rather than its root: that member's address.",
+							"line": 39
+						},
+						{
+							"kind": "field",
+							"name": "holdsReferences",
+							"signature": "bool holdsReferences = false",
+							"doc": "Some value here names another member of the prefab by its placeholder id\n(FPrefabLinks), so it has to be rewritten per copy.",
+							"line": 43
 						},
 						{
 							"kind": "field",
 							"name": "components",
 							"signature": "std::vector<FDataNode> components",
 							"doc": "Component nodes in file order (parsed once on Load, reused on\nInstantiate). Node type = reflection display name (\"Transform\",\n\"MeshRenderer\", ...) — resolved against ReflectionRegistry at\ninstantiate time, so prefabs carry ANY reflected component.",
-							"line": 29
+							"line": 49
 						},
 						{
 							"kind": "field",
 							"name": "actorNode",
 							"signature": "std::optional<FDataNode> actorNode",
 							"doc": "The entry's `Actor` node, when the source entity was actor-backed. It\nis what makes a prefab an instance of a CLASS rather than a list of\ncomponents: FActorSerializer respawns the named class, so a prefab of a\nVisual Script actor comes back with its graphs, its component slots and its CDO\ndefaults, and only the values this entry overrode on top. Kept out of\n`components` because it is not a reflected ECS component and the\ncomponent loop would refuse it by name.",
-							"line": 38
+							"line": 58
 						},
 						{
 							"kind": "field",
 							"name": "actorClass",
 							"signature": "std::string actorClass",
 							"doc": "Class named by `actorNode`, or empty. Read without spawning anything —\nthe backfill uses it to adopt an instance under the right class instead\nof the plain AActor it used to assume.",
-							"line": 43
+							"line": 63
 						},
 						{
 							"kind": "method",
 							"name": "FindComponent",
 							"signature": "const FDataNode* FindComponent(const char* type) const",
-							"line": 45
+							"line": 65
 						}
 					]
 				},
@@ -7294,19 +7322,19 @@
 					"namespace": "Mowo",
 					"bases": "public Asset",
 					"doc": "Prefab asset (.prefab) - stores entity hierarchy data for instantiation\nComponent data stored as FDataNode; actual instantiation done by editor utilities",
-					"line": 57,
+					"line": 77,
 					"members": [
 						{
 							"kind": "method",
 							"name": "PrefabAsset",
 							"signature": "PrefabAsset()",
-							"line": 59
+							"line": 79
 						},
 						{
 							"kind": "method",
 							"name": "~PrefabAsset",
 							"signature": "~PrefabAsset() override",
-							"line": 62
+							"line": 82
 						},
 						{
 							"kind": "field",
@@ -7314,85 +7342,119 @@
 							"signature": "static constexpr uint32_t kSchemaVersion = 1",
 							"static": true,
 							"doc": "Current .prefab container schema. Stamped on the Prefab root when\nwritten; an absent marker on load is treated as v1 (pre-versioning).",
-							"line": 66
+							"line": 86
 						},
 						{
 							"kind": "method",
 							"name": "Load",
 							"signature": "bool Load(const std::string& path) override",
 							"doc": "Asset interface",
-							"line": 69
+							"line": 89
 						},
 						{
 							"kind": "method",
 							"name": "Unload",
 							"signature": "void Unload() override",
-							"line": 70
+							"line": 90
 						},
 						{
 							"kind": "method",
 							"name": "CreateGPU",
 							"signature": "bool CreateGPU(const GPUContext& ctx) override",
-							"line": 71
+							"line": 91
 						},
 						{
 							"kind": "method",
 							"name": "LoadFromString",
 							"signature": "bool LoadFromString(const std::string& text)",
 							"doc": "Parse a prefab straight from a data string — no VFS round-trip.\nSame schema/migration path as Load; used by tooling and tests that\nbuild prefab YAML in memory.",
-							"line": 79
+							"line": 99
 						},
 						{
 							"kind": "method",
 							"name": "GetPrefabName",
 							"signature": "const std::string& GetPrefabName() const",
-							"line": 81
+							"line": 101
 						},
 						{
 							"kind": "method",
 							"name": "GetEntities",
 							"signature": "const std::vector<PrefabEntityData>& GetEntities() const",
-							"line": 84
+							"line": 104
+						},
+						{
+							"kind": "method",
+							"name": "FindEntry",
+							"signature": "const PrefabEntityData* FindEntry(int32_t index) const",
+							"line": 108
+						},
+						{
+							"kind": "method",
+							"name": "GetRootEntry",
+							"signature": "const PrefabEntityData* GetRootEntry() const",
+							"doc": "The first entry with no parent; null for an empty prefab.",
+							"line": 118
+						},
+						{
+							"kind": "method",
+							"name": "GetNextIndex",
+							"signature": "int32_t GetNextIndex() const",
+							"doc": "The index the next entry added to this prefab gets. A placed copy remembers\nit: an entry it lacks is new when its index is at or above that number, and\nwas deleted from the copy by its author when below.",
+							"line": 131
+						},
+						{
+							"kind": "method",
+							"name": "CopyEntries",
+							"signature": "Ref<PrefabAsset> CopyEntries() const",
+							"doc": "The entries as they are now, for whoever is about to overwrite the file:\nwhat a copy's author changed only shows against the version it came from.",
+							"line": 137
+						},
+						{
+							"kind": "method",
+							"name": "NeedsMemberLookup",
+							"signature": "bool NeedsMemberLookup() const",
+							"doc": "Whether an instantiation has to look members up by address at all.",
+							"line": 140
 						},
 						{
 							"kind": "method",
 							"name": "GetLoadedSchemaVersion",
 							"signature": "uint32_t GetLoadedSchemaVersion() const",
 							"doc": "The schema_version the file on disk carried when it was read (0 =\nnever loaded). A prefab from a newer build loads best-effort, and\nthis is how the writer knows the in-memory copy is missing fields.",
-							"line": 91
+							"line": 147
 						},
 						{
 							"kind": "method",
 							"name": "CanSaveOver",
 							"signature": "bool CanSaveOver() const",
 							"doc": "False, with an error logged, when the file was written by a newer\nbuild: every writer of this prefab's path must ask before it\noverwrites, or the fields this build could not read are gone. Newer\nmeans a newer schema, engine or feature stamp, or a component stored\nabove the version this build's descriptor knows.",
-							"line": 100
+							"line": 156
 						},
 						{
 							"kind": "method",
 							"name": "GetNewerContentReason",
 							"signature": "const std::string& GetNewerContentReason() const",
 							"doc": "Why CanSaveOver refuses (empty when it does not).",
-							"line": 103
+							"line": 159
 						},
 						{
 							"kind": "method",
 							"name": "CarriesUnknownKeys",
 							"signature": "bool CarriesUnknownKeys() const",
 							"doc": "Whether an instance keeps the component keys this build does not know\nfor the next write (FContentVersionStamp::CarriesUnknownKeys).",
-							"line": 109
+							"line": 165
 						},
 						{
 							"kind": "method",
 							"name": "CollectDependencyIDs",
 							"signature": "void CollectDependencyIDs(std::vector<UUID>& out) const override",
-							"line": 113
+							"line": 169
 						},
 						{
 							"kind": "method",
 							"name": "CollectDependencyPaths",
 							"signature": "void CollectDependencyPaths(std::vector<std::string>& out) const override",
-							"line": 114
+							"line": 170
 						}
 					]
 				}

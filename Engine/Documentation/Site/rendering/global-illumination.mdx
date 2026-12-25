@@ -9,10 +9,10 @@ sources:
   - Engine/Modules/SceneRenderer/Include/ScalabilityTiers.h
   - Engine/Modules/RHI/Include/ProjectRenderFeatures.h
   - Engine/Modules/Renderer/Include/DdgiBake.h
-verifiedAt: 9425279750
+verifiedAt: 5d3b72bfb5
 ---
 
-Global Illumination is Mowo's real-time indirect lighting. It combines a camera-centred signed distance field, a grid of irradiance probes, a mesh-card surface cache and a screen-space probe gather, with temporal denoising on top. At Epic it can also trace its gather rays through the hardware ray-tracing scene. Nothing has to be baked for it to work; a baked field is only a fallback for tiers that turn the live system off.
+Global Illumination is Mowo's real-time indirect lighting. It combines a camera-centred signed distance field, a grid of irradiance probes, a mesh-card surface cache and a screen-space probe gather, with temporal denoising on top. From High up it can also trace its gather rays through the hardware ray-tracing scene. Nothing has to be baked for it to work; a baked field is only a fallback for tiers that turn the live system off.
 
 Global Illumination is **on for a new project**, as Unreal's dynamic global illumination is. The switch is **Project Settings > Rendering > Features > Global Illumination** (`r.GlobalIllumination.EnableForProject`); with it off, sky light, GTAO and screen-space reflections (plus a baked field where the scene has one) light the scene, no tier, device profile or `r.*` cvar runs it, and the renderer builds none of its pipelines, volumes or probes. Once it is on it runs from the **High** tier up, as Lumen does in Unreal Engine 5; Low and Medium turn it off and sample a [baked field](#bake-a-fallback-for-low) instead when the scene has one.
 
@@ -28,10 +28,10 @@ Each frame the renderer resolves one pipeline for the view from the quality tier
 |---|---|---|---|---|
 | Static | Low, or the project switch off | the baked field when the scene has one, else none | none | 0.3 ms |
 | Probe | Medium with `r.DDGI 1`, or `r.GI.FinalGather 0` | the world probes, per pixel | distance field | 1.2 ms |
-| Software | High | screen probes | distance field | 2.5 ms |
-| Hardware | Epic | screen probes | ray tracing | 3.0 ms |
+| Software | High and Epic without ray tracing | screen probes | distance field | 2.5 ms |
+| Hardware | High and Epic | screen probes | ray tracing | 3.0 ms |
 
-The budgets are targets for each tier's reference graphics card, derived from cost estimates; they have not been measured. A view runs a lower pipeline than its tier when the device or the project cannot run the higher one: without ray query, or with [Ray Tracing](/docs/rendering/ray-tracing/) off for the project, Epic traces the distance field. The renderer logs the reason once each time it changes: at INFO when the project's own switch causes it, and at WARN when the device cannot run the tier. **Project Settings > Engine > Global Illumination > Resolved Pipeline** shows what the viewport runs and why.
+The budgets are targets for each tier's reference graphics card, derived from cost estimates; they have not been measured. A view runs a lower pipeline than its tier when the device or the project cannot run the higher one: without ray query, or with [Ray Tracing](/docs/rendering/ray-tracing/) off for the project, High and Epic trace the distance field. The renderer logs the reason once each time it changes: at INFO when the project's own switch causes it, and at WARN when the device cannot run the tier. **Project Settings > Engine > Global Illumination > Resolved Pipeline** shows what the viewport runs and why.
 
 Inside a tier every stage has exactly one owner, so two techniques never trace for, accumulate or write the same pixels:
 
@@ -123,7 +123,7 @@ A ray that runs out of march steps inside the distance field window has not esca
 
 ### Hardware ray-traced gather
 
-At Epic, screen-probe rays trace the ray-tracing scene with inline ray query instead of marching the distance field, which removes the field's blockiness from nearby indirect light (`r.GI.HWRTGather`). Only the trace changes: hits shade from the surface cache, then the world probes, and a ray ends where the cascade window ends, so what lies past it reads as sky exactly as in the field trace (ambient-only shading of those hits made the covered floor of the test hall read 12 to 15% darker than a path trace). A hit neither layer covers takes its emissive and sky irradiance but no sun, because there is no shadow ray to tell whether the sun reaches it. Without ray query it falls back to the field trace and logs why once. See [Ray tracing](/docs/rendering/ray-tracing/).
+At High and Epic, in a project with ray tracing on, screen-probe rays trace the ray-tracing scene with inline ray query instead of marching the distance field, which removes the field's blockiness from nearby indirect light (`r.GI.HWRTGather`), and is also the cheaper trace on a card with ray-tracing cores: a dense street at High ran at 106 fps traced and 82 marched on an RTX 5070. Only the trace changes: hits shade from the surface cache, then the world probes, and a ray ends where the cascade window ends, so what lies past it reads as sky exactly as in the field trace (ambient-only shading of those hits made the covered floor of the test hall read 12 to 15% darker than a path trace). A hit neither layer covers takes its emissive and sky irradiance but no sun, because there is no shadow ray to tell whether the sun reaches it. Without ray query it falls back to the field trace and logs why once. See [Ray tracing](/docs/rendering/ray-tracing/).
 
 Measured against the path tracer on the test hall's covered floor, which is lit only by bounce and sky, High reads 0.90 of it and Epic 0.97 (D3D12 and Vulkan agree to 0.01). The sky term dominates there (`r.GI.SkyScale 1.5` lifts every tier by 10 to 15%), and the screen-space trace leg holds the floor down (`r.GI.ScreenTraces 0` makes it read 1.10 to 1.16). The High gap is not the trace backend: High with the ray-traced gather forced on (`r.GI.HWRTGather 1`) still reads 0.903, and so does High with more rays, 16 px tiles, more march steps, no cache termination, a 2048 card atlas, GTAO off, ray-traced AO or shadows, virtual shadow maps, or a sharper sky capture. A larger far cascade (`r.GI.FarCascadeScale 8`) adds 0.4 points and a smaller one (2) removes 2 to 9. The bounds in the test are unchanged at 0.85 to 1.15. High keeps its gap by design: it is the default tier, Global Illumination is already the largest part of its frame, and nothing measured buys the gap back at High's cost. Use Epic when you need the closer match.
 
@@ -183,7 +183,7 @@ The same cache feeds reflections. A screen-space reflection ray that leaves the 
 | Surface cache card resolution | — | 64 | 128 | 256 |
 | Distance field resolution | — | 64 | 64 | 64 |
 | SDF reflections | — | off | off | on |
-| Hardware ray-traced gather | — | off | off | on |
+| Hardware ray-traced gather | — | off | on | on |
 | Path-traced indirect (needs ray tracing) | — | off | off | off |
 
 Values come from the tier rows in. Each has an `r.*` override; see [Quality tiers](/docs/rendering/quality-tiers/).
@@ -225,7 +225,7 @@ To keep a tier's shadows and resolution but drop the cost of Global Illumination
 
 **Volume overrides.** A volume profile has a **Global Illumination** group with **Indirect Intensity** and **Bounce** multipliers that blend by priority and distance like the other overrides; the renderer still caps the bounce below 1.
 
-**Glossy surfaces in covered rooms.** The probe field also remembers, per direction, how many of its rays escaped to the sky. A pass before the lighting (`r.GI.SpecularOcclusion`) reads it along each pixel's reflection and scales only the SKY part of the environment specular by it, so a glossy floor inside a room with no reflection capture stops mirroring the open sky. On rough surfaces (roughness 0.45 and up) `r.GI.RoughSpecular` swaps the sky prefilter for the probe field's own radiance along the reflection, so interiors reflect their bounce light. The reflection resolve subtracts exactly the term lighting added, and the diffuse ambient is untouched. A volume's **Sky Leak Floor** keeps a minimum of sky in those reflections (0 allows full occlusion) and **Update Speed** makes the probe field adapt faster or slower to a change. The View menu has **GI Sky Visibility** and **GI Rough Specular** to inspect the result. The pass needs the live probe field, so it does not run on Low's baked field.
+**Glossy surfaces in covered rooms.** The probe field also remembers, per direction, how many of its rays escaped to the sky. A pass before the lighting (`r.GI.SpecularOcclusion`) reads it along each pixel's reflection and scales only the SKY part of the environment specular by it, so a glossy floor inside a room with no reflection capture stops mirroring the open sky. On rough surfaces (roughness 0.45 and up) `r.GI.RoughSpecular` swaps the sky prefilter for the light last frame's gather measured at that surface, so an awning or a covered passage reflects its own bounce light and not the sky the metre-wide probes around it see. Where the gather has no history (a surface that just came into view) the probe field's radiance along the reflection stands in for a frame. The reflection resolve subtracts exactly the term lighting added, and the diffuse ambient is untouched. A volume's **Sky Leak Floor** keeps a minimum of sky in those reflections (0 allows full occlusion) and **Update Speed** makes the probe field adapt faster or slower to a change. The View menu has **GI Sky Visibility** and **GI Rough Specular** to inspect the result. The pass needs the live probe field, so it does not run on Low's baked field.
 
 **A still camera holds still.** Every Global Illumination trace (screen probes, world probes and the ray-traced gather) draws its ray directions from the frame's stochastic index modulo 8, the way Lumen cycles a handful of fixed directions through its shared frame index. A camera that does not move replays the same eight ray sets, so the history averages to a fixed value instead of a new noise every frame, and `r.StochasticFrameIndex.Freeze` freezes the lighting too.
 

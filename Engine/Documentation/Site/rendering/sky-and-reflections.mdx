@@ -16,7 +16,7 @@ sources:
   - Engine/Modules/Renderer/Include/IBLGenerator.h
   - Engine/Modules/SceneRenderer/Include/ReflectionProbes.h
   - Engine/Modules/SceneRenderer/Include/TranslucencyFrontLayer.h
-verifiedAt: e80697f4b4
+verifiedAt: 16bd527606
 ---
 
 The environment around a scene is built from a few actors: a sky light for ambient and reflected sky light, a sky atmosphere and clouds for the visible sky, height fog and volumetric fog for the air, and reflection captures for interiors. This page covers how each one renders and the settings that matter. Placing and animating them (time of day, weather) belongs to the [Gameplay](/docs/gameplay/) section.
@@ -70,10 +70,14 @@ The sky is drawn from a small lookup table of the whole sky seen from the camera
 
 `AVolumetricCloudActor` adds a cloud layer. From Epic up the clouds are a raymarched volume when the project turns on **Volumetric Clouds** (Project Settings > Rendering > Features, off for a new project); otherwise, and below Epic, they are a cheaper 2.5D sky plane. Raymarched clouds cast [cloud shadows](/docs/rendering/shadows/#cloud-shadows) onto the scene and into the fog. Raymarched clouds also write their own motion vectors over the sky pixels they cover (`r.VolumetricClouds.WriteVelocity`, on by default): the point at the cloud's resolved distance is reprojected through the previous frame's view-projection and shifted by the wind drift, so TAA, TAAU, DLSS and FSR follow a drifting cloud instead of smearing it as if it sat at infinity. Motion blur reads the same velocity image.
 
+### Overcast
+
+When the cover passes one half the deck starts to close, and at 1 it is a solid grey ceiling. A closing deck changes the light as well as the sky, with the flat plane and the raymarched volume alike: it holds back up to 95% of the direct sun, so shadows fade; the sky light, Global Illumination and the fog take the deck's even grey light in place of the blue sky's; and bounced light, reflections and falling snow lose the same share of the sun. Below one half nothing changes, because the sun shines through the gaps. The cloud actor's **Shadow Strength** scales how much sun is held back, and `r.Clouds.Shadows 0` turns that part off.
+
 ## Fog
 
 - **Height fog**: `AExponentialHeightFogActor` adds exponential height fog over everything opaque (`r.HeightFog`, default 1).
-- **Volumetric fog**: from Epic up, once the project turns on **Volumetric Fog** (off for a new project), a froxel grid integrates height fog and fog volumes lit by the sun (with cascade shadows), the sky and up to `r.VolumetricFog.MaxLocalLights` point and spot lights (default 32, nearest first). A light's **Volumetric Scattering** scales its share. Volumetric fog runs after reflections, so reflections see unfogged surfaces, and applies to translucent surfaces at their own depth (`r.VolumetricFog.Translucency`).
+- **Volumetric fog**: from High up, once the project turns on **Volumetric Fog** (off for a new project), a froxel grid integrates height fog and fog volumes lit by the sun (with cascade shadows), the sky and up to `r.VolumetricFog.MaxLocalLights` point and spot lights (default 32, nearest first). A light's **Volumetric Scattering** scales its share. Volumetric fog runs after reflections, so reflections see unfogged surfaces, and applies to translucent surfaces at their own depth (`r.VolumetricFog.Translucency`).
 - **Near and far layers**: with volumetric fog on and driven by the height fog, the froxel volume is the near layer, the air from the camera out to the volume's view distance, and the analytic height fog is the far layer, which starts where the volume ends. The two compose front to back (the far layer is seen through the near one: the combined transmittance is the product, and the far in-scatter is dimmed by the near transmittance), so no stretch of a ray is fogged twice and there is no seam at the volume's edge. Opaque pixels, translucent surfaces, particles and clouds all use the same combine. With volumetric fog off, or on a view that did not integrate the volume, the height fog covers the whole ray.
 
 | Variable | Default | Meaning |
@@ -147,7 +151,7 @@ The sky light is one environment for the whole scene, so an interior would refle
 
 Captures are parallax-corrected to their volume, so a captured room lines up with the room. A capture also stores the mean light that reached it when it was baked, and under dynamic Global Illumination its reflection is scaled by the ratio of the light the field delivers along the reflection now to that stored value (clamped to 0.15 to 2), so a corner the light has left stops glowing with the old capture. Lighting and the reflection resolve apply the same scale. `r.Reflections.ProbeRefit` sets the strength (default 1, 0 turns it off); it does nothing where Global Illumination is off. Four captures are bound per frame, those around the camera first, then by distance; a scene may hold any number.
 
-A capture holds static lighting: skinned meshes and translucent surfaces stay out. While Global Illumination runs, captures include local lights and indirect light, so a lamp-lit room does not reflect black. A capture is redrawn when its inputs change and the scene has settled, at most one per frame.
+A capture holds static lighting: skinned meshes and translucent surfaces stay out. Terrain and instanced foliage are in it. The ground takes each layer's average colour under the painted weights, with painted holes cut out. Of the plants, the 1024 that show largest from the capture position are drawn, in their rest pose; plants smaller than about four texels and the grass generated on the GPU around the camera are left out. Masked materials are cut out by their alpha, and double-sided ones show both sides. While Global Illumination runs, captures include local lights and indirect light, so a lamp-lit room does not reflect black. A capture is redrawn when its inputs change (sculpting, painting and foliage edits included) and the scene has settled, at most one per frame.
 
 <Callout type="note">
 Captures are baked to the project's derived-data cache and reloaded on scene open (`r.ReflectionProbes.Bake`, default 1). `mbt cook` and `mbt package` ship them, so a packaged game never captures at runtime. See the [Shipping](/docs/shipping/) section.
@@ -157,7 +161,7 @@ Captures are baked to the project's derived-data cache and reloaded on scene ope
 
 ### Planar reflections
 
-A `PlanarReflectionComponent` renders the scene a second time, mirrored across a plane, for flat mirrors and calm water. **Extent** sets the size of the plane, **Intensity** its strength. It is a second view of the scene, so it costs about as much as the visible part of the mirrored scene.
+A `PlanarReflectionComponent` renders the scene a second time, mirrored across a plane, for flat mirrors and calm water. **Extent** sets the size of the plane, **Intensity** its strength. It is a second view of the scene, so it costs about as much as the visible part of the mirrored scene. In split screen every view mirrors its own camera. A mirror shows static opaque meshes only: terrain, instanced foliage, skinned meshes and translucent surfaces are not in it.
 
 ## API reference
 
