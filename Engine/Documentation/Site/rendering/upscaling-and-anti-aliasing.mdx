@@ -13,7 +13,7 @@ sources:
   - Engine/Modules/Renderer/Include/RenderFrameData.h
   - Engine/Modules/Renderer/Include/AntiAliasingResolve.h
   - Engine/Modules/SceneRenderer/Include/ISceneRenderer.h
-verifiedAt: 4abc746ced
+verifiedAt: 051e9f7cb9
 ---
 
 Mowo can render at a lower internal resolution and reconstruct the output with a temporal upscaler, or render at native resolution and resolve aliasing with TAA, FXAA or SMAA. As in Unreal Engine, two cvars split the choice: `r.AntiAliasingMethod` says what anti-aliases (None, FXAA, SMAA or TAA), `r.Upscaler` says what resolves TAA and scales the image (TAAU, FSR, DLSS, MetalFX, or None, which resolves nothing temporal). `r.UpscalerQuality` picks the render resolution, or Auto upscaling (`r.Upscaler.AutoQuality`) picks it from the output resolution.
@@ -109,7 +109,7 @@ To composite a TAAU frame over another background, set `r.PostProcessing.Propaga
 
 - **FSR** ships with the engine and runs on D3D12 and Vulkan. On Windows both APIs load AMD's FSR SDK 2.4.0 and the SDK picks the newest provider the GPU supports at context creation: FSR 4.1 (a machine-learning upscaler) on Radeon RX 9000 and RX 7000 and, through its smaller INT8 model, on RDNA2 and the Strix and Gorgon APUs, and FSR 3.1 on every other GPU. The log names the choice, `[Upscaler/FSR] upscaler provider: ...`, and the settings menu reads "FSR" for both. The five quality modes and their render scales are the same on both APIs.
 - **DLSS** runs through NVIDIA Streamline, loaded at runtime. A missing Streamline reports DLSS as unsupported. `r.DLSS.Preset` pins the network preset: `0` driver default, `1` J, `2` K, `3` L, `4` M.
-- **MetalFX** is the Metal backend's upscaler. When the device supports it, the resolve upgrades to MetalFX's denoising scaler (`r.MetalFX.Denoised`, default 1). `r.MetalFX.Subsume 1` then hands denoising to MetalFX and skips the engine's own per-effect temporal filters; the default, 0, keeps them.
+- **MetalFX** is the Metal backend's upscaler. When the device supports it and the frame supplies its albedo, normal and roughness inputs, the resolve upgrades to MetalFX's denoising scaler (`r.MetalFX.Denoised`, default 1). `r.MetalFX.Subsume 1` then hands denoising to MetalFX and skips the engine's own per-effect temporal filters; the default, 0, keeps them.
 
 Every vendor upscaler is told the scene's exposure on the GPU, as the 1x1 exposure texture its SDK accepts: the exposure the tonemapper applies, from eye adaptation when it runs and from the manual exposure (with its EV bias) otherwise. It is written on the GPU just before the resolve, so the upscalers' history does not lag eye adaptation and the image does not pulse as the exposure settles. The SDKs' own auto-exposure stays off.
 
@@ -151,7 +151,7 @@ Up to 4K the rendered image stays between roughly 720p and 1080p, which is the r
 | `1` | On at every tier |
 | `0` | Off: `r.UpscalerQuality` decides |
 
-Auto works with every upscaler that scales: TAAU, FSR, DLSS and MetalFX each map the mode to their own render scale, and dynamic resolution moves the scale below it through each of them. It is re-evaluated every frame, so resizing the window or the viewport across a band changes the mode once and resets the temporal history at that point. The live mode is logged: `[Upscaler] auto quality 2 for 2560x1440 output (FSR, render scale 0.580)`.
+Auto works with every upscaler that scales: TAAU, FSR, DLSS and MetalFX each map the mode to their own render scale, and dynamic resolution moves the scale below it through each of them. Below 60 fps it can go lower still; see [Quality tiers](/docs/rendering/quality-tiers/#dynamic-resolution). It is re-evaluated every frame, so resizing the window or the viewport across a band changes the mode once and resets the temporal history at that point. The live mode is logged: `[Upscaler] auto quality 2 for 2560x1440 output (FSR, render scale 0.580)`.
 
 Turn it on or off per project with **Project Settings > Rendering > Auto Upscaling**. Players get an **Auto Resolution** row in the game's **Graphics** settings; picking a fixed **Screen Percentage** there means turning it off.
 
@@ -345,14 +345,17 @@ The limit is a ceiling for dynamic resolution and for `r.RenderScale` too. The e
 
 ## Low latency
 
-`r.LowLatency` reduces input latency with whichever vendor runtime the GPU runs: `0` off, `1` on, `2` on plus boost. `r.LowLatency.Backend` picks one: `0` auto, `1` NVIDIA Reflex, `2` AMD Anti-Lag 2. An unsupported pick, and the retired `3` value, fall back to auto.
+`r.LowLatency` reduces input latency: `0` off, `1` on, `2` on plus boost. On D3D12, Vulkan and D3D11 it runs whichever vendor runtime the GPU has. `r.LowLatency.Backend` picks one: `0` auto, `1` NVIDIA Reflex, `2` AMD Anti-Lag 2. An unsupported pick, and the retired `3` value, fall back to auto.
 
 | Runtime | Backends |
 |---|---|
 | NVIDIA Reflex | D3D12, Vulkan, D3D11 |
 | AMD Anti-Lag 2 | D3D12, D3D11, Vulkan (`VK_AMD_anti_lag`) |
+| Engine frame pacing | Metal |
 
-A running DLSS-G keeps low latency on.
+Metal has no vendor runtime. The engine paces each frame itself: it holds the frame's start until the GPU and the display are about to need it, so input is sampled as late as the frame allows. `r.Metal.LowLatency.Pace 0` only measures the latency, for an A/B comparison. On Metal `2` is not offered, and low latency is unavailable under the opt-in Metal 4 command model.
+
+A running DLSS-G or MetalFX frame generation keeps low latency on.
 
 ## Several views
 

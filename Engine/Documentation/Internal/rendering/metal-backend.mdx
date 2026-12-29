@@ -18,8 +18,18 @@ sources:
   - Engine/Modules/MetalRHI/Source/MetalBindlessGate.cpp
   - Engine/Modules/MetalRHI/Source/MetalBinaryArchive.cpp
   - Engine/Modules/MetalRHI/Source/MetalMTL4.h
+  - Engine/Modules/RHI/Include/MetalUseFilter.h
+  - Engine/Modules/RHI/Include/LatencyPacer.h
+  - Engine/Modules/RHI/Source/LatencyPacer.cpp
+  - Engine/Modules/MetalRHI/Source/MetalLowLatency.cpp
+  - Engine/Modules/MetalRHI/Source/MetalFramePresenter.cpp
+  - Engine/Modules/MetalRHI/Source/MetalSwapChain.cpp
+  - Engine/Modules/MetalRHI/Source/MetalAccelerationStructure.cpp
+  - Engine/Modules/Platform/Include/PlatformAutoreleasePool.h
+  - Engine/Modules/Platform/Source/PlatformAutoreleasePool.cpp
+  - Engine/Modules/GameHost/Source/MGameEngine.cpp
   - Tools/MowoBuildTool/src/MowoBuildTool.Core/Shaders/MetalCompiler.cs
-verifiedAt: 760a177caf
+verifiedAt: e1d331b978
 ---
 
 MetalRHI is the only backend on macOS (Apple silicon). This page records, per feature the other backends have, where Metal stands. The capability bits live in `MetalContext.cpp` and `FRHIApiCeiling`; the factory slot matrix is pinned in `RhiRegistryTests.cpp`.
@@ -28,7 +38,7 @@ MetalRHI is the only backend on macOS (Apple silicon). This page records, per fe
 
 | Feature | D3D12 / Vulkan | Metal today | Why it is open / next |
 |---|---|---|---|
-| Mesh shaders (meshlet GBuffer) | yes | `r.Metal.MeshShaders` (default -1, auto: on when the archive carries the MSC-built mesh metallibs) | spirv-cross cannot lower mesh stages; the Metal Shader Converter argument-buffer ABI is bound for them, and `r.Metal.ShaderConverter` extends it to every stage (see Shader conversion) |
+| Mesh shaders (meshlet GBuffer) | yes | `r.Metal.MeshShaders` (default -1, auto: on for a Metal 3 GPU when the archive carries the mesh stages; off under `r.Metal.MTL4`) | spirv-cross lowers task and mesh stages to `[[object]]` and `[[mesh]]` functions, bound like every other stage; see Mesh pipelines |
 | Ray queries / acceleration structures | yes | yes (`supportsRaytracing`), classic build encoder | no ray tracing pipeline or SBT in Metal: `FRHIApiCeiling::SupportsRayTracingPipeline` is false by design |
 | Ray tracing under MTL4 | n/a | forced off | AS builds need the MTL4 compute encoder and MTL4 descriptors |
 | GPU timers | yes | yes (`MetalGpuTimers`); a scope is timed by the encoders opened inside it, and only the newest resolved frame is kept; a frame's total starts no earlier than the previous frame's GPU end, so frames queued ahead of the GPU are not charged for each other; encoders are sampled only in a frame whose breakdown something reads (`GpuTimings::IsRecordingEnabled`), the frame total comes from the command buffer | Apple GPUs sample only at encoder boundaries, so a scope that opens no encoder reads 0 unless `r.Metal.GpuTimers.RollUp=1` gives it the span of the scopes nested inside it |
@@ -68,11 +78,21 @@ Harvest skips render pipelines with no fragment function, such as shadow and dep
 
 A structured-buffer `GetDimensions()` cannot be used in a shader Metal runs. spirv-cross lowers it to a hidden `spvBufferSizeConstants` table that the binder never fills, so the size reads 0 with no error anywhere. GPU particles were dead on Metal for that reason: the emit pass saw a dead list of capacity 0 and dropped every spawn. `MslCompiler` now fails the shader when its MSL contains that table. Pass the element count in push constants or a constant buffer instead. Texture `GetDimensions()` is unaffected.
 
+### Mesh pipelines
+
+`MslCompiler` translates `.mesh.hlsl` sources through spirv-cross like the rest, so a mesh pipeline needs no Apple converter. The runtime binds each set's argument buffer, the bindless table and the push constants to all stages of the pipeline (`kMetalRenderStages`: vertex, task, mesh, fragment). Three things differ from a vertex pipeline:
+
+- spirv-cross writes a mesh shader's clip distances as an array, which the Metal compiler rejects in a mesh vertex. `FixMeshClipDistances` rewrites them for `ms_` profiles.
+- A stage's push-constant index comes from its entry function's own parameter. A helper function that takes the block has no `[[buffer(N)]]`, and reading the next one in the text leaves the block unbound: every meshlet then disappears, and only `MTL_DEBUG_LAYER=1` says why.
+- Mesh pipelines are not harvested into the binary archive. An `MTLBinaryArchive` that holds one fails to serialize ("missing 'vertex' stage in pipeline"), which would lose the whole archive. They compile from source on each run, through the OS cache.
+
+Measured on an M5 Pro in Bistro at Epic, 1115x704: the G-buffer pass takes 4.9 ms with mesh shaders against 2.9 ms plus a 0.6 ms depth prepass with vertex draws, and the GPU frame is the same (20.5 ms). The meshlet virtual shadow casters (`r.Meshlet.VsmCasters`) take 15.5 ms against 6.3 ms and stay off.
+
 ### Metal Shader Converter for every stage
 
-When Apple's Metal Shader Converter is installed, `mbt shaders -p macos-arm64` converts every non-mesh stage a second way, beside the spirv-cross output, which is unchanged: DXC compiles the HLSL to DXIL with `MOWO_MSC=1` and a generated root signature, and the converter turns that into `<base>.<stage>.msc.metallib` plus `<base>.<stage>.mscmap.mbd` (sidecar `"abi": 2`, the stage, the vertex inputs and the converter's own reflection). A failed converter leg only warns and drops its own files; the build still succeeds. Mesh stages keep their `.metallib` route and also carry `"abi": 2`, so a sidecar from before that change is rejected rather than misread. The converter is not vendored (its licence is Apple's); see Shaders and cook for where it is searched, and run `mbt shaders --force` once after installing it, because a machine that built shaders without it holds nothing to rebuild from.
+When Apple's Metal Shader Converter is installed, `mbt shaders -p macos-arm64` converts every non-mesh stage a second way, beside the spirv-cross output, which is unchanged: DXC compiles the HLSL to DXIL with `MOWO_MSC=1` and a generated root signature, and the converter turns that into `<base>.<stage>.msc.metallib` plus `<base>.<stage>.mscmap.mbd` (sidecar `"abi": 2`, the stage, the vertex inputs and the converter's own reflection). A failed converter leg only warns and drops its own files; the build still succeeds. Mesh-pipeline sources are left out: they have only the spirv-cross build. The converter is not vendored (its licence is Apple's); see Shaders and cook for where it is searched, and run `mbt shaders --force` once after installing it, because a machine that built shaders without it holds nothing to rebuild from.
 
-The root signature is the ABI, not the converter's reflection: parameter 0 is the push-constant `CBV(b13)`, then each set's bounded view and sampler tables, then every unbounded range as its own trailing parameter. Graphics vertex and pixel stages also carry `ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT`, which the converter needs for stage-in; compute and mesh stages do not. A converter vertex stage reads its stage-in attribute `n` as the `n`-th DXIL input, located by the engine layout attribute at that input's location. `FMscAbi` (`MetalShaderConverterAbi.h`) holds the constants the binder and the build agree on (top-level argument buffer at index 2, draw arguments at 4, uniforms at 5, stage-in attributes from 11, 256 global sampler entries) and the 24-byte table entry with its three builders; `FBindlessSamplerClasses` is the neutral port of D3D12's sampler-entry allocation. The shaders pick their sampler entry with `MOWO_BINDLESS_SAMPLER(slot) = slot & 255u`, as under DXIL, so Metal gets one process-wide 256-entry sampler table and a bindless texture slot's low bits name its sampler. Giving every material a sampler index (dense slots) instead is an owner decision, not made here.
+The root signature is the ABI, not the converter's reflection: parameter 0 is the push-constant `CBV(b13)`, then each set's bounded view and sampler tables, then every unbounded range as its own trailing parameter. Graphics vertex and pixel stages also carry `ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT`, which the converter needs for stage-in; compute stages do not. A converter vertex stage reads its stage-in attribute `n` as the `n`-th DXIL input, located by the engine layout attribute at that input's location. `FMscAbi` (`MetalShaderConverterAbi.h`) holds the constants the binder and the build agree on (top-level argument buffer at index 2, draw arguments at 4, uniforms at 5, stage-in attributes from 11, 256 global sampler entries) and the 24-byte table entry with its three builders; `FBindlessSamplerClasses` is the neutral port of D3D12's sampler-entry allocation. The shaders pick their sampler entry with `MOWO_BINDLESS_SAMPLER(slot) = slot & 255u`, as under DXIL, so Metal gets one process-wide 256-entry sampler table and a bindless texture slot's low bits name its sampler. Giving every material a sampler index (dense slots) instead is an owner decision, not made here.
 
 `r.Metal.ShaderConverter` (default 0, hidden from the console reference) selects what the runtime does with the output:
 
@@ -83,6 +103,32 @@ The root signature is the ABI, not the converter's reflection: parameter 0 is th
 | 2 | As 1, and also report `SupportsBindless` when the device has tier 2 argument buffers |
 
 A pipeline that asks for a bindless table on a shader with no converter build that has bindless parameters logs a warning and leaves the table unbound.
+
+## Recording, pacing and timing
+
+### Use filter and argument-encoder clones
+
+`FMetalUseFilter` (`RHI/Include/MetalUseFilter.h`) records what the open encoder has already been told it uses, so a descriptor-set bind does not repeat `useResource` for the bindless table and the scene's BLASes. The command buffer retains each resource it was told about, so an entry stays valid while the encoder is open. `MetalRenderCommandBuffer::GetThreadArgumentEncoderClone` gives each recording thread its own clone of a set's argument encoder, which goes back to the shader when the command buffer ends.
+
+### Low-latency pacer
+
+`FLatencyPacer` (`RHI/Include/LatencyPacer.h`) decides when the next frame may start. From the measured work, GPU time and display interval it returns how long to wait. Time spent waiting for the GPU or the display is not counted as work, so the pacer does not start the next frame early enough to wait just as long again. `FMetalLowLatency` (`MetalLowLatency.cpp`) feeds it the frame start, submit, GPU end and presented time under one mutex, and resets it when the mode changes. The display interval counts two refreshes while MetalFX frame generation runs, and is 0 without vsync. Metal 4 turns the pacer off, because its command buffers report no GPU times.
+
+### Present hold gate
+
+`FPresentHoldGate` (`LatencyPacer.h`) decides whether the Metal swapchain holds a frame until the present two back is on screen. The hold helps only frames shorter than a refresh, which would otherwise queue in front of the display. A longer frame is not held, since holding it leaves the GPU idle until the next refresh. `WaitForPresentLatency` (`MetalSwapChain.cpp`) asks the gate, and `r.Metal.PresentWait` switches the wait.
+
+### Queue-resident static BLAS and fast intersection
+
+A static BLAS is built once and its scratch buffer released. On an OS with residency sets it is registered resident and marked queue-resident (`MetalAccelerationStructure.cpp`), so the per-frame residency pass skips it; the TLAS and the BLASes that are not queue-resident are still listed. Every acceleration structure asks for `PreferFastIntersection` on macOS 26 and later, and `Refit` when it can update.
+
+### Autorelease pools on worker threads
+
+`FPlatformAutoreleasePool` (`Platform/Include/PlatformAutoreleasePool.h`) wraps `objc_autoreleasePoolPush` and `objc_autoreleasePoolPop` on Apple. The job workers (`JobSystem.cpp`), the command pipe thread (`FCommandPipe.cpp`) and a block of the engine loop (`Engine.cpp`) each hold one, so objects that Metal or AppKit calls autorelease on those threads are released when the task that made them ends.
+
+### GPU scope timings
+
+Metal samples the GPU only at encoder boundaries (see the gap table above). An encoder is charged to the innermost scope that was open when it was created, so scopes that share one encoder are charged to the scope that opened it. Scopes overlap on a tile-based GPU, so their durations do not add up to the frame total. `r.LogGpuTimings N` prints the frame total, then each top-level scope as `name=ms@startMs` every N frames; the start shows the overlap.
 
 ## Unverified on a Mac
 

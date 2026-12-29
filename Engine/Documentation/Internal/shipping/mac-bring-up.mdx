@@ -10,6 +10,10 @@ sources:
   - Engine/Modules/MetalRHI/Source/MetalContext.cpp
   - Engine/Modules/MetalRHI/Source/MetalMTL4.cpp
   - Engine/Modules/MetalRHI/Source/MetalFeatureGates.cpp
+  - Engine/Modules/MetalRHI/Source/MetalLowLatency.cpp
+  - Engine/Modules/RHI/Source/LatencyPacer.cpp
+  - Engine/Modules/RHI/Include/LatencyPacer.h
+  - Engine/Modules/MetalRHI/Source/MetalSwapChain.cpp
   - Engine/Modules/MetalRHI/Source/MetalHeapAllocator.cpp
   - Engine/Modules/MetalRHI/Source/MetalFXSpatial.cpp
   - Engine/Modules/MetalRHI/Source/MetalDebugHooks.cpp
@@ -28,7 +32,7 @@ sources:
   - Engine/Modules/RHI/Include/AppleGpuPlan.h
   - Engine/Modules/RHI/Include/AppleGpuBookkeeping.h
   - Engine/Modules/RHI/Include/AppleGpuResources.h
-verifiedAt: e80697f4b4
+verifiedAt: e1d331b978
 ---
 
 The Windows host that wrote the Metal code cannot compile, link or run it. This page is the order to work in on a Mac, and the ledger of every Metal change written blind, so a failure points at its cause.
@@ -50,7 +54,7 @@ Run them from the repository root on an Apple-silicon Mac with Xcode and its com
 ## Expected skips
 
 - Rows that need Vulkan or Direct3D 12 only (placed-resource rows list those backends).
-- Mesh-shader rows while the archive carries no converter-built mesh blobs (`r.Metal.MeshShaders` -1 auto) or the cvar is 0.
+- Mesh-shader rows while the archive carries no mesh stages, `r.Metal.MeshShaders` is 0 or `r.Metal.MTL4` is on.
 - Placed-aliasing rows while `r.Metal.PlacedHeaps` is 0 (the default).
 - Frame-interpolation and MetalFX rows on a Mac older than macOS 26 or under Metal 4, where the capability bit is lowered.
 
@@ -80,6 +84,8 @@ Every switch defaults to the shipped behaviour, so a Mac that touches no cvar ru
 | Validation environment (`MetalDebugHooks.cpp`): `--gpu-validation` sets `MTL_DEBUG_LAYER=1` and `MTL_DEBUG_LAYER_ERROR_MODE=nslog` before the device is created; optional shader validation and capture layer | `--gpu-validation`, `r.Metal.ShaderValidation=1`, `r.Metal.CaptureLayer=1` | any `gpu` row (mbt passes `--gpu-validation`) | the log prints each variable it set; one the shell exported already is never overridden. Errors count into `MetalContext::GetValidationErrorCount` |
 | Capture scope (`MetalDebugHooks.cpp`): one `MTLCaptureScope` per frame on the graphics queue, installed as the default scope | `r.Metal.CaptureScope=1` | none; launch from Xcode and press the capture button | the scope is created at queue creation, so the cvar must be on the command line, not typed into the console |
 | Display link frame pacing and ProMotion range (`MetalDisplayLink.mm`, the one Objective-C++ file: metal-cpp has no `CAMetalDisplayLink`) | `r.Metal.DisplayLink=1`, optional `r.Metal.PreferredFrameRate` | none; watch `FMetalDisplayLink::UpdateCount` against the present rate | needs macOS 14; the log prints the range it asked for. Drawables still come from `nextDrawable`, the link only paces and measures |
+| Engine frame pacing for `r.LowLatency` (`MetalLowLatency.cpp`, `LatencyPacer.cpp`): the pacer holds each frame's start until the GPU and the display are about to need it | `r.LowLatency=1`; `r.Metal.LowLatency.Pace=0` measures without holding | none yet; `Tests/NullTests/Source/FramePacingTests.cpp` covers the pacer without a device | the frame rate against the refresh with pacing on and off; pacing that lowers the rate means the hold is too long |
+| Present hold gate (`FPresentHoldGate`, `LatencyPacer.h`, `WaitForPresentLatency` in `MetalSwapChain.cpp`): a frame shorter than a refresh waits for the present two back | `r.Metal.PresentWait=1` (the default) with vsync on and no MetalFX frame generation | none yet | the 15 ms example in `LatencyPacer.h` (48 fps on a 120 Hz panel where 65 is expected) recurs, so the hold is applied to a frame longer than a refresh |
 | Decal emissive and AO blend (`BlendMode::AdditiveColorMultiplyAlpha` in `FillBlendState`, `MetalPipeline.cpp`): the decal pass adds emissive into the emissive+AO target and multiplies the decal's AO into its alpha (RGB One/One, alpha Zero/SourceAlpha) | none (always on for the decal pipeline) | `lighting-audit-decal-test` on metal (add `metal` to its backend list): the `emissive and AO` log line must read a glow blue near 214 against a control near 98 and an AO-0 decal flat near 30 | every decal tints or darkens the whole target: compare the alpha factors with the Vulkan case (src alpha Zero, dst alpha SourceAlpha) and confirm the emissive attachment's write mask keeps the alpha channel |
 | Metal Shader Converter for every stage (`MetalFeatureGates.cpp`, `MetalCompiler.cs`): all-or-nothing loading of the `.msc.metallib` blobs with the generalized trailing unbounded root parameters and `abi` 2 sidecars | `r.Metal.ShaderConverter=1` (2 also reports bindless) with metal-shaderconverter installed | any `gpu` row | the archive log names each shader that fell back to spirv-cross; the full account is on the [Metal backend](/docs/rendering/metal-backend/) page |
 | Device loss and bounded waits (`MetalContext.cpp`, `MetalMTL4.cpp`): a GPU timeout, page fault, revoked access or removed device is reported as a device loss naming the faulting encoder and its debug groups; command buffer and MTL4 signal waits run in named, logged slices, and the timed GPU idle wait exists | none (always on) | none; a hung GPU cannot be provoked on purpose | the log lines `device loss` and the slice names on a stall |
